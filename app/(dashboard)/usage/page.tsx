@@ -112,12 +112,11 @@ export default function UsagePage() {
   const [trendView, setTrendView] = useState<"chart" | "table">("chart");
   const [stations, setStations] = useState<any[]>([]); // 筛选用的上游列表（/api/stations）
   const [data, setData] = useState<any>(null); // /api/usage 响应
-  // 错误记下所属档位，切换档位时旧错误不会串到新档位
-  const [err, setErr] = useState<{ range: string; error: Error } | null>(null);
-  // 与 v1 loadUsage 相同的 30 秒前端缓存（单槽，按 range 记）
+  // 错误和缓存均属于请求时选中的站点和范围
+  const [err, setErr] = useState<{ range: string; station: string; error: Error } | null>(null);
+  // 30 秒前端缓存（单槽）
   const cacheRef = useRef<{ range: string; station: string; at: number; data: any } | null>(null);
-  const rangeRef = useRef<string>(range);
-  rangeRef.current = range;
+  const latestRequest = useRef(0);
 
   // 上游筛选：同 v1 用列表接口的 stations（排除固定成本条目）；失败时只保留"全部"
   useEffect(() => {
@@ -128,39 +127,39 @@ export default function UsagePage() {
 
   // 拉取用量：force 跳过缓存；tz 传浏览器时区（同 v1 api.usage）。
   // 返回这次的报错（成功、用了缓存或档位已切走时返回 null），顶栏刷新按钮原样往外抛，由外壳按码归类
-  const load = useCallback(async (force = false, r = rangeRef.current, refresh = false): Promise<Error | null> => {
+  const load = useCallback(async (force = false, refresh = false): Promise<Error | null> => {
+    const request = ++latestRequest.current;
     const cached = cacheRef.current;
-    if (!force && cached && cached.range === r && cached.station === station && Date.now() - cached.at < 30000) {
+    if (!force && cached && cached.range === range && cached.station === station && Date.now() - cached.at < 30000) {
       setData(cached.data);
       setErr(null);
       return null;
     }
     try {
       const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      const resp = await api(`/api/usage?range=${r}&tz=${encodeURIComponent(tz)}&station=${encodeURIComponent(station)}`, refresh ? { method: "POST" } : undefined);
-      cacheRef.current = { range: r, station, at: Date.now(), data: resp };
-      if (rangeRef.current === r) {
-        setData(resp);
-        setErr(null);
-      }
+      const resp = await api(`/api/usage?range=${range}&tz=${encodeURIComponent(tz)}&station=${encodeURIComponent(station)}`, refresh ? { method: "POST" } : undefined);
+      if (request !== latestRequest.current) return null;
+      cacheRef.current = { range, station, at: Date.now(), data: resp };
+      setData(resp);
+      setErr(null);
       return null;
     } catch (e: any) {
-      if (rangeRef.current !== r) return null;
+      if (request !== latestRequest.current) return null;
       const error = e instanceof Error ? e : new Error(String(e));
-      setErr({ range: r, error });
+      setErr({ range, station, error });
       return error;
     }
-  }, [station]);
+  }, [range, station]);
 
-  // 档位变化即加载；每 30 秒强制拉一次；切回标签页立即刷新（同 v1）
+  // 站点或档位变化即加载；每 60 秒强制拉一次；切回标签页立即刷新（同 v1）
   useEffect(() => {
-    load(false, range);
+    void load();
     return visibleInterval(() => load(true), 60000);
-  }, [range, load]);
+  }, [load]);
 
   // 只用属于当前档位的数据；切档位时先显示骨架，不拿上一档的数字冒充
   const current = data && data.range === range && (!data.station || data.station === station) ? data : null;
-  const loadError = err && err.range === range ? err.error : null;
+  const loadError = err && err.range === range && err.station === station ? err.error : null;
 
   const rangePicker = useMemo(
     () => <RangePicker value={range} options={USAGE_RANGES} tz={current?.tz || Intl.DateTimeFormat().resolvedOptions().timeZone} range={current?.startMs != null ? current : undefined} onChange={(v) => setRange(v as Range)} />,
@@ -171,7 +170,7 @@ export default function UsagePage() {
   const tz: string | undefined = current?.tz || undefined;
   useShellPage({
     onRefresh: async () => {
-      const error = await load(true, rangeRef.current, true);
+      const error = await load(true, true);
       if (error) throw error;
     },
     asOf: Number.isFinite(asOf) ? asOf : null,

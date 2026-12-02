@@ -36,6 +36,7 @@ export const GET = withAuth(async (request, rt) => {
 
   const stations = await Promise.all(store.list().filter((s) => s.type !== "fixed" && (!stationId || (stationId === "all" ? !s.isOwn : s.id === stationId))).map(async (s) => {
     const meta = { id: s.id, name: s.name, type: s.type, cnyPerUsd: s.cnyPerUsd ?? null, isOwn: !!s.isOwn };
+    const previousSession = JSON.stringify(s.s2Tokens);
     try {
       const u = await queryStationUsage(s, {
         startMs, endMs, granularity, tz,
@@ -46,9 +47,10 @@ export const GET = withAuth(async (request, rt) => {
     } catch (err) {
       // code 给界面归类（§8.2），error 是原文（lib/providers.js 已打码）
       return { ...meta, ok: false, error: err?.message || String(err), code: errorCodeOf(err) };
+    } finally {
+      if (JSON.stringify(s.s2Tokens) !== previousSession) await store.save(s.id);
     }
   }));
-  await store.save(); // sub2api 密码模式可能在查询中轮换了令牌
 
   const payload = { range, station: stationId, granularity, startMs, endMs, tz, stations, generatedAt: new Date().toISOString() };
   usageCache.set(cacheKey, { at: Date.now(), payload });

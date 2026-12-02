@@ -295,17 +295,21 @@ export class Store {
   }
 
   // 串行化写透（并行刷新会同时触发 save）；事务保证 stations+meta 原子落库
-  save() {
-    return this._saveChange(() => ({ data: this.data }));
+  save(stationId = null) {
+    return this._saveChange(() => stationId == null ? { data: this.data } : { station: this.get(stationId) });
   }
 
   _saveChange(prepare) {
     const pending = (this._saveChain || Promise.resolve()).then(async () => {
       const change = prepare();
       if (!change) return null;
-      if (change.data) {
+      if (change.data || change.station) {
         try {
-          await this._writeNow(change.data, change.guard, change.within);
+          if (change.station) {
+            const station = this._secretKey ? structuredClone(change.station) : change.station;
+            if (this._secretKey) this._sealSlots({ stations: [station] });
+            await this.pool.query("UPDATE stations SET doc = ? WHERE id = ?", [JSON.stringify(station), station.id]);
+          } else await this._writeNow(change.data, change.guard, change.within);
         } catch (err) {
           if (change.guard && ["AUTHORIZATION_CHANGED", "RESOURCE_CHANGED", "PREVIEW_BASIS_CHANGED"].includes(err?.code)) throw err;
           // 合并上游在同一个事务里改绑定、关联时发现和计划不一样：原样报给调用方，不说成「保存失败」
@@ -379,17 +383,22 @@ export class Store {
     return sealed;
   }
 
-  // 要写库的那份：配了密钥就对副本加密，内存里的对象不动；没配就原样写
-  _seal(data) {
-    if (!this._secretKey) return { stations: data.stations, notifications: data.notifications, meta: this._metaSecrets };
-    const copy = structuredClone({ stations: data.stations, notifications: data.notifications });
+  _sealSlots(data) {
     const used = new Set();
-    for (const slot of secretSlots(copy)) {
+    for (const slot of secretSlots(data)) {
       const value = slot.owner[slot.key];
       if (!hasSecretValue(value)) continue;
       slot.owner[slot.key] = this._sealOne(slot.aad, secretText(value));
       used.add(slot.aad);
     }
+    return used;
+  }
+
+  // 要写库的那份：配了密钥就对副本加密，内存里的对象不动；没配就原样写
+  _seal(data) {
+    if (!this._secretKey) return { stations: data.stations, notifications: data.notifications, meta: this._metaSecrets };
+    const copy = structuredClone({ stations: data.stations, notifications: data.notifications });
+    const used = this._sealSlots(copy);
     const meta = {};
     for (const { key } of META_SECRETS) {
       if (!hasSecretValue(this._metaSecrets[key])) continue;

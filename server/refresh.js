@@ -73,7 +73,7 @@ async function doRefreshOne(rt, station, options = {}) {
     console.error("告警评估失败:", err?.message);
   }
 
-  await rt.store.save(); // balance / s2Tokens / alertState 一并落盘
+  await rt.store.save(station.id); // balance / s2Tokens / alertState 一并落盘
   scheduleErrorRetry(rt, station); // 失败未达阈值则安排一次快速重试
   return result;
 }

@@ -71,7 +71,7 @@ export const POST = withAuth(async (request, rt) => {
   }
 
   const { result, tokensChanged } = await queryStation(station);
-  if (tokensChanged && station.s2Tokens === saved?.s2Tokens) await rt.store.save();
+  if (tokensChanged && station.s2Tokens === saved?.s2Tokens) await rt.store.save(saved.id);
   if (!result.ok) {
     // 归类和界面同一套（lib/error-copy.js §8.2）：category 类名、message 界面上那一句、action 下一步按钮的动作键；
     // diagnostic 是脱敏后的原文（lib/providers.js 已打码），只进「查看详细原因」

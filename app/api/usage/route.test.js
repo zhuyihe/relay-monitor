@@ -72,7 +72,7 @@ for (const [name, range, tz, nowIso, startIso] of [
     assert.equal(calls.length, 1);
     assert.equal(Number(calls[0].searchParams.get("start_timestamp")), start / 1000);
     assert.equal(Number(calls[0].searchParams.get("end_timestamp")), now / 1000 - 1);
-    assert.equal(saves, 1);
+    assert.equal(saves, 0, "只读用量没有轮换令牌，无需保存配置");
     if (range === "24h") assert.equal(body.endMs - body.startMs, 86400000);
   });
 }
@@ -99,4 +99,22 @@ test("滚动24小时的Sub2API仍使用日期接口并标明模型口径", async
   assert.equal(calls[0].searchParams.get("start_date"), "2026-03-07");
   assert.equal(calls[0].searchParams.get("end_date"), "2026-03-08");
   assert.equal(calls[0].searchParams.get("timezone"), "America/Los_Angeles");
+});
+
+test("Sub2API 续期成功后即使用量暂不可用，也只保存这一站轮换的会话", async (t) => {
+  const site = { id: "renew", type: "sub2api", baseUrl: "https://renew.test", accessToken: "old",
+    s2Tokens: { accessToken: "old", refreshToken: "old-refresh", expiresAt: 1 } };
+  const saves = [];
+  const rt = { store: { list: () => [site], save: async (id) => saves.push([id, site.s2Tokens.refreshToken]) } };
+  t.mock.method(globalThis, "fetch", async (input) => {
+    if (new URL(input).pathname.endsWith("/auth/refresh")) return Response.json({ code: 0, data: {
+      access_token: "new", refresh_token: "rotated", expires_in: 3600,
+    } });
+    return Response.json({}, { status: 503 });
+  });
+  const { POST } = await usageRoute();
+  const read = async () => (await POST(new Request("https://local.test/api/usage?range=today", { method: "POST" }), rt)).json();
+  assert.equal((await read()).stations[0].ok, false);
+  assert.equal((await read()).stations[0].ok, false);
+  assert.deepEqual(saves, [["renew", "rotated"]]);
 });

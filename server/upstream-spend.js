@@ -75,7 +75,7 @@ export function createUpstreamSpend(rt, {
         startMs: dayStartInTz(from, tz), endMs: dayStartInTz(shiftDayLabel(through, 1), tz), timezone: tz,
         sleep, gapMs: UPSTREAM_SPEND.STAT_GAP_MS, shouldPause: () => ownRequestState(station.baseUrl, now()).broken,
       });
-      if (station.type.startsWith("sub2api")) await rt.store.save().catch(() => {}); // 密码模式读的时候可能换了令牌
+      if (station.type.startsWith("sub2api")) await rt.store.save(station.id).catch(() => {}); // 密码模式读的时候可能换了令牌
       const checkedAt = now();
       await store.putDays(station.id, result.days);
       const state = { status: "ok", source: result.source, readThrough: through, deniedCode: null, checkedAt };
@@ -86,7 +86,7 @@ export function createUpstreamSpend(rt, {
       await publish([station.id]);
       return "read";
     } catch (error) {
-      if (station.type.startsWith("sub2api")) await rt.store.save().catch(() => {});
+      if (station.type.startsWith("sub2api")) await rt.store.save(station.id).catch(() => {});
       const checkedAt = now();
       // 第一次就不给读：记下来，不反复试。已经读成功过的上游偶尔读不了（多半是临时的）只退避重试，不改成「不给读」
       if (!before?.readThrough && SPEND_DENIED_CODES.includes(error?.code)) {

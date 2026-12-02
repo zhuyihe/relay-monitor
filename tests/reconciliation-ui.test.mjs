@@ -1633,6 +1633,41 @@ test("自营业务两行 8 + 4：每日收入只画收入、不再读 /api/analy
   await slow.getByRole("region", { name: "消费最多的模型", exact: true }).waitFor();
 });
 
+test("用量分析切换上游后，旧上游迟到的成功或失败均保留新上游数据", async t => {
+  for (const failed of [false, true]) {
+    const pending = Promise.withResolvers(), release = Promise.withResolvers();
+    const stations = [{ id: "a", name: "上游 A", type: "newapi" }, { id: "b", name: "上游 B", type: "newapi" }];
+    const page = await openFixturePage(t, async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/api/auth/me") return fulfill(route, { username: "fixture" });
+      if (url.pathname === "/api/stations") return fulfill(route, { stations, settings: {} });
+      if (url.pathname === "/api/usage") {
+        const id = url.searchParams.get("station");
+        if (id === "a") {
+          pending.resolve(); await release.promise;
+          if (failed) return failJSON(route, 503, { error: "旧站读取失败" });
+        }
+        const current = stations.find(s => s.id === id), tokens = id === "b" ? 142 : 71;
+        return fulfill(route, { station: id, range: "today", granularity: "hour", tz: BUSINESS_TZ, generatedAt: new Date().toISOString(),
+          stations: [{ ...current, ok: true, cnyPerUsd: 1, summary: { tokens, requests: 1, cost: 1 }, models: [], trend: [] }] });
+      }
+      throw new Error("unexpected API: " + url.pathname);
+    }, undefined, false, null, "/usage?station=a");
+    await within(pending.promise, "旧上游请求");
+    await page.getByRole("combobox", { name: USAGE_COPY.stationLabel, exact: true }).click();
+    await page.locator(".ant-select-dropdown:visible").getByText("上游 B", { exact: true }).click();
+    const amount = page.getByRole("region", { name: USAGE_COPY.totalsLabel, exact: true }).getByText("142", { exact: true });
+    await amount.waitFor();
+    const finished = page.waitForEvent("requestfinished", req => req.url().includes("/api/usage?") && new URL(req.url()).searchParams.get("station") === "a");
+    release.resolve();
+    await finished;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await amount.isVisible(), true);
+    assert.equal(await page.locator(".jy-usage [role=alert]").count(), 0);
+    await page.context().close();
+  }
+});
+
 test("用量分析：全部上游都读不到时只说一处——黄条默认展开原因，合计只写「—」，下面不再放空状态", async (t) => {
   const now = Date.now();
   const usage = { range: "today", granularity: "hour", startMs: now - 3600000, endMs: now, tz: BUSINESS_TZ, generatedAt: new Date(now).toISOString(), stations: [

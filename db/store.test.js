@@ -612,6 +612,7 @@ for (const initialAlertState of [{ state: "unknown", errorCount: 0, noRenewalLow
     store.data.notifications.rules = { ...store.rules, errorThreshold: 3, errorRetrySec: 0 };
     t.mock.method(globalThis, "fetch", async () => new Response("{}", { status: 503 }));
     const writes = [];
+    pool.query = async (sql, [doc]) => { if (sql.startsWith("UPDATE stations SET doc")) writes.push(JSON.parse(doc)); return [[]]; };
     connection.query = async (sql, [values] = []) => {
       if (sql.startsWith("INSERT INTO stations")) writes.push(JSON.parse(values[0][2]));
       return [[]];
@@ -632,7 +633,7 @@ for (const initialAlertState of [{ state: "unknown", errorCount: 0, noRenewalLow
     let refreshed;
     const refreshReached = new Promise((resolve) => { refreshed = resolve; });
     const save = store.save.bind(store);
-    t.mock.method(store, "save", () => { refreshed(); return save(); });
+    t.mock.method(store, "save", (id) => { refreshed(); return save(id); });
     const refresh = refreshStation({ store, history: { predict: () => null } }, station);
     await refreshReached;
     assert.equal(station.alertState.errorCount, 1);
@@ -825,4 +826,32 @@ test("利润参与开关只在布尔值变更时记录时间及原值", async ()
   const changes = store.get(station.id).profitInclusionChanges;
   assert.deepEqual(changes.map((c) => [c.previousIncluded, c.included]), [[undefined, true], [undefined, false], [undefined, true]]);
   assert.ok(changes[0].effectiveAtMs <= changes[1].effectiveAtMs);
+});
+
+test("50 个上游一轮只写各自的文档，保留加密凭证和站点顺序", async (t) => {
+  const { refreshAll } = await import("../server/refresh.js");
+  const { isCiphertext, openText, secretKeyOf } = await import("./secrets.js");
+  const key = secretKeyOf(Buffer.alloc(32, 19).toString("base64"));
+  const pool = fakePool();
+  const store = new Store(pool, { secretKey: key });
+  store.data.stations = Array.from({ length: 50 }, (_, i) => ({
+    id: String(i), type: "newapi", baseUrl: "https://many.test", accessToken: "pat-" + i, userId: String(i),
+  }));
+  const writes = [];
+  t.mock.method(pool, "query", async (sql, [doc, id]) => {
+    assert.equal(sql, "UPDATE stations SET doc = ? WHERE id = ?");
+    writes.push([id, JSON.parse(doc)]);
+    return [{ affectedRows: 1 }];
+  });
+  t.mock.method(pool, "getConnection", () => assert.fail("轮询不写全站配置"));
+  t.mock.method(globalThis, "fetch", async input => Response.json({ data: new URL(input).pathname === "/api/status" ? { quota_per_unit: 1000000 } : { quota: 7000000, used_quota: 2000000 } }));
+  const results = await refreshAll({ store, history: { append() {}, predict: () => null } });
+  assert.ok(results.every(result => result.ok));
+  assert.deepEqual(writes.map(([id]) => id), store.data.stations.map(station => station.id));
+  for (const [id, doc] of writes) {
+    assert.equal(doc.id, id);
+    assert.equal(doc.balance.remaining, 7);
+    assert.ok(isCiphertext(doc.accessToken));
+    assert.equal(JSON.parse(openText(key, doc.accessToken, `station:${id}:accessToken`)), "pat-" + id);
+  }
 });
