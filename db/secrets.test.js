@@ -390,3 +390,25 @@ test("assertKeyAgentUrl：不填不算错；填了必须是 https，其他一律
     assert.throws(() => assertKeyAgentUrl(bad), (error) => error.code === "KEY_AGENT_URL_NOT_HTTPS", bad);
   }
 });
+
+test("独立测活令牌需要加密，重启可用，设置对象无原文，清空后删掉密文", async () => {
+  const pool = memoryPool(plainState(), { rawMeta: true });
+  const plain = await new Store(pool).load();
+  await assert.rejects(plain.updateSettings({ channelHealthProbeToken: "shared-private-probe-token" }), code("SECRET_KEY_MISSING"));
+  const store = await new Store(pool, { secretKey: keyA }).load();
+  const probeToken = "shared-private-probe-token";
+  assert.equal(store.settings.channelHealthEnabled, false);
+  const settings = await store.updateSettings({ channelHealthEnabled: true, channelHealthProbeToken: probeToken });
+  assert.equal(settings.channelHealthEnabled, true);
+  assert.equal(store.channelHealthProbeToken, probeToken);
+  assert.doesNotMatch(JSON.stringify(settings), /shared-private-probe-token|channelHealthProbeToken/);
+  assert.equal(isCiphertext(pool.meta("channel_health_probe_token")), true);
+  assert.doesNotMatch(JSON.stringify([...pool.db.meta]), /shared-private-probe-token/);
+  await store.updateSettings({ channelHealthTimeoutMs: 2000 });
+  const restarted = await new Store(pool, { secretKey: keyA }).load();
+  assert.equal(restarted.channelHealthProbeToken, probeToken);
+  assert.equal(restarted.settings.channelHealthTimeoutMs, 2000);
+  await restarted.updateSettings({ channelHealthProbeToken: null });
+  assert.equal(pool.meta("channel_health_probe_token"), undefined);
+  assert.equal((await new Store(pool, { secretKey: keyA }).load()).channelHealthProbeToken, null);
+});

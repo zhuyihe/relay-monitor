@@ -3,6 +3,8 @@ import test from "node:test";
 import mysql from "mysql2/promise";
 import { ensureSchema, rehashBillingCapabilities } from "./pool.js";
 import { billingCapabilityAliases, createBillingCapabilityStorage, wrappedBillingIdentity } from "../lib/billing-capability-storage.js";
+import { defineChannelHealthStoreContract } from "../server/test-support/channel-health-store-contract.js";
+import { ChannelHealthStore, CHANNEL_HEALTH_RETENTION_MS, channelHealthSourceId } from "../server/channel-health-store.js";
 import { ChannelOnboardingRepository } from "../server/channel-onboarding-repository.js";
 import { ReconciliationRepository, reconciliationOwnerScope } from "../server/reconciliation-repository.js";
 import { reconciliationScopeFingerprint } from "../lib/reconciliation-snapshot.js";
@@ -57,7 +59,7 @@ const legacyLedgerRows = [
 
 async function seedLegacySchema(pool) {
   const tables = ["upstream_key_log_windows", "channel_monitor_links", "reconciliation_fixed_cost_days", "reconciliation_settlement_state", "reconciliation_ledger", "reconciliation_billing_capabilities", "reconciliation_alert_state", "reconciliation_snapshots",
-    "own_log_pending",
+    "own_log_pending", "channel_health_attempts", "channel_health_state",
     "reconciliation_segment_keys", "reconciliation_rule_segments", "reconciliation_rule_channels", "reconciliation_rules",
     "station_daily_usage", "history_points", "meta", "stations"];
   for (const table of tables) await pool.query(`DROP TABLE IF EXISTS ${table}`);
@@ -953,6 +955,49 @@ defineOwnErrorStoreContract({
     return new OwnLogStore(contractPool, ERROR_SPEC);
   },
   createConsume: async () => new OwnLogStore(contractPool),
+});
+
+defineChannelHealthStoreContract("MySQL 8", async () => {
+  contractSchemaReady ||= ensureSchema(contractPool);
+  await contractSchemaReady;
+  return new ChannelHealthStore(contractPool);
+}, async (sources) => {
+  await contractPool.query("DELETE FROM channel_health_attempts WHERE source_id IN (?)", [sources]);
+  await contractPool.query("DELETE FROM channel_health_state WHERE source_id IN (?)", [sources]);
+});
+
+test("MySQL 8 渠道健康尝试按索引分批清理，保留 14 天边界", async () => {
+  const conn = await contractPool.getConnection();
+  try {
+    await conn.query("CREATE TEMPORARY TABLE channel_health_attempts LIKE channel_health_attempts");
+    const cutoff = Date.now() - CHANNEL_HEALTH_RETENTION_MS;
+    const sourceId = channelHealthSourceId("retention", "fixture");
+    for (const [slotMs, count] of [[cutoff - 1, 10001], [cutoff, 1000]]) {
+      for (let i = 0; i < count; i += 1000) {
+        const batch = Array.from({ length: Math.min(1000, count - i) }, (_, offset) =>
+          [sourceId, i + offset + 1, 0, slotMs, 1, slotMs, "gpt-4o-mini", 1]);
+        await conn.query(
+          "INSERT INTO channel_health_attempts (source_id, channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome) VALUES ?",
+          [batch]
+        );
+      }
+    }
+    const schedulerRead = new ChannelHealthStore({
+      query: async (sql, params) => {
+        const [plan] = await conn.query(`EXPLAIN ${sql}`, params);
+        assert.equal(plan[0].key, "idx_channel_health_expiry");
+        return conn.query(sql, params);
+      },
+    });
+    assert.equal(await schedulerRead.cleanup(cutoff + CHANNEL_HEALTH_RETENTION_MS), 10000);
+    assert.equal(await schedulerRead.cleanup(cutoff + CHANNEL_HEALTH_RETENTION_MS), 1);
+    const [rows] = await conn.query("SELECT slot_ms FROM channel_health_attempts");
+    assert.equal(rows.length, 1000);
+    assert.ok(rows.every((row) => Number(row.slot_ms) === cutoff));
+  } finally {
+    await conn.query("DROP TEMPORARY TABLE IF EXISTS channel_health_attempts");
+    conn.release();
+  }
 });
 
 defineOwnLogStoreContract({

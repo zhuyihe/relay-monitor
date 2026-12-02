@@ -1,6 +1,7 @@
 // GET/PUT /api/settings —— 更新全局设置；历史留存变更可能需要不可逆删除确认。
 // 返回带业务时区 tz：页面上历史记录的日期时间按它写（design/ui-copy-spec.md §6）；
 // secretsEncrypted：登录信息是否加密保存（没配 RELAY_SECRET_KEY 时为 false，页顶提示一条，§8.1）
+import { CHANNEL_HEALTH_LIMITS } from "../../../lib/channel-health.js";
 import { withAuth, json } from "../../../lib/api.js";
 import { businessTimeZone } from "../../../lib/business-time.js";
 import { modelsModuleEnabled } from "../../../lib/features.js";
@@ -43,12 +44,36 @@ async function ownErrorLogQuiet(rt) {
 }
 
 export const GET = withAuth(async (request, rt) => {
-  return json({ settings: rt.store.settings, history: await rt.history.getSummary(), tz: businessTimeZone(), secretsEncrypted: rt.store.secretsEncrypted, ownLog: await ownLogProgress(rt), errorLogQuiet: await ownErrorLogQuiet(rt) });
+  return json({ settings: rt.store.settings, channelHealthHasProbeToken: Boolean(rt.store.channelHealthProbeToken), history: await rt.history.getSummary(), tz: businessTimeZone(), secretsEncrypted: rt.store.secretsEncrypted, ownLog: await ownLogProgress(rt), errorLogQuiet: await ownErrorLogQuiet(rt) });
 });
 
 export const PUT = withAuth(async (request, rt) => {
-  const body = await request.json().catch(() => ({}));
+  const input = await request.json().catch(() => ({}));
+  const body = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   const patch = {};
+  const invalidHealthSetting = () => json({ error: "渠道健康设置无效", code: "INVALID_REQUEST" }, 400);
+  for (const [key, [min, max]] of Object.entries(CHANNEL_HEALTH_LIMITS)) {
+    if (!(key in body)) continue;
+    if (!Number.isInteger(body[key]) || body[key] < min || body[key] > max) return invalidHealthSetting();
+    patch[key] = body[key];
+  }
+  if ("channelHealthEnabled" in body) {
+    if (typeof body.channelHealthEnabled !== "boolean") return invalidHealthSetting();
+    patch.channelHealthEnabled = body.channelHealthEnabled;
+  }
+  if ("channelHealthProbeUserId" in body) {
+    const id = body.channelHealthProbeUserId;
+    if (id !== null && (typeof id !== "string" || !/^[1-9][0-9]{0,19}$/.test(id))) return invalidHealthSetting();
+    patch.channelHealthProbeUserId = id;
+  }
+  if ("channelHealthProbeToken" in body) {
+    const token = typeof body.channelHealthProbeToken === "string" ? body.channelHealthProbeToken.trim() : body.channelHealthProbeToken;
+    if (token !== null && (typeof token !== "string" || !/^[ -~]{1,4096}$/.test(token))) return invalidHealthSetting();
+    if (token && !rt.store.secretsEncrypted) {
+      return json({ error: "保存渠道测活令牌需要配置加密密钥", code: "SECRET_KEY_MISSING" }, 400);
+    }
+    patch.channelHealthProbeToken = token;
+  }
   if (body?.refreshIntervalSec != null)
     patch.refreshIntervalSec = Math.max(10, Number(body.refreshIntervalSec) || 60);
   if (body?.lowBalanceUsd != null)
@@ -83,7 +108,9 @@ export const PUT = withAuth(async (request, rt) => {
     patch.refreshIntervalSec !== rt.store.settings.refreshIntervalSec;
   const needsImmediateCleanup = hasRetention && patch.historyRetentionDays != null &&
     (previousRetention == null || patch.historyRetentionDays < previousRetention);
+  const enableChannelHealth = patch.channelHealthEnabled === true && rt.store.settings.channelHealthEnabled !== true;
   const settings = await rt.store.updateSettings(patch);
+  if (enableChannelHealth) rt.channelHealth?.wake();
   if (hasRetention) rt.history.syncCleanupSchedule();
   if (refreshIntervalChanged) {
     restartPolling(rt);
@@ -92,5 +119,5 @@ export const PUT = withAuth(async (request, rt) => {
   }
   // 新设或缩短为有限期限时立即执行一次；同一策略的普通保存仍遵守每日一次的节奏。
   if (needsImmediateCleanup) await rt.history.runScheduledCleanup({ force: true });
-  return json({ settings, history: await rt.history.getSummary(), tz: businessTimeZone(), secretsEncrypted: rt.store.secretsEncrypted });
+  return json({ settings, channelHealthHasProbeToken: Boolean(rt.store.channelHealthProbeToken), history: await rt.history.getSummary(), tz: businessTimeZone(), secretsEncrypted: rt.store.secretsEncrypted });
 });

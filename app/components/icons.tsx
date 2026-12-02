@@ -27,6 +27,11 @@ const PATHS: Record<string, React.ReactNode> = {
       <path d="M4.6 4.75h.01M4.6 11.25h.01" />
     </>
   ),
+  health: (
+    <>
+      <path d="M1.5 8h2.6l1.7-4.2 2.4 8.4 2-5.4 1.2 1.2h3.1" />
+    </>
+  ),
   usage: <path d="M1.5 8.5h3l2-5.5 3 10 2-4.5h3" />,
   my: (
     <>

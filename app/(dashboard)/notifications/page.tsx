@@ -11,7 +11,7 @@ import { commitOnLeave, useAutoSave, useSaveAction, useSaveQueue } from "../../c
 import Link from "next/link";
 import { App, Button, Form, Grid, Input, InputNumber, Modal, Select, Space, Switch, TimePicker } from "antd";
 import dayjs from "dayjs";
-import { ALERT_RULES, USER_ALERT_RULES } from "../../../lib/alert-rules";
+import { ALERT_RULES, CHANNEL_HEALTH_ALERT_RULES, USER_ALERT_RULES } from "../../../lib/alert-rules";
 import { api } from "../../../lib/client";
 import { DEFAULT_BUSINESS_TIME_ZONE } from "../../../lib/business-time";
 import { SECRET_FIELD_TEXT } from "../../../lib/channel-onboarding";
@@ -74,6 +74,19 @@ const USER_RULES = USER_ALERT_RULES.map((rule) => ({
   key: rule.key,
   title: rule.ev === "userExhaust" ? COPY.users.exhaust : COPY.users.eta,
   desc: rule.ev === "userExhaust" ? COPY.users.exhaustDesc : COPY.users.etaDesc,
+}));
+
+// 「渠道健康」一组的三条（server/channel-health-alerts.js）：渠道自动停用、连续测活失败、恢复正常
+const CHANNEL_HEALTH_RULES = CHANNEL_HEALTH_ALERT_RULES.map((rule) => ({
+  ev: rule.ev,
+  key: rule.key,
+  title: rule.text,
+  desc:
+    rule.ev === "channelAutoDisabled"
+      ? COPY.channelHealth.autoDisabledDesc
+      : rule.ev === "channelProbeFailed"
+        ? COPY.channelHealth.probeFailedDesc
+        : COPY.channelHealth.recoveredDesc,
 }));
 
 // 规则里的数字一组存（PUT /api/notifications/rules）；开关和通知方式的选择另外即时存
@@ -782,7 +795,7 @@ export default function NotificationsPage() {
 
   const notifFailed = !notifLoaded && !!notifErr;
   // 有提醒或日报要发，却没有能用的通知方式：消息会被悄悄丢掉，放在页首提醒
-  const wantsDelivery = [...RULES, ...USER_RULES].some((r) => rules[r.key]) || !!settings?.dailyReport?.enabled;
+  const wantsDelivery = [...RULES, ...USER_RULES, ...CHANNEL_HEALTH_RULES].some((r) => rules[r.key]) || !!settings?.dailyReport?.enabled;
   // 还没有通知方式时整页只放一件事（ui-copy-spec §8.3）：先加通知方式，提醒规则和日报等加好以后再出现
   const noChannelsYet = notifLoaded && channels.length === 0;
   const noDelivery = notifLoaded && !noChannelsYet && wantsDelivery && !channels.some((c) => c.enabled !== false);
@@ -891,6 +904,13 @@ export default function NotificationsPage() {
                   </tr>
                 )}
                 {bigUsers && USER_RULES.map(ruleRow)}
+                <tr className="jy-notifications-group">
+                  <td colSpan={3}>
+                    <h3>{COPY.channelHealth.group}</h3>
+                    <p>{COPY.channelHealth.hint}</p>
+                  </td>
+                </tr>
+                {CHANNEL_HEALTH_RULES.map(ruleRow)}
               </tbody>
             </table>
           </div>

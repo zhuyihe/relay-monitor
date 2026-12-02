@@ -285,6 +285,18 @@ export async function ensureSchema(pool) {
     JOIN reconciliation_rule_segments g ON g.rule_id = s.rule_id
     SET s.segment_id = g.id
     WHERE s.segment_id IS NULL AND g.timing_source = 'legacy'`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS channel_health_state (
+    source_id BINARY(32) NOT NULL, channel_id INT NOT NULL,
+    auto_enabled TINYINT NOT NULL DEFAULT 1, test_models JSON NULL, state_json JSON NULL,
+    PRIMARY KEY (source_id, channel_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS channel_health_attempts (
+    source_id BINARY(32) NOT NULL, channel_id INT NOT NULL, trigger_kind TINYINT NOT NULL,
+    slot_ms BIGINT NOT NULL, attempt_no TINYINT NOT NULL, observed_at_ms BIGINT NOT NULL,
+    model VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL, outcome TINYINT NOT NULL, latency_ms INT UNSIGNED NULL, reason_code VARCHAR(40) NULL,
+    PRIMARY KEY (source_id, channel_id, trigger_kind, slot_ms, model, attempt_no),
+    KEY idx_channel_health_expiry (slot_ms)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await pool.query(`CREATE TABLE IF NOT EXISTS reconciliation_alert_state (
     rule_id VARCHAR(32) NOT NULL,
     event_code VARCHAR(64) NOT NULL,

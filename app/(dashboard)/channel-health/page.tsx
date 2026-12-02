@@ -1,0 +1,599 @@
+"use client";
+import "../../styles/pages/channel-health.css";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { App, Button, Input, Select, Tooltip } from "antd";
+import { CHANNEL_HEALTH_DEFAULTS, CHANNEL_HEALTH_PENDING_JOB_STATES, CHANNEL_HEALTH_STATE_GROUPS } from "../../../lib/channel-health";
+import { api } from "../../../lib/client";
+import { formatZonedTime } from "../../../lib/format";
+import { visibleInterval } from "../../../lib/visible-interval";
+import { ErrorState, PanelSkeleton } from "../../components/data-state";
+import { Icon } from "../../components/icons";
+import { Panel } from "../../components/panel";
+import { useShellPage } from "../../components/shell-context";
+import { StatusTag } from "../../components/status";
+import { COPY } from "./copy";
+import { ChannelHealthDetailDrawer } from "./detail-drawer";
+import { ChannelHealthSettingsDrawer } from "./settings-drawer";
+import { formatAvailability, formatLatency, levelOfHealthState, reasonLabel } from "./types";
+import type {
+  ChannelHealthIncident,
+  ChannelHealthItem,
+  ChannelHealthListResponse,
+  ChannelHealthSettings,
+} from "./types";
+
+const POLL_MS = 60_000;
+const JOB_POLL_MS = 1200;
+
+type OwnStation = { id: string; name?: string; baseUrl?: string; isOwn?: boolean; type?: string; archivedAt?: number | null; monitorEnabled?: boolean };
+
+function HeartbeatStrip({
+  heartbeat,
+  startMs,
+  stepMs,
+  tz,
+  slots = 48,
+}: {
+  heartbeat: string;
+  startMs: number;
+  stepMs: number;
+  tz?: string;
+  slots?: number;
+}) {
+  const chars = (heartbeat || "").slice(-slots).split("");
+  const offset = Math.max(0, (heartbeat || "").length - chars.length);
+  return (
+    <div className="jy-ch-hb">
+      {chars.map((code, idx) => {
+        const slotTime = startMs + (offset + idx) * stepMs;
+        return (
+          <Tooltip key={idx} title={COPY.heartbeatTooltip(formatZonedTime(slotTime, tz), code)}>
+            <span className={`jy-ch-hb-bar jy-ch-hb-bar--${code}`} />
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function ChannelHealthPage() {
+  const { message } = App.useApp();
+
+  const [bootLoading, setBootLoading] = useState(true);
+  const [ownStations, setOwnStations] = useState<OwnStation[]>([]);
+  const [ownStationId, setOwnStationId] = useState("");
+  const [tz, setTz] = useState<string | undefined>(undefined);
+  const [secretsEncrypted, setSecretsEncrypted] = useState(false);
+  const [hasProbeToken, setHasProbeToken] = useState(false);
+  const [settings, setSettings] = useState<ChannelHealthSettings>({
+    ...CHANNEL_HEALTH_DEFAULTS,
+    channelHealthProbeUserId: null,
+  });
+
+  const [stateFilter, setStateFilter] = useState("all");
+  const [upstreamFilter, setUpstreamFilter] = useState<string>("");
+  const [searchText, setSearchText] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+
+  const [data, setData] = useState<ChannelHealthListResponse | null>(null);
+  const [items, setItems] = useState<ChannelHealthItem[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cataloguePending, setCataloguePending] = useState(false);
+  const [loadError, setLoadError] = useState<unknown>(null);
+
+  const [probingMap, setProbingMap] = useState<Record<number, string | null>>({});
+  const [detailChannelId, setDetailChannelId] = useState<number | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedSearch(searchText.trim()), 250);
+    return () => clearTimeout(id);
+  }, [searchText]);
+
+  const loadBoot = useCallback(async () => {
+    setBootLoading(true);
+    try {
+      const [stationsRes, settingsRes] = await Promise.all([api("/api/stations"), api("/api/settings")]);
+      const all: OwnStation[] = Array.isArray(stationsRes) ? stationsRes : stationsRes?.stations || [];
+      const owns = all.filter((s) => s.isOwn && s.type === "newapi" && !s.archivedAt && s.monitorEnabled !== false);
+      if (!aliveRef.current) return;
+      setOwnStations(owns);
+      setOwnStationId((prev) => (prev && owns.some((o) => o.id === prev) ? prev : owns[0]?.id || ""));
+      setTz(settingsRes?.tz || undefined);
+      setSecretsEncrypted(!!settingsRes?.secretsEncrypted);
+      setHasProbeToken(!!settingsRes?.channelHealthHasProbeToken);
+      setSettings({
+        channelHealthEnabled: !!settingsRes?.settings?.channelHealthEnabled,
+        channelHealthIntervalMinutes: Number(settingsRes?.settings?.channelHealthIntervalMinutes || CHANNEL_HEALTH_DEFAULTS.channelHealthIntervalMinutes),
+        channelHealthTimeoutMs: Number(settingsRes?.settings?.channelHealthTimeoutMs || CHANNEL_HEALTH_DEFAULTS.channelHealthTimeoutMs),
+        channelHealthSlowMs: Number(settingsRes?.settings?.channelHealthSlowMs || CHANNEL_HEALTH_DEFAULTS.channelHealthSlowMs),
+        channelHealthProbeUserId: settingsRes?.settings?.channelHealthProbeUserId ?? null,
+      });
+    } catch (err) {
+      if (aliveRef.current) setLoadError(err);
+    } finally {
+      if (aliveRef.current) setBootLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadBoot();
+  }, [loadBoot]);
+
+  const loadList = useCallback(
+    async (cursor?: string | null, silent = false) => {
+      if (!ownStationId) return;
+      if (cursor) setLoadingMore(true);
+      else if (!silent) setLoading(true);
+      try {
+        const qs = new URLSearchParams({ ownStationId });
+        if (stateFilter && stateFilter !== "all") qs.set("state", stateFilter);
+        if (upstreamFilter) qs.set("upstreamId", upstreamFilter);
+        if (debouncedSearch) qs.set("q", debouncedSearch);
+        if (cursor) qs.set("cursor", cursor);
+        const res = (await api(`/api/channel-health?${qs}`)) as ChannelHealthListResponse;
+        if (!aliveRef.current) return;
+        setCataloguePending(false);
+        setLoadError(null);
+        setData(res);
+        setItems((prev) => (cursor ? [...prev, ...res.items] : res.items));
+        setNextCursor(res.nextCursor);
+      } catch (err: any) {
+        if (!aliveRef.current) return;
+        if (err?.code === "CATALOGUE_UNVERIFIED" || err?.status === 409) {
+          setCataloguePending(true);
+          setLoadError(null);
+        } else {
+          setLoadError(err);
+        }
+      } finally {
+        if (aliveRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [ownStationId, stateFilter, upstreamFilter, debouncedSearch],
+  );
+
+  useEffect(() => {
+    if (!ownStationId) return;
+    loadList(null);
+    return visibleInterval(() => loadList(null, true), POLL_MS);
+  }, [ownStationId, loadList]);
+
+  const handleEnableNow = async () => {
+    try {
+      const res = await api("/api/settings", {
+        method: "PUT",
+        body: { channelHealthEnabled: true },
+      });
+      setSettings((prev) => ({ ...prev, channelHealthEnabled: !!res.settings?.channelHealthEnabled }));
+      message.success(COPY.settings.saved);
+      loadList(null, true);
+    } catch {
+      message.error(COPY.settings.saveFailed);
+    }
+  };
+
+  const handleProbe = useCallback(
+    async (channelId: number, model?: string) => {
+      if (!ownStationId) return;
+      setProbingMap((prev) => ({ ...prev, [channelId]: model ?? null }));
+      try {
+        const res = await api(`/api/channel-health/${channelId}/probe?ownStationId=${encodeURIComponent(ownStationId)}`, {
+          method: "POST",
+          body: model ? { model } : {},
+        });
+        const jobs: Array<{ jobId: string; model?: string; state: string }> =
+          Array.isArray(res?.jobs) && res.jobs.length ? res.jobs : res?.jobId ? [{ jobId: res.jobId, state: res.state }] : [];
+        if (!jobs.length) {
+          message.warning(reasonLabel(res?.reasonCode) || COPY.probeRestricted);
+          return;
+        }
+        message.info(COPY.probeSubmitted);
+        const pending = new Set(jobs.map((j) => j.jobId));
+        let worstOutcome = 0;
+        let lastReason = "";
+        while (pending.size > 0 && aliveRef.current) {
+          await new Promise((r) => setTimeout(r, JOB_POLL_MS));
+          if (!aliveRef.current) break;
+          for (const jobId of [...pending]) {
+            try {
+              const st = await api(
+                `/api/channel-health/${channelId}/probe?ownStationId=${encodeURIComponent(ownStationId)}&jobId=${encodeURIComponent(jobId)}`,
+              );
+              if (!CHANNEL_HEALTH_PENDING_JOB_STATES.includes(st.state)) {
+                pending.delete(jobId);
+                const outcome = st.result?.outcome ?? 0;
+                if (outcome >= worstOutcome) {
+                  lastReason = st.result?.reasonCode || st.reasonCode || (outcome === worstOutcome ? lastReason : "");
+                  worstOutcome = outcome;
+                }
+              }
+            } catch {
+              pending.delete(jobId);
+            }
+          }
+        }
+        if (!aliveRef.current) return;
+        await loadList(null, true);
+        if (worstOutcome === 3) message.error(`${COPY.probeFailed}${lastReason ? `：${reasonLabel(lastReason)}` : ""}`);
+        else if (worstOutcome === 2) message.warning(COPY.probeSlow);
+        else if (worstOutcome === 1) message.success(COPY.probePassed);
+        else message.warning(reasonLabel(lastReason) || COPY.probeRestricted);
+      } catch (err: any) {
+        const text = reasonLabel(err?.code) || COPY.probeRestricted;
+        message.warning(text);
+      } finally {
+        if (aliveRef.current) {
+          setProbingMap((prev) => {
+            const next = { ...prev };
+            delete next[channelId];
+            return next;
+          });
+        }
+      }
+    },
+    [ownStationId, loadList, message],
+  );
+
+  const headingExtra = useMemo(
+    () => (
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        {ownStations.length > 1 && (
+          <Select
+            size="small"
+            value={ownStationId}
+            style={{ width: 150 }}
+            options={ownStations.map((s) => ({ value: s.id, label: s.name || s.baseUrl || s.id }))}
+            onChange={(v) => {
+              setOwnStationId(v);
+              setUpstreamFilter("");
+            }}
+          />
+        )}
+        {!settings.channelHealthEnabled && (
+          <Button type="primary" size="small" onClick={handleEnableNow}>
+            {COPY.enableNow}
+          </Button>
+        )}
+        <Button size="small" onClick={() => setSettingsOpen(true)}>
+          {COPY.openSettings}
+        </Button>
+      </div>
+    ),
+    [ownStations, ownStationId, settings.channelHealthEnabled],
+  );
+
+  const handleRefresh = useCallback(async () => {
+    if (!ownStationId) return;
+    // 手动刷新时顺带触发一次渠道目录同步，让新增、改名或删除的渠道立即更新
+    await api("/api/channel-onboarding/sync", { method: "POST" }).catch(() => {});
+    await loadList(null);
+  }, [ownStationId, loadList]);
+
+  useShellPage({
+    asOf: data?.asOf ?? null,
+    tz,
+    autoRefreshMs: POLL_MS,
+    subtitle: COPY.pageSubtitle(settings.channelHealthEnabled, settings.channelHealthIntervalMinutes),
+    headingExtra,
+    onRefresh: ownStationId ? handleRefresh : undefined,
+  });
+
+  const summary = data?.summary || {};
+  const count = (states: readonly string[]) => states.reduce((total, state) => total + (summary[state] || 0), 0);
+  const alertCount = count(CHANNEL_HEALTH_STATE_GROUPS.incidents);
+  const slowCount = count(CHANNEL_HEALTH_STATE_GROUPS.degraded);
+  const healthyCount = summary.healthy || 0;
+  const inactiveCount = count(CHANNEL_HEALTH_STATE_GROUPS.inactive);
+
+  const upstreamOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of items) if (item.upstream) map.set(item.upstream.id, item.upstream.name);
+    for (const inc of data?.incidents || []) if (inc.upstream) map.set(inc.upstream.id, inc.upstream.name);
+    return [{ value: "", label: COPY.allUpstreams }, ...[...map.entries()].map(([value, label]) => ({ value, label }))];
+  }, [items, data?.incidents]);
+
+  const incidentForChannel = useCallback(
+    (channelId: number): ChannelHealthIncident | null =>
+      (data?.incidents || []).find((inc) => inc.channelIds.includes(channelId)) || null,
+    [data?.incidents],
+  );
+
+  if (bootLoading) return <PanelSkeleton lines={6} />;
+
+  if (!ownStations.length) {
+    return (
+      <Panel>
+        <div className="jy-state jy-state--center">
+          <h3>{COPY.noOwnTitle}</h3>
+          <p className="jy-caption">{COPY.noOwnDesc}</p>
+          <div className="actions">
+            <Link href="/stations">
+              <Button type="primary">{COPY.goStations}</Button>
+            </Link>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+
+  return (
+    <div className="jy-ch-page">
+      {/* 顶部 4 格状态摘要 */}
+      <div className="jy-ch-summary">
+        <button
+          type="button"
+          className={`jy-ch-summary-cell${stateFilter === "incidents" ? " is-active" : ""}`}
+          onClick={() => setStateFilter((prev) => (prev === "incidents" ? "all" : "incidents"))}
+        >
+          <span className="jy-ch-summary-label">{COPY.summary.alert}</span>
+          <span className={`jy-ch-summary-val${alertCount > 0 ? " is-crit" : " is-muted"}`}>{alertCount}</span>
+        </button>
+        <button
+          type="button"
+          className={`jy-ch-summary-cell${stateFilter === "degraded" ? " is-active" : ""}`}
+          onClick={() => setStateFilter((prev) => (prev === "degraded" ? "all" : "degraded"))}
+        >
+          <span className="jy-ch-summary-label">{COPY.summary.slow}</span>
+          <span className={`jy-ch-summary-val${slowCount > 0 ? " is-warn" : " is-muted"}`}>{slowCount}</span>
+        </button>
+        <button
+          type="button"
+          className={`jy-ch-summary-cell${stateFilter === "healthy" ? " is-active" : ""}`}
+          onClick={() => setStateFilter((prev) => (prev === "healthy" ? "all" : "healthy"))}
+        >
+          <span className="jy-ch-summary-label">{COPY.summary.healthy}</span>
+          <span className="jy-ch-summary-val is-good">{healthyCount}</span>
+        </button>
+        <button
+          type="button"
+          className={`jy-ch-summary-cell${stateFilter === "inactive" ? " is-active" : ""}`}
+          onClick={() => setStateFilter((prev) => (prev === "inactive" ? "all" : "inactive"))}
+        >
+          <span className="jy-ch-summary-label">{COPY.summary.inactive}</span>
+          <span className="jy-ch-summary-val is-muted">{inactiveCount}</span>
+        </button>
+      </div>
+
+      {cataloguePending ? (
+        <Panel className="jy-ch-panel">
+          <div className="jy-state jy-state--center">
+            <p className="jy-caption">{COPY.cataloguePending}</p>
+            <div className="actions">
+              <Button onClick={handleRefresh}>刷新</Button>
+            </div>
+          </div>
+        </Panel>
+      ) : loadError && !data ? (
+        <Panel className="jy-ch-panel">
+          <ErrorState what={COPY.loadFailed} error={loadError} onRetry={() => loadList(null)} retrying={loading} center />
+        </Panel>
+      ) : (
+        <Panel body={false} className="jy-ch-panel">
+          <div className="jy-ch-toolbar">
+            <div className="jy-ch-pills">
+              {COPY.filters.map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  className={`jy-ch-pill${stateFilter === f.key ? " is-active" : ""}`}
+                  onClick={() => setStateFilter(f.key)}
+                >
+                  {f.label}
+                </button>
+              ))}
+              {(data?.incidents || []).slice(0, 2).map((inc) => {
+                const upName = inc.upstream?.name || COPY.unboundUpstream;
+                const active = Boolean(inc.upstream?.id && upstreamFilter === inc.upstream.id);
+                return (
+                  <Tooltip key={inc.id} title={COPY.incidentText(upName, inc.channelCount, inc.healthState)}>
+                    <button
+                      type="button"
+                      className={`jy-ch-incident-chip${active ? " is-active" : ""}`}
+                      onClick={() =>
+                        inc.upstream?.id && setUpstreamFilter((prev) => (prev === inc.upstream?.id ? "" : inc.upstream?.id || ""))
+                      }
+                    >
+                      {COPY.incidentChip(upName, inc.channelCount)}
+                    </button>
+                  </Tooltip>
+                );
+              })}
+            </div>
+            <div className="jy-ch-controls">
+              <Select
+                size="small"
+                value={upstreamFilter}
+                options={upstreamOptions}
+                onChange={(v) => setUpstreamFilter(v || "")}
+              />
+              <Input
+                size="small"
+                allowClear
+                prefix={<Icon name="search" />}
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder={COPY.searchPlaceholder}
+              />
+            </div>
+          </div>
+
+          {loading && !data ? (
+            <div style={{ padding: 20 }}>
+              <PanelSkeleton lines={5} />
+            </div>
+          ) : items.length === 0 ? (
+            <div className="jy-state jy-state--center" style={{ padding: 36 }}>
+              <p className="jy-caption">{stateFilter !== "all" || upstreamFilter || debouncedSearch ? COPY.emptyMatch : COPY.emptyAll}</p>
+            </div>
+          ) : (
+            <>
+              {/* 桌面表格 */}
+              <div className="jy-ch-table-wrap">
+                <table className="jy-ch-table">
+                  <thead>
+                    <tr>
+                      <th>{COPY.cols.channel}</th>
+                      <th>{COPY.cols.state}</th>
+                      <th>{COPY.cols.heartbeat}</th>
+                      <th className="jy-ch-num">{COPY.cols.latency}</th>
+                      <th className="jy-ch-num">{COPY.cols.availability}</th>
+                      <th>{COPY.cols.models}</th>
+                      <th className="jy-ch-num">{COPY.cols.action}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((item) => {
+                      const isProbing = item.channelId in probingMap;
+                      const rawReason = reasonLabel(item.reasonCode);
+                      const subReason =
+                        item.healthState === "failing"
+                          ? COPY.failedModelsHint(item.failedModelCount, item.modelCount, rawReason)
+                          : rawReason;
+                      return (
+                        <tr key={item.channelId} onClick={() => setDetailChannelId(item.channelId)}>
+                          <td>
+                            <div className="jy-ch-name">{item.name}</div>
+                            <div className="jy-ch-sub">
+                              {item.upstream?.name || COPY.unboundUpstream}
+                              {item.runway?.days != null ? ` · ${COPY.runwayPrefix} ${COPY.runwayDays(item.runway.days)}` : ""}
+                            </div>
+                          </td>
+                          <td>
+                            <StatusTag level={levelOfHealthState(item.healthState)}>
+                              {COPY.stateLabel[item.healthState] || item.healthState}
+                            </StatusTag>
+                            {subReason && <div className="jy-ch-sub">{subReason}</div>}
+                          </td>
+                          <td>
+                            <HeartbeatStrip
+                              heartbeat={item.heartbeat}
+                              startMs={data?.heartbeatStartMs || 0}
+                              stepMs={data?.heartbeatStepMs || 1800000}
+                              tz={tz}
+                              slots={48}
+                            />
+                          </td>
+                          <td className="jy-ch-num">{formatLatency(item.latencyMs)}</td>
+                          <td className="jy-ch-num">{formatAvailability(item.availability24h)}</td>
+                          <td>
+                            <span className="jy-ch-model">
+                              {COPY.modelCountText(item.effectiveModel, item.effectiveModels.length)}
+                            </span>
+                            {item.modelSource === "custom" && <span className="jy-ch-custom-tag">{COPY.customTag}</span>}
+                          </td>
+                          <td className="jy-ch-num">
+                            <Button
+                              size="small"
+                              loading={isProbing}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleProbe(item.channelId);
+                              }}
+                            >
+                              {isProbing ? COPY.probingBtn : COPY.probeBtn}
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* 手机 390 两行列表 */}
+              <div className="jy-ch-mobile">
+                {items.map((item) => {
+                  const isProbing = item.channelId in probingMap;
+                  return (
+                    <div key={item.channelId} className="jy-ch-m-item" onClick={() => setDetailChannelId(item.channelId)}>
+                      <div className="jy-ch-m-top">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="jy-ch-name">{item.name}</div>
+                          <div className="jy-ch-sub">{item.upstream?.name || COPY.unboundUpstream}</div>
+                        </div>
+                        <div style={{ textAlign: "right", flexShrink: 0 }}>
+                          <StatusTag level={levelOfHealthState(item.healthState)}>
+                            {COPY.stateLabel[item.healthState] || item.healthState}
+                          </StatusTag>
+                          <div className="jy-ch-sub jy-ch-num">{formatLatency(item.latencyMs)}</div>
+                        </div>
+                      </div>
+                      <div className="jy-ch-m-bot">
+                        <HeartbeatStrip
+                          heartbeat={item.heartbeat}
+                          startMs={data?.heartbeatStartMs || 0}
+                          stepMs={data?.heartbeatStepMs || 1800000}
+                          tz={tz}
+                          slots={24}
+                        />
+                        <Button
+                          size="small"
+                          loading={isProbing}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleProbe(item.channelId);
+                          }}
+                        >
+                          {isProbing ? COPY.probingBtn : COPY.probeBtn}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {nextCursor && (
+                <div className="jy-ch-more-row">
+                  <Button loading={loadingMore} onClick={() => loadList(nextCursor)}>
+                    {COPY.loadMore}
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </Panel>
+      )}
+
+      <ChannelHealthDetailDrawer
+        open={detailChannelId != null}
+        ownStationId={ownStationId}
+        channelId={detailChannelId}
+        tz={tz}
+        incident={detailChannelId != null ? incidentForChannel(detailChannelId) : null}
+        probing={detailChannelId != null && detailChannelId in probingMap}
+        probingModel={detailChannelId != null ? probingMap[detailChannelId] : null}
+        onClose={() => setDetailChannelId(null)}
+        onProbe={handleProbe}
+        onConfigSaved={() => loadList(null, true)}
+      />
+
+      <ChannelHealthSettingsDrawer
+        open={settingsOpen}
+        settings={settings}
+        hasProbeToken={hasProbeToken}
+        secretsEncrypted={secretsEncrypted}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={({ settings: next, hasProbeToken: nextHas }) => {
+          setSettings(next);
+          setHasProbeToken(nextHas);
+          loadList(null, true);
+        }}
+      />
+    </div>
+  );
+}

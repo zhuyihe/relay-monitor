@@ -1,0 +1,310 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { createChannelHealth } from "./channel-health.js";
+import { aggregateChannelHealth, channelHealthHeartbeat, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
+import { canonicalBillingKey } from "../lib/reconciliation-scope-policy.js";
+import { HEALTH_NOW, MODEL, OK, FAIL, channel, healthFixture } from "./test-support/channel-health-fixture.js";
+
+const halfHour = 1800000;
+const setupClock = (t) => t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: HEALTH_NOW });
+
+test("同一个半小时心跳格保留 15 分钟定时测活中最严重的结果", () => {
+  const slots = [
+    { slotMs: HEALTH_NOW, outcome: 3 },
+    { slotMs: HEALTH_NOW + halfHour / 2, outcome: 1 },
+    { slotMs: HEALTH_NOW + halfHour, outcome: 1 },
+    { slotMs: HEALTH_NOW + halfHour * 1.5, outcome: 2 },
+  ];
+  const expected = "32" + "0".repeat(46);
+  assert.equal(channelHealthHeartbeat(slots, HEALTH_NOW), expected);
+  assert.equal(channelHealthHeartbeat(slots.toReversed(), HEALTH_NOW), expected);
+});
+
+test("同渠道多模型串行探测，失败等待期间下一模型能用释放的并发位", async (t) => {
+  setupClock(t);
+  const second = "flagship";
+  const f = healthFixture([channel(1, { models: [MODEL, second] }), ...[2, 3, 4, 5].map((id) => channel(id))]);
+  const calls = [];
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000, probe: (_, id, { model }) => {
+    const { promise, resolve } = Promise.withResolvers();
+    calls.push({ id, model, resolve });
+    return promise;
+  } });
+  const { sourceId } = service.context("own");
+  await f.store.updateConfig(sourceId, 1, { testModels: [MODEL, second] });
+  const round = service.tick();
+  await setImmediate();
+  assert.deepEqual(calls.map(({ id }) => id), [1, 2, 3, 4]);
+  calls[0].resolve(FAIL);
+  await setImmediate();
+  assert.deepEqual([calls[4].id, calls[4].model], [1, second]);
+  t.mock.timers.tick(25000);
+  await setImmediate();
+  assert.equal(calls.length, 5, "首模型已到复测时间，仍等同渠道另一模型结束");
+  calls.slice(1).forEach(({ resolve }) => resolve(OK));
+  await setImmediate();
+  assert.deepEqual(calls.slice(5).map(({ id, model }) => [id, model]), [[5, MODEL], [1, MODEL]]);
+  calls.slice(5).forEach(({ resolve }) => resolve(OK));
+  await round;
+  const rows = await f.store.jobAttempts(sourceId, 1, 0, HEALTH_NOW);
+  assert.deepEqual(rows.map(({ model, attemptNo }) => [model, attemptNo]), [[second, 1], [MODEL, 1], [MODEL, 2]]);
+});
+
+test("手动优先、每渠道一个任务、最多四个在途且待复测释放并发位", async (t) => {
+  setupClock(t);
+  const f = healthFixture([1, 2, 3, 4, 5, 6].map((id) => channel(id)).concat(channel(7, { status: 3 })));
+  const calls = [];
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000, probe: (_, id) => {
+    const { promise, resolve } = Promise.withResolvers();
+    calls.push({ id, resolve });
+    return promise;
+  } });
+  const round = service.tick();
+  await setImmediate();
+  assert.deepEqual(calls.map(({ id }) => id), [1, 2, 3, 4]);
+  const ctx = service.context("own"), last = ctx.channels.get(7);
+  const [a, b] = await Promise.all([service.submit(ctx, last), service.submit(ctx, last)]);
+  assert.equal(a.jobId, b.jobId);
+  assert.equal(a.state, "queued");
+  assert.equal(await service.getJob(ctx, 6, a.jobId), null, "任务编号绑定渠道");
+  calls[0].resolve(FAIL);
+  await setImmediate();
+  assert.deepEqual(calls.map(({ id }) => id), [1, 2, 3, 4, 7], "等待复测的渠道腾出并发位，先处理手动请求");
+  const reused = await service.submit(ctx, ctx.channels.get(1));
+  assert.equal(reused.state, "waiting");
+  const data = await f.store.states(ctx.sourceId);
+  assert.equal(data.get(1).state.models[MODEL].fault, undefined);
+  assert.equal(f.notifications.length, 0);
+  calls.slice(1).forEach(({ resolve }) => resolve(OK));
+  await setImmediate();
+  assert.deepEqual(calls.slice(5).map(({ id }) => id), [5, 6]);
+  calls.slice(5).forEach(({ resolve }) => resolve(OK));
+  t.mock.timers.tick(24999);
+  await setImmediate();
+  assert.equal(calls.length, 7);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(calls.at(-1).id, 1);
+  calls.at(-1).resolve(OK);
+  await round;
+  assert.equal((await service.getJob(ctx, 1, reused.jobId)).result.attemptNo, 2);
+  assert.equal((await service.getJob(ctx, 7, a.jobId)).result.triggerKind, 1);
+});
+
+test("两次渠道失败才开告警，同上游合并、冷却跨重启、等组内全部恢复才合并发送恢复", async (t) => {
+  setupClock(t);
+  const f = healthFixture([channel(1), channel(2), channel(3, { status: 2 })]);
+  const recovered = new Set();
+  const options = { ...f, retryDelay: () => 25000, probe: async (_, id) => recovered.has(id) ? OK : FAIL };
+  const service = createChannelHealth(f.rt, options);
+  const first = service.tick();
+  await setImmediate();
+  assert.equal(f.notifications.length, 0);
+  t.mock.timers.tick(25000);
+  await first;
+  assert.equal(f.notifications.length, 1);
+  assert.match(f.notifications[0][1], /渠道连续测活失败/);
+  assert.match(f.notifications[0][2], /#1、#2/);
+  assert.equal(await f.store.states(service.context("own").sourceId, 3).then((rows) => rows.size), 0);
+
+  const restarted = createChannelHealth(f.rt, options);
+  await restarted.tick();
+  assert.equal(f.notifications.length, 1);
+  t.mock.timers.tick(halfHour);
+  recovered.add(1);
+  const second = restarted.tick();
+  await setImmediate();
+  t.mock.timers.tick(25000);
+  await second;
+  assert.equal(f.notifications.length, 1, "剩一条故障时保持上游告警范围");
+  recovered.add(2);
+  t.mock.timers.tick(halfHour);
+  await restarted.tick();
+  assert.equal(f.notifications.length, 2);
+  assert.match(f.notifications[1][1], /渠道恢复正常/);
+  assert.match(f.notifications[1][2], /#1、#2/);
+});
+
+test("同渠道多模型失败合并通知，仍有一项故障时保留事件，全部恢复才推送", async (t) => {
+  setupClock(t);
+  const second = "flagship", f = healthFixture([channel(1, { models: [MODEL, second] })]);
+  const healthy = new Set();
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000,
+    probe: async (_, __, { model }) => healthy.has(model) ? OK : FAIL });
+  const { sourceId } = service.context("own");
+  await f.store.updateConfig(sourceId, 1, { testModels: [MODEL, second] });
+  const runWithRetry = async () => {
+    const round = service.tick();
+    await setImmediate();
+    t.mock.timers.tick(25000);
+    await round;
+  };
+  await runWithRetry();
+  assert.equal(f.notifications.length, 1);
+  assert.match(f.notifications[0][2], /影响模型：2 个/);
+  const summary = async () => channelSummary(f.catalogue.channels[0], (await f.store.states(sourceId)).get(1));
+  assert.deepEqual((await summary()).failedModels, [MODEL, second]);
+  assert.equal((await summary()).latencyMs, null);
+  healthy.add(MODEL);
+  t.mock.timers.tick(halfHour);
+  await runWithRetry();
+  assert.equal(f.notifications.length, 1);
+  assert.deepEqual((await summary()).failedModels, [second]);
+  assert.equal((await summary()).latencyMs, 250);
+  healthy.add(second);
+  t.mock.timers.tick(halfHour);
+  await service.tick();
+  assert.equal(f.notifications.length, 2);
+  assert.match(f.notifications[1][1], /渠道恢复正常/);
+});
+
+test("重启后按模型恢复各自持久化的第 2 次测活", async (t) => {
+  setupClock(t);
+  const second = "flagship", f = healthFixture([channel(1, { models: [MODEL, second] })]);
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000, probe: async () => FAIL });
+  const { sourceId } = service.context("own");
+  await f.store.updateConfig(sourceId, 1, { testModels: [MODEL, second] });
+  void service.tick();
+  await setImmediate();
+  const { models } = (await f.store.states(sourceId)).get(1).state;
+  assert.equal(models[MODEL].pending.retryAt, HEALTH_NOW + 25000);
+  assert.equal(models[second].pending.retryAt, HEALTH_NOW + 25000);
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: HEALTH_NOW + 25000 });
+  const restarted = createChannelHealth(f.rt, { ...f, probe: async () => FAIL });
+  await restarted.tick();
+  const attempts = await f.store.jobAttempts(sourceId, 1, 0, HEALTH_NOW);
+  assert.deepEqual(attempts.map((row) => [row.model, row.attemptNo, row.outcome]),
+    [[second, 1, 0], [second, 2, 3], [MODEL, 1, 0], [MODEL, 2, 3]]);
+  assert.equal(f.notifications.length, 1);
+});
+
+test("不开定时测活时允许手动任务，站点级错误不确认故障，目录自动停用独立告警", async () => {
+  const f = healthFixture([channel(1), channel(2, { status: 3 }), channel(3, { status: 3 })]);
+  f.rt.store.settings.channelHealthEnabled = false;
+  f.rt.store.rules.channelsFor = { channelAutoDisabled: ["preferred"] };
+  f.rt.store.channels.push({ id: "preferred" });
+  let now = HEALTH_NOW;
+  let calls = 0;
+  const denied = { success: false, reasonCode: "ADMIN_AUTH_DENIED", latencyMs: null };
+  const service = createChannelHealth(f.rt, { ...f, now: () => now, probe: async () => { calls++; return denied; } });
+  await service.tick();
+  assert.equal(calls, 0);
+  const ctx = service.context("own");
+  const job = await service.submit(ctx, ctx.channels.get(2));
+  await setImmediate();
+  assert.equal((await service.getJob(ctx, 2, job.jobId)).result.reasonCode, "ADMIN_AUTH_DENIED");
+  assert.equal(calls, 1);
+  assert.equal((await service.submit(ctx, ctx.channels.get(2))).reasonCode, "PROBE_COOLDOWN");
+  f.rt.store.settings.channelHealthEnabled = true;
+  now += halfHour;
+  await service.tick();
+  assert.equal(calls, 2);
+  assert.equal(f.notifications.length, 1);
+  assert.deepEqual(f.notifications[0][0], [{ id: "preferred" }]);
+  assert.match(f.notifications[0][1], /渠道自动停用/);
+  assert.match(f.notifications[0][2], /#2、#3/);
+});
+
+test("手动停用渠道跳过定时探测，手动失败照常记录和复测，无故障告警", async (t) => {
+  setupClock(t);
+  const f = healthFixture([channel(1), channel(2, { status: 2 })]), calls = [];
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000, probe: async (_, id) => {
+    calls.push(id);
+    return id === 2 ? FAIL : OK;
+  } });
+  const ctx = service.context("own"), disabled = ctx.channels.get(2);
+  await service.tick();
+  assert.deepEqual(calls, [1]);
+
+  const job = await service.submit(ctx, disabled);
+  await setImmediate();
+  t.mock.timers.tick(25000);
+  await setImmediate();
+  const completed = await service.getJob(ctx, disabled.id, job.jobId);
+  assert.equal(completed.state, "complete");
+  assert.equal(completed.result.observedAtMs, HEALTH_NOW + 25000);
+  const attempts = await f.store.jobAttempts(ctx.sourceId, disabled.id, 1, HEALTH_NOW);
+  assert.deepEqual(attempts.map(({ attemptNo, outcome }) => [attemptNo, outcome]), [[1, 0], [2, 3]]);
+  const saved = (await f.store.states(ctx.sourceId, disabled.id)).get(disabled.id);
+  assert.equal(saved.state.models[MODEL].fault, true);
+  assert.equal(channelSummary(disabled, saved).healthState, "disabled");
+
+  await service.tick();
+  assert.deepEqual(calls, [1, 2, 2]);
+  assert.equal(f.notifications.length, 0);
+});
+
+test("目录确认删除渠道后关闭活动告警", async (t) => {
+  setupClock(t);
+  const stopped = channel(1, { status: 3 }), f = healthFixture([stopped]);
+  const service = createChannelHealth(f.rt, f);
+  const { sourceId } = service.context("own");
+  const key = `ch_health:${sourceId.toString("hex").slice(0, 22)}`;
+  await service.tick();
+  const [opened] = await f.alertRepository.listAlertStates(key);
+  assert.equal(opened.active, true);
+  assert.equal(opened.event_code, "channelAutoDisabled:channel:1");
+
+  f.catalogue.channels = [{ ...stopped, missing: true }];
+  t.mock.timers.tick(60000);
+  await service.tick();
+  const [closed] = await f.alertRepository.listAlertStates(key);
+  assert.equal(closed.active, false);
+  assert.equal(f.notifications.length, 1, "删除渠道没有产生恢复通知");
+});
+
+test("模型优先次序和轻量白名单，避免隐式选择生图与推理模型", () => {
+  const entry = channel(1, { models: [MODEL, "custom"], testModel: "new-api-choice" });
+  assert.deepEqual(effectiveTestModels(entry, { testModels: ["custom", "removed", MODEL, "custom"] }),
+    { effectiveModels: ["custom", MODEL], modelSource: "custom" });
+  assert.deepEqual(effectiveTestModels(entry, { testModels: [] }), { effectiveModels: ["new-api-choice"], modelSource: "newapi" });
+  assert.deepEqual(effectiveTestModels(channel(2), {}), { effectiveModels: [MODEL], modelSource: "allowlist" });
+  assert.deepEqual(effectiveTestModels(entry, { testModels: ["removed"] }), { effectiveModels: [], modelSource: "custom" });
+  assert.equal(channelSummary(entry, { testModels: ["removed"] }).healthState, "needs_model");
+  const summary = channelSummary(entry, { testModels: ["removed", MODEL, "custom"], state: { models: {
+    removed: { fault: true, latencyMs: 9999 }, [MODEL]: { determined: "slow", latencyMs: 3500 },
+    custom: { determined: "healthy", latencyMs: 225 },
+  } } });
+  assert.deepEqual([summary.healthState, summary.latencyMs, summary.failedModels], ["slow", 3500, []]);
+  const expensive = channel(2, { models: ["gpt-image-1", "o3", "gpt-4o-mini-reasoning"] });
+  assert.equal(channelSummary(expensive).healthState, "needs_model");
+});
+
+test("仅用已确认来源与当前 Key 做账号、共享 Key 和渠道三级归因", async () => {
+  const f = healthFixture([channel(1), channel(2), channel(3), channel(4)]);
+  const up = f.stations.get("up"), other = { ...up, id: "second", verifiedIdentity: { ...up.verifiedIdentity, accountId: "18" } };
+  f.stations.set(other.id, other);
+  f.rt.channelOnboarding.getMonitorLinks = () => [];
+  const binding = (station, ids) => ({
+    enabled: true, ownStationId: "own", ownSource: { namespaceKey: "one" }, upstreamStationId: station.id,
+    tokenId: 4, canonicalKey: canonicalBillingKey(station, station.verifiedIdentity, 4),
+    channels: ids.map((channelId) => ({ channelId })),
+    keyVerification: { source: "own_channel_keys", stationId: "own", upstreamStationId: station.id, tokenId: 4,
+      keys: ids.map((channelId) => ({ channelId, fingerprint: "kept-private" })) },
+  });
+  f.rt.reconciliation = { listRules: async () => [binding(up, [1, 3]), binding(other, [2]), { ...binding(up, [4]), ownSource: { namespaceKey: "old" } }] };
+  const ctx = createChannelHealth(f.rt, f).context("own");
+  const byChannel = await confirmedChannelAttribution(f.rt, ctx);
+  assert.equal(byChannel.has(4), false);
+  const items = [...ctx.channels.values()].map((item) => channelSummary(item, {}, byChannel.get(item.id)));
+  assert.deepEqual(aggregateChannelHealth([items[0], items[1], items[3]]).map((group) => group.level), ["key", "channel"]);
+  assert.deepEqual(aggregateChannelHealth(items).map((group) => group.level), ["upstream", "channel", "channel"]);
+  assert.doesNotMatch(JSON.stringify(items), /kept-private/);
+});
+
+test("保留期清理每小时运行一次，功能关闭时也清理", async (t) => {
+  setupClock(t);
+  const f = healthFixture();
+  t.mock.method(f.store, "cleanup");
+  f.rt.store.settings.channelHealthEnabled = false;
+  const service = createChannelHealth(f.rt, f);
+  await service.tick();
+  t.mock.timers.tick(3599999);
+  await service.tick();
+  assert.equal(f.store.cleanup.mock.callCount(), 1);
+  t.mock.timers.tick(1);
+  await service.tick();
+  assert.equal(f.store.cleanup.mock.callCount(), 2);
+});

@@ -2982,3 +2982,27 @@ test("给用户站减负：渠道目录同步（每 5 分钟）读到的渠道�
   const changed = { ...f.own, authVersion: 99 };
   assert.equal(sharedOwnChannelList(f.rt, changed), null);
 });
+
+test("渠道健康目录留存测活模型和停用时间，令牌轮换保留命名空间，换自营账号隔离", async () => {
+  const station = { id: "own", isOwn: true, type: "newapi", userId: "7", baseUrl: "https://own.test", authVersion: 1 };
+  const { rt } = fixture([station]);
+  let catalogue;
+  const repository = { getCatalogue: async () => catalogue, listLinks: async () => [],
+    saveCatalogue: async (value) => { catalogue = structuredClone(value); } };
+  const projections = { models: ["gpt-4o-mini"], testModel: "gpt-4o-mini", autoBan: true, statusTime: 1800000000000 };
+  const module = await createChannelOnboardingModule(rt, {
+    repository, queryIdentity: legacyIdentity, queryChannels: async () => [{ id: 1, name: "渠道", status: 3, ...projections }],
+  }).load();
+  await module.sync();
+  for (const [key, value] of Object.entries(projections)) assert.deepEqual(catalogue.channels[0][key], value);
+  const first = module.getSourceCatalogue();
+  assert.equal(first.verified, true);
+  station.authVersion++;
+  assert.equal(module.getSourceCatalogue().verified, false);
+  await module.sync();
+  assert.equal(module.getSourceCatalogue().ownSource.namespaceKey, first.ownSource.namespaceKey);
+  station.authVersion++;
+  station.userId = "8";
+  await module.sync();
+  assert.notEqual(module.getSourceCatalogue().ownSource.namespaceKey, first.ownSource.namespaceKey);
+});
