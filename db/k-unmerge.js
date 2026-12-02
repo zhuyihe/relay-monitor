@@ -3,6 +3,7 @@
 // 它下一次保存会整表重写、把这里改回去的盖掉，绑定改回了日志却写成已退回就退不了了，所以 --apply 要你明说服务已经停了。
 // 只想改回其中一次：加 --merge <编号>（编号在列出的第一行）。账本不动，改回也不触发重结。
 // 用法见 deploy/README.md「合并重复上游以后想改回去」
+import { pathToFileURL } from "node:url";
 import { getPool } from "./pool.js";
 import { describeUndo, listMerges, undoMergeRows } from "./upstream-merge-repository.js";
 import { errorLogLine } from "../lib/log.js";
@@ -40,7 +41,7 @@ export function undoReportLines({ merges, applied }) {
 }
 
 // 独立运行：node db/k-unmerge.js [--merge <编号>] [--apply]
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try { process.loadEnvFile(".env"); } catch {}
   try { process.loadEnvFile(".env.local"); } catch {}
   const at = process.argv.indexOf("--merge");

@@ -1,6 +1,7 @@
 // 主密钥丢了、或者配错了又找不回时用：把库里解不开的登录信息清空，会话密钥在下次启动时重新生成，之后到页面上重新填。
 // 解得开的（配着加密时用的密钥）和本来就是明文的都不动。
 // 先不带参数运行，列出要清的；确认后加 --yes 才真的清。用法见 deploy/README.md「加密密钥丢了怎么办」
+import { pathToFileURL } from "node:url";
 import { getPool } from "./pool.js";
 import { readStoreRows } from "./store.js";
 import { canOpen, cipherKeyId, isCiphertext, loadSecretKey, META_SECRETS, metaAad, secretSlots } from "./secrets.js";
@@ -69,7 +70,7 @@ export function resetReportLines({ cleared, metaReset, keyIds, applied }, { secr
 }
 
 // 独立运行：node db/reset-secrets.js [--yes]
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try { process.loadEnvFile(".env"); } catch {}
   try { process.loadEnvFile(".env.local"); } catch {}
   let secretKey;

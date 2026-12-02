@@ -18,6 +18,8 @@ import { defineReconciliationRepositoryContract } from "../server/test-support/r
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Store } from "./store.js";
 import { isCiphertext, secretKeyOf } from "./secrets.js";
@@ -124,6 +126,48 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
   assert.equal(database.name, "relay_monitor_test");
   assert.match(database.version, /^8\./);
   assert.match(database.sqlMode, /STRICT_TRANS_TABLES|STRICT_ALL_TABLES/);
+  await t.test("v1 CLI 从空业务库导入，第二批失败能回滚，修复后可重试", async (t) => {
+    await ensureSchema(pool);
+    await pool.query("DELETE FROM stations");
+    await pool.query("DELETE FROM history_points");
+    await pool.query("DELETE FROM meta WHERE k <> 'reconciliation_ledger_backfill_v1'");
+    const dir = await mkdtemp(join(tmpdir(), "relay-v1-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const project = join(dir, "含空格的 项目");
+    await symlink(fileURLToPath(new URL("../", import.meta.url)), project);
+    const cli = (...args) => spawnSync(process.execPath, ["--preserve-symlinks-main", ...args], {
+      cwd: project, env: { ...process.env, V1_DATA_DIR: dir }, encoding: "utf8" });
+    const migrate = () => cli(join(project, "db/migrate.js"));
+    const empty = migrate();
+    assert.equal(empty.status, 0, empty.stderr);
+    assert.match(empty.stdout, /未找到 v1 数据/);
+    // 部分旧目录只有账号或设置，没有建过站点。
+    await writeFile(join(dir, "stations.json"), JSON.stringify({ settings: { refreshIntervalSec: 90 } }));
+    assert.match(migrate().stdout, /0 个站点，0 个历史点/);
+    assert.equal((await pool.query("SELECT JSON_EXTRACT(v, '$.refreshIntervalSec') AS seconds FROM meta WHERE k='settings'"))[0][0].seconds, 90);
+    await pool.query("DELETE FROM meta WHERE k IN ('settings','v1_imported')");
+    await writeFile(join(dir, "stations.json"), JSON.stringify({ stations: [{ id: "b" }, { id: "a" }], settings: { refreshIntervalSec: 90 } }));
+    await writeFile(join(dir, "history.json"), "{bad");
+    assert.notEqual(migrate().status, 0);
+    const points = Array.from({ length: 5001 }, (_, i) => i ? [i + 1, 2, 3] : [1, 2]);
+    // 第一个 5000 行批次成功，下一批使用超过 VARCHAR(32) 的旧站点 ID，验证真实 SQL 错误也会回滚。
+    await writeFile(join(dir, "history.json"), JSON.stringify({ b: points.slice(0, 5000), ["x".repeat(33)]: [points[5000]] }));
+    assert.notEqual(migrate().status, 0);
+    for (const table of ["stations", "history_points"]) assert.equal((await pool.query(`SELECT COUNT(*) AS n FROM ${table}`))[0][0].n, 0);
+    assert.deepEqual((await pool.query("SELECT k FROM meta WHERE k IN ('settings','v1_imported')"))[0], []);
+    await writeFile(join(dir, "history.json"), JSON.stringify({ b: points }));
+    const imported = migrate();
+    assert.equal(imported.status, 0, imported.stderr);
+    assert.match(imported.stdout, /2 个站点，5001 个历史点/);
+    assert.deepEqual((await pool.query("SELECT id FROM stations ORDER BY pos"))[0].map((r) => r.id), ["b", "a"]);
+    assert.deepEqual((await pool.query("SELECT used FROM history_points WHERE t <= 2 ORDER BY t"))[0].map((r) => r.used), [0, 3]);
+    assert.match(migrate().stdout, /库中已有数据/);
+    for (const name of ["reset-secrets", "k-unmerge"]) {
+      const preview = cli(join(project, `db/${name}.js`));
+      assert.equal(preview.status, 0, preview.stderr);
+      assert.ok(preview.stdout.trim());
+    }
+  });
   await seedLegacySchema(pool);
   const reconciliation = new ReconciliationRepository(pool);
   const onboarding = new ChannelOnboardingRepository(pool);
