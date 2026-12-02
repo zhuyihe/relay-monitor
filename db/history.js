@@ -1,7 +1,7 @@
 // 余额历史快照 + 耗尽预测：算法与 v1（lib/history.js）逐字一致。
 // 原始快照可长期保留；内存只保存独立的近期热窗口，日汇总用于长期分析。
 // 日汇总按业务时区划日（lib/business-time.js），与经营分析、利润窗口同一日界线。
-import { businessTimeZone, dayBoundsInTz, dayKeyInTz } from "../lib/business-time.js";
+import { businessTimeZone, dayBoundsInTz, dayKeyInTz, shiftDayLabel } from "../lib/business-time.js";
 import { SPEND_BASIS, dailyBurn, spendView } from "../lib/upstream-spend.js";
 const MAX_POINTS = 5000; // 每站上限
 const HOT_AGE_MS = 30 * 24 * 3600 * 1000; // 仅运行时热数据窗口
@@ -150,7 +150,8 @@ export class History {
     // { stationId: { rows: [{ day, usd }, ...], denied } }：上游自己那边读到的每天花费（server/upstream-spend.js 读、存、推进来），predict 用；
     // denied：对方不给读以前的用量（没有 rows 时页面据此写「读不到」）
     this.dailySpend = new Map();
-    this._balanceDays = new Map(); // 站点 id → { key, days }：balanceDays 的缓存
+    this._balanceDays = new Map(); // 站点 → 最近 30 天的已落库日汇总
+    this._firstDay = new Map();
   }
 
   // 一个上游每天花费的最新一份（按日期升序）；没读到就只记 denied，predict 退回余额快照的老办法
@@ -164,35 +165,21 @@ export class History {
   //   state：ok 读到了 / denied 对方不给读以前的用量 / pending 读不到（新上游正在读，或读失败后台会再试）
   //   days：[{ day, usd }] 按日期升序、业务时区；最后一个是今天（到现在，today 是调用方给的 { usd, estimate }；没有就不放）。
   //         ok 时是上游自己那边读到的整天；denied / pending 时是控制台自己的余额快照里每天下降的数（从开始监控那天起，没快照的天不出现），source 写 balance
-  //   since：开始监控的日期（最早一个余额快照在业务时区是哪天；只留 30 天热数据，更早的就是窗口开头），没有快照是 null
-  dailySpendView(stationId, today = null) {
+  //   since：站点添加日期，老站缺创建时间时用全库最早的余额日汇总并标明来源。
+  dailySpendView(stationId, today = null, createdAt = null) {
     stationId = String(stationId);
     const tz = businessTimeZone();
     const todayKey = dayKeyInTz(Date.now(), tz);
     const entry = this.dailySpend.get(stationId);
     const view = spendView(entry?.rows, { denied: entry?.denied, today: todayKey });
-    const snapshots = this.data[stationId] || [];
-    const days = view.state === "ok" ? view.days : this.balanceDays(stationId, todayKey, tz);
-    if (today && Number.isFinite(Number(today.usd))) days.push({ day: todayKey, usd: Math.round(Number(today.usd) * 10000) / 10000 });
-    return { state: view.state, source: view.state === "ok" ? "upstream" : "balance", days, since: snapshots.length ? dayKeyInTz(snapshots[0][0], tz) : null, todayEstimate: !!today?.estimate };
-  }
-
-  // 余额快照里每天下降的数（今天以前的整天，下降按后一快照所在的天计，充值不算）；一遍扫完，按最后一个快照缓存，页面反复来取不重算
-  balanceDays(stationId, todayKey, tz) {
-    const arr = this.data[stationId] || [];
-    const key = `${arr.length}|${arr.length ? arr[arr.length - 1][0] : 0}|${todayKey}`;
-    const hit = this._balanceDays.get(stationId);
-    if (hit?.key === key) return hit.days.map((day) => ({ ...day }));
-    const byDay = new Map();
-    for (let i = 0; i < arr.length; i += 1) {
-      const day = dayKeyInTz(arr[i][0], tz);
-      if (day >= todayKey) break;
-      const drop = i ? arr[i - 1][1] - arr[i][1] : 0;
-      byDay.set(day, (byDay.get(day) || 0) + (drop > 0 ? drop : 0));
-    }
-    const days = [...byDay].map(([day, usd]) => ({ day, usd: Math.round(usd * 10000) / 10000 }));
-    this._balanceDays.set(stationId, { key, days });
-    return days.map((day) => ({ ...day }));
+    const from = shiftDayLabel(todayKey, -30);
+    const days = view.state === "ok" ? view.days : [...(this._balanceDays.get(stationId) || [])]
+      .filter(([day]) => day >= from && day < todayKey).sort(([a], [b]) => a.localeCompare(b)).map(([day, usd]) => ({ day, usd }));
+    if (today?.usd != null && Number.isFinite(Number(today.usd))) days.push({ day: todayKey, usd: Math.round(Number(today.usd) * 10000) / 10000 });
+    const added = Date.parse(createdAt);
+    const since = Number.isFinite(added) ? dayKeyInTz(added, tz) : this._firstDay.get(stationId) ?? null;
+    return { state: view.state, source: view.state === "ok" ? "upstream" : "balance", days, since,
+      sinceSource: Number.isFinite(added) ? "added" : since ? "record" : null, todayEstimate: !!today?.estimate };
   }
 
   async load() {
@@ -214,6 +201,15 @@ export class History {
     const [cleanupRows] = await this.pool.query("SELECT v FROM meta WHERE k = ?", [CLEANUP_META_KEY]);
     if (cleanupRows.length) this.cleanup = cleanupState(cleanupRows[0].v);
     await this.ensureDailyUsage();
+    const from = shiftDayLabel(dayKeyInTz(Date.now(), businessTimeZone()), -30);
+    this._balanceDays.clear();
+    const [days] = await this.pool.query("SELECT station_id, DATE_FORMAT(date, '%Y-%m-%d') AS day, used_usd FROM station_daily_usage WHERE date >= ?", [from]);
+    for (const row of days) {
+      if (!this._balanceDays.has(row.station_id)) this._balanceDays.set(row.station_id, new Map());
+      this._balanceDays.get(row.station_id).set(row.day, Number(row.used_usd));
+    }
+    const [first] = await this.pool.query("SELECT station_id, DATE_FORMAT(MIN(date), '%Y-%m-%d') AS day FROM station_daily_usage GROUP BY station_id");
+    this._firstDay = new Map(first.map((row) => [row.station_id, row.day]));
     await this.runScheduledCleanup();
     return this;
   }
@@ -262,6 +258,17 @@ export class History {
         "INSERT INTO station_daily_usage (station_id, date, used_usd) VALUES ? ON DUPLICATE KEY UPDATE used_usd = VALUES(used_usd), updated_at = CURRENT_TIMESTAMP",
         [values.map((row) => [row.stationId, row.date, row.usd])]
       );
+    }
+    const keepFrom = shiftDayLabel(dayKeyInTz(today.startMs, tz), -30);
+    const rewriteFrom = dayKeyInTz(windowStart, tz);
+    for (const id of ids) {
+      const days = this._balanceDays.get(id) || new Map();
+      for (const day of days.keys()) if (day < keepFrom || day >= rewriteFrom) days.delete(day);
+      this._balanceDays.set(id, days);
+    }
+    for (const row of values) {
+      this._balanceDays.get(row.stationId).set(row.date, row.usd);
+      if (!this._firstDay.has(row.stationId)) this._firstDay.set(row.stationId, row.date);
     }
   }
 
@@ -430,6 +437,8 @@ export class History {
     this._purged.add(stationId);
     delete this.data[stationId];
     this.dailySpend.delete(stationId);
+    this._balanceDays.delete(stationId);
+    this._firstDay.delete(stationId);
     this._pending = this._pending.filter(([id]) => String(id) !== stationId);
     this._removed.add(stationId);
     if (this._saveTimer) {

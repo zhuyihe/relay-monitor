@@ -1277,6 +1277,17 @@ async function openIssuePage(t, viewport, { code = "AUTHENTICATION_FAILED", reta
   return { page, tests };
 }
 
+test("上游列表在桌面和手机标明最后成功的余额和时间", async t => {
+  const { page } = await openIssuePage(t, undefined, { code: "UPSTREAM_REQUEST_FAILED", retained: { remaining: 12.5, lastSuccessfulAt: "2026-11-21T07:15:00Z" } });
+  for (const [width, selector] of [[1440, ".jy-stations-table tbody tr"], [375, ".jy-stations-m li"]]) {
+    await page.setViewportSize({ width, height: 900 });
+    const row = page.locator(selector).filter({ hasText: "邮箱密码登录" }).first();
+    await row.getByText("¥12.50", { exact: true }).waitFor();
+    await row.getByText(`上次成功 ${formatAsOfTime("2026-11-21T07:15:00Z", "Asia/Shanghai")}`, { exact: true }).waitFor();
+    assert.equal(await row.getByRole("button", { name: /邮箱密码登录：读不到/ }).isVisible(), true);
+  }
+});
+
 test("上游列表：读不到余额的问题收进名字后面的感叹号，登录问题补充续期跳转，气泡保留详细原因和更新入口", async (t) => {
   const { page, tests } = await openIssuePage(t, undefined);
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -2499,7 +2510,7 @@ test("统一时间组件：余额趋势确认后才切换小时范围，用户�
 
 test("余额趋势「每天花了多少」：余额小标题和查看范围在一行、细线、近 30 天的柱子（今天浅色、加进来那天一条虚线）、悬停写花费；电脑 1440×900 弹窗不用滚", async (t) => {
   const keys = dayKeys30();
-  const dailySpend = { state: "ok", source: "upstream", since: "2026-10-20", todayEstimate: false, days: keys.map((day, i) => ({ day, usd: i === 29 ? 3 : i === 24 ? 10.2 : i % 3 === 0 ? 0 : 5 })) };
+  const dailySpend = { state: "ok", source: "upstream", sinceSource: "added", since: "2026-10-20", todayEstimate: false, days: keys.map((day, i) => ({ day, usd: i === 29 ? 3 : i === 24 ? 10.2 : i % 3 === 0 ? 0 : 5 })) };
   const { page, modal } = await openTrendDaily(t, dailySpend);
   await page.setViewportSize({ width: 1440, height: 900 });
   await modal.getByRole("heading", { name: "余额", exact: true }).waitFor();
@@ -2536,15 +2547,21 @@ test("余额趋势「每天花了多少」：余额小标题和查看范围在�
 
 test("余额趋势「每天花了多少」：上游不给读以前的用量（小标题下一行灰字、柱子从加进来那天画起）、读不到（先用余额算、不放重新读取）、近 30 天没花钱、这种上游没有这个数（不画这一块）", async (t) => {
   const keys = dayKeys30();
-  const denied = await openTrendDaily(t, { state: "denied", source: "balance", since: "2026-10-27", todayEstimate: true, days: keys.slice(25).map((day) => ({ day, usd: 4 })) });
-  await denied.modal.getByText("这个上游不给读以前的用量，从加进来那天起算。", { exact: true }).waitFor();
+  const denied = await openTrendDaily(t, { state: "denied", source: "balance", sinceSource: "record", since: "2026-10-27", todayEstimate: true, days: keys.slice(25).map((day) => ({ day, usd: 4 })) });
+  await denied.modal.getByText("这个上游不给读以前的用量，图中按已记录的余额变化估算。", { exact: true }).waitFor();
+  await denied.modal.getByText("10月27日 最早记录", { exact: true }).waitFor();
+  const chart = denied.modal.locator(".jy-trend-daily .jy-chart-stack");
+  await chart.focus();
+  for (let i = 0; i < 7; i++) await chart.press("ArrowLeft");
+  assert.match(await chart.locator(".jy-tip").innerText(), /花费[\s\S]*—/);
+  await chart.press("Escape");
   await denied.modal.locator(".jy-trend-daily path.jy-chart-bar").first().waitFor();
   assert.equal(await denied.modal.locator(".jy-trend-daily path.jy-chart-bar").count(), 5, "柱子只从加进来那天起画");
-  const pending = await openTrendDaily(t, { state: "pending", source: "balance", since: "2026-10-30", todayEstimate: true, days: keys.slice(27).map((day) => ({ day, usd: 2 })) });
-  await pending.modal.getByText("加进来以前的用量还在读，读到后自动补上。", { exact: true }).waitFor();
+  const pending = await openTrendDaily(t, { state: "pending", source: "balance", sinceSource: "added", since: "2026-10-30", todayEstimate: true, days: keys.slice(27).map((day) => ({ day, usd: 2 })) });
+  await pending.modal.getByText("正在读取上游以前的用量，图中先按已记录的余额变化估算。", { exact: true }).waitFor();
   await pending.modal.locator(".jy-trend-daily path.jy-chart-bar").first().waitFor();
   assert.equal(await pending.modal.locator(".jy-trend-daily").getByRole("button").count(), 0, "不放「重新读取」");
-  const none = await openTrendDaily(t, { state: "ok", source: "upstream", since: "2026-09-01", todayEstimate: false, days: keys.map((day) => ({ day, usd: 0 })) });
+  const none = await openTrendDaily(t, { state: "ok", source: "upstream", sinceSource: "added", since: "2026-09-01", todayEstimate: false, days: keys.map((day) => ({ day, usd: 0 })) });
   await none.modal.getByText("近 30 天没有花费。", { exact: true }).waitFor();
   const absent = await openTrendDaily(t, { state: "none", source: null, since: null, todayEstimate: false, days: [] });
   await absent.modal.getByRole("heading", { name: "余额", exact: true }).waitFor();
@@ -2554,7 +2571,7 @@ test("余额趋势「每天花了多少」：上游不给读以前的用量（�
 test("余额趋势「每天花了多少」：「加进来」的字在图顶上专门留的一行里、不压在柱子上（柱子很高、线靠右也一样）；横轴只有头尾两个刻度", async (t) => {
   const keys = dayKeys30();
   // 柱子很高，加进来是 3 天前：线在最右边
-  const { page, modal } = await openTrendDaily(t, { state: "ok", source: "balance", since: "2026-10-30", todayEstimate: false, days: keys.map((day) => ({ day, usd: 40 })) });
+  const { page, modal } = await openTrendDaily(t, { state: "ok", source: "balance", sinceSource: "added", since: "2026-10-30", todayEstimate: false, days: keys.map((day) => ({ day, usd: 40 })) });
   const label = modal.locator(".jy-trend-daily .jy-bars-marker");
   await label.waitFor();
   await modal.locator(".jy-trend-daily path.jy-chart-bar").first().waitFor();
@@ -2571,7 +2588,7 @@ test("余额趋势「每天花了多少」：「加进来」的字在图顶上�
   const xTicks = await modal.locator(".jy-trend-daily svg text.tick-label:not(.jy-bars-marker)").allTextContents();
   assert.deepEqual(xTicks.filter((tick) => /日$|今天$/.test(tick)), ["10月4日", "今天"], `横轴只标头尾：${xTicks}`);
   // 线靠左时字在线的右边
-  const left = await openTrendDaily(t, { state: "ok", source: "upstream", since: "2026-10-12", todayEstimate: false, days: keys.map((day) => ({ day, usd: 40 })) });
+  const left = await openTrendDaily(t, { state: "ok", source: "upstream", sinceSource: "added", since: "2026-10-12", todayEstimate: false, days: keys.map((day) => ({ day, usd: 40 })) });
   const leftLabel = left.modal.locator(".jy-trend-daily .jy-bars-marker"); await leftLabel.waitFor();
   await left.modal.evaluate((el) => new Promise((resolve) => { let last = ""; let same = 0; const tick = () => { const r = JSON.stringify(el.getBoundingClientRect()); same = r === last ? same + 1 : 0; last = r; same >= 5 ? resolve(null) : requestAnimationFrame(tick); }; tick(); }));
   assert.ok((await leftLabel.boundingBox()).x >= (await left.modal.locator(".jy-trend-daily .day-rule").boundingBox()).x - 1, "线靠左时字在线的右边");
@@ -2579,10 +2596,10 @@ test("余额趋势「每天花了多少」：「加进来」的字在图顶上�
 
 test("余额趋势「每天花了多少」（手机 375）：弹窗整屏、柱子高 132、往下滚能看到", async (t) => {
   const keys = dayKeys30();
-  const { page, modal } = await openTrendDaily(t, { state: "ok", source: "upstream", since: "2026-10-20", todayEstimate: false, days: keys.map((day, i) => ({ day, usd: i % 4 === 0 ? 0 : 6 })) }, { viewport: { width: 375, height: 812 } });
+  const { page, modal } = await openTrendDaily(t, { state: "ok", source: "upstream", sinceSource: "added", since: "2026-10-20", todayEstimate: false, days: keys.map((day, i) => ({ day, usd: i % 4 === 0 ? 0 : 6 })) }, { viewport: { width: 375, height: 812 } });
   await modal.getByRole("heading", { name: "每天花了多少", exact: true }).scrollIntoViewIfNeeded();
   await modal.locator(".jy-trend-daily .jy-chart svg").waitFor();
-  assert.equal(await modal.locator(".jy-trend-daily .jy-chart").evaluate((node) => Math.round(node.getBoundingClientRect().height)), 132);
+  assert.equal(await modal.locator(".jy-trend-daily .jy-chart").evaluate((node) => node.clientHeight), 132);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), "不横向滚动");
   if (process.env.UI_SHOT_DIR) { await page.waitForTimeout(400); await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/trend-daily-375x812.png` }); }
 });

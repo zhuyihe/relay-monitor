@@ -247,3 +247,24 @@ test("真的 mysql2 连接池走流式读：窗口那条一行一行交，不一
   assert.equal(streamed.length, 1);
   assert.deepEqual(streamed[0].params, [["a", "b"], 100, 200]);
 });
+
+test("一分钟一条的站点重启后，近 30 天取日汇总，没采到的天和零消费分别保留", async (t) => {
+  const now = dayStartInTz("2026-11-01", "Asia/Shanghai") + 3600000;
+  t.mock.method(Date, "now", () => now);
+  const points = Array.from({ length: 30 * 1440 }, (_, i) => ({ station_id: "up", t: now - (30 * 1440 - i) * 60000, remaining: 10, used: 0 }));
+  const days = Array.from({ length: 30 }, (_, i) => ({ station_id: "up", day: `2026-10-${String(i + 2).padStart(2, "0")}`, used_usd: i })).filter(row => row.day !== "2026-10-05");
+  const pool = { query: async (sql) => {
+    if (sql.includes("FROM history_points")) return [points];
+    if (sql.startsWith("SELECT k FROM meta")) return [[{ k: "ready" }]];
+    if (sql.includes("MIN(date)")) return [[{ station_id: "up", day: "2026-03-04" }]];
+    if (sql.includes("FROM station_daily_usage")) return [days];
+    return [[]];
+  } };
+  const history = await new History(pool).load();
+  assert.equal(history.data.up.length, 5000);
+  const view = history.dailySpendView("up");
+  assert.deepEqual(view.days, days.map(row => ({ day: row.day, usd: row.used_usd })));
+  assert.deepEqual([view.since, view.sinceSource, view.source], ["2026-03-04", "record", "balance"]);
+  const created = history.dailySpendView("up", null, "2026-02-20T10:00:00Z");
+  assert.deepEqual([created.since, created.sinceSource], ["2026-02-20", "added"]);
+});

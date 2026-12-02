@@ -10,7 +10,7 @@ import { useElementWidth } from "./use-width";
 export function Bars({
   items, valueLabel, tipTitle, tipValue, tickLabel, axis, height = 140, light, label, marker, edgesOnly,
 }: {
-  items: { key: string; cost: number }[];
+  items: { key: string; cost: number | null }[];
   // 悬停提示里那一行的名字（「消费」）
   valueLabel: string;
   tipTitle: (key: string, index: number) => string;
@@ -31,7 +31,7 @@ export function Bars({
   const [hover, setHover] = useState<number | null>(null);
   const n = items.length;
   const values = items.map((item) => item.cost);
-  const yt = niceTicks(0, Math.max(0, ...values), 3);
+  const yt = niceTicks(0, Math.max(0, ...values.map((value) => value ?? 0)), 3);
   // 有「加进来」那条线时，图顶上多留一行字的高度（MARKER_ROW），字放进这一行，不压在柱子上
   const MARKER_ROW = 18;
   const hasMarker = !!marker && marker.index > 0 && marker.index < n - 1;
@@ -46,7 +46,10 @@ export function Bars({
   const onKeyDown = (e: KeyboardEvent) => {
     if (!n) return;
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); const d = e.key === "ArrowLeft" ? -1 : 1; setHover((h) => (h == null ? n - 1 : clamp(h + d, 0, n - 1))); }
-    else if (e.key === "Escape") setHover(null);
+    else if (e.key === "Escape" && hover !== null) {
+      e.stopPropagation();
+      setHover(null);
+    }
   };
   const hx = hover != null ? Lp + slot * (hover + 0.5) : 0;
   return (
@@ -58,6 +61,7 @@ export function Bars({
             {yt.ticks.map((t) => <text key={t} className="tick-label" x={Lp - 6} y={y(t) + 4} textAnchor="end">{axis(t, yt.step)}</text>)}
             {items.map((item, i) => {
               const v = values[i];
+              if (v == null) return null;
               const cx = Lp + slot * (i + 0.5) - bw / 2;
               const topY = y(v);
               return v > 0 ? <path key={item.key} className={`jy-chart-bar${light && i === n - 1 ? " is-light" : ""}${hover === i ? " is-hover" : ""}`} d={barPath(cx, Math.min(topY, y(0) - 1), y(0), bw, 4, true)} /> : null;
@@ -78,7 +82,7 @@ export function Bars({
       </div>
       {hover != null && (
         <ChartTip x={hx} width={w}>
-          <TipBody title={tipTitle(items[hover].key, hover)} rows={[[valueLabel, tipValue(items[hover].cost), "var(--jy-s1)"]]} />
+          <TipBody title={tipTitle(items[hover].key, hover)} rows={[[valueLabel, items[hover].cost == null ? "—" : tipValue(items[hover].cost), "var(--jy-s1)"]]} />
         </ChartTip>
       )}
     </div>

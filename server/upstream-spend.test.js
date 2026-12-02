@@ -266,18 +266,19 @@ test("接口字段 dailySpend：{ state: ok | pending | denied | none, days: [{ 
   const upstream = station("a"), fresh = station("b"), closed = station("c"), own = station("own", { isOwn: true }), fixed = station("fx", { type: "fixed" }), sk = station("k", { type: "newapi-key" });
   h.rt.history.setDailySpend("a", Array.from({ length: 35 }, (_, i) => ({ day: shiftDayLabel("2026-10-23", -i), usd: 3 })).reverse());
   h.rt.history.setDailySpend("c", [], { denied: true });
-  h.rt.history.data.a = [[h.clock.now, 30, 0]];
+  h.rt.history.data.a = [[h.clock.now - 60000, 30, 0], [h.clock.now, 30, 0]];
   const view = (s) => redact(h.rt, s);
   assert.equal(view(upstream).dailySpend.state, "ok");
   assert.equal(view(upstream).dailySpend.days.length, 31, "近 30 个整天 + 今天（到现在），按日期升序");
   assert.deepEqual([view(upstream).dailySpend.days[0].day, view(upstream).dailySpend.days.at(-2).day, view(upstream).dailySpend.days.at(-1).day], ["2026-09-24", "2026-10-23", "2026-10-24"]);
   assert.deepEqual(view(upstream).dailySpend.days[0], { day: "2026-09-24", usd: 3 });
   assert.deepEqual([view(upstream).dailySpend.source, view(upstream).dailySpend.todayEstimate], ["upstream", true], "今天按余额快照推的（没有站点仪表盘的数）");
-  assert.deepEqual(view({ ...upstream, balance: { ok: true, remaining: 30, todayUsed: 7.5 } }).dailySpend.days.at(-1), { day: "2026-10-24", usd: 7.5 }, "今天取站点仪表盘的数");
-  assert.equal(view({ ...upstream, balance: { ok: true, remaining: 30, todayUsed: 7.5 } }).dailySpend.todayEstimate, false);
+  assert.deepEqual(view({ ...upstream, balance: { ok: true, remaining: 30, checkedAt: new Date(h.clock.now).toISOString(), todayUsed: 7.5 } }).dailySpend.days.at(-1), { day: "2026-10-24", usd: 7.5 }, "今天取站点仪表盘的数");
+  assert.equal(view({ ...upstream, balance: { ok: true, remaining: 30, checkedAt: new Date(h.clock.now).toISOString(), todayUsed: 7.5 } }).dailySpend.todayEstimate, false);
   assert.equal(view(upstream).prediction.burnPerDay, 3);
   assert.equal(view(upstream).prediction.etaDays, 10);
   assert.equal(view(fresh).dailySpend.state, "pending");
+  assert.deepEqual(view(fresh).dailySpend.days, [], "还没采到的今天不填零");
   assert.equal(view(closed).dailySpend.state, "denied", "对方不给读以前的用量");
   for (const s of [own, fixed, sk]) assert.deepEqual(view(s).dailySpend, { state: "none", source: null, days: [], since: null, todayEstimate: false });
   // history 接口给同一份

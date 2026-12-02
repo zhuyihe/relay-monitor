@@ -14,9 +14,9 @@ import { keepOrder } from "../../../lib/keep-order.js";
 import { OWN_LOAD } from "../../../lib/own-load.js";
 import { orderUpstreams } from "../../../lib/upstream-order.js";
 import { actionsByStation, buildOverviewActions, burnText, etaWindowDays, stationDisplayName } from "../../../lib/overview-actions";
-import { basisText, EMPTY, formatAsOf, formatCompact, formatMoney, LOADING_TEXT, NO_SPEND_TEXT, NO_UPSTREAM_TEXT, OWN_STATION_LABEL } from "../../../lib/format";
+import { basisText, EMPTY, formatAsOf, formatAsOfTime, formatCompact, formatMoney, LOADING_TEXT, NO_SPEND_TEXT, NO_UPSTREAM_TEXT, OWN_STATION_LABEL } from "../../../lib/format";
 import { DEFAULT_BUSINESS_TIME_ZONE } from "../../../lib/business-time";
-import { balanceMoneyOf, rateSnapshotOf } from "../../../lib/profit";
+import { reportedBalanceOf, rateSnapshotOf } from "../../../lib/profit";
 import { NAV_LABELS, STATION_TABS } from "../../../lib/brand";
 import { testReadText, workflowActionMeta } from "../../../lib/workflow-actions";
 import { failureText, refreshAllText, refreshOneText } from "../../../lib/error-copy";
@@ -675,7 +675,7 @@ export default function StationsPage() {
     const issue = v.issue;
     if (!issue || v.archived) return null;
     const first = testReadText({ ok: false, reason: issue.text });
-    const asOf = v.checkedAt ? formatAsOf(v.checkedAt, tz) : null;
+    const asOf = v.checkedAt ? (v.s.balance?.lastSuccessfulAt ? `最近尝试 ${formatAsOfTime(v.checkedAt, tz)}` : formatAsOf(v.checkedAt, tz)) : null;
     const tip = [first, asOf].filter(Boolean).join(" · ");
     const needsLogin = ["auth", "permission", "captcha"].includes(String(issue.category));
     return (
@@ -773,9 +773,8 @@ export default function StationsPage() {
     </button>;
   };
   const balanceCell = (v: StationView) => {
-    const b = v.s.balance;
-    if (v.fixed || !b?.ok) return <span className="jy-muted">{EMPTY}</span>;
-    const m = balanceMoneyOf(v.s, Number(b.remaining));
+    const m = reportedBalanceOf(v.s, tz);
+    if (!m) return <span className="jy-muted">{EMPTY}</span>;
     // 小图在左、余额在右，没有小图的行保留同样的金额位置。
     return (
       <>
@@ -783,6 +782,7 @@ export default function StationsPage() {
           <span className="jy-stations-spark">{sparkButton(v)}</span>
           <strong className="jy-stations-balance">{m.text}</strong>
         </span>
+        {m.staleLabel && <span className="jy-sub-money" title={m.staleLabel}>{m.staleLabel}</span>}
         {m.cny && <span className="jy-sub-money" title={m.note}>{m.cny}</span>}
       </>
     );
@@ -1053,9 +1053,8 @@ export default function StationsPage() {
         </div>
         <ul className="jy-m-list jy-stations-m" aria-label={STATION_TABS.list}>
           {rows.map((v) => {
-            const b = v.s.balance;
             const name = stationDisplayName(v.s);
-            const money = !v.fixed && b?.ok ? balanceMoneyOf(v.s, Number(b.remaining)) : null;
+            const money = reportedBalanceOf(v.s, tz);
             const { label, level, note, stale, title } = statusOf(v);
             const todo = todoAction(v, true);
             const refreshing = !!refreshingIds[v.s.id];
@@ -1076,7 +1075,7 @@ export default function StationsPage() {
                   {v.fixed ? (
                     <span className="m-metric"><small>{COPY.col.burn}</small><b>{v.fx ? formatMoney(v.fx.daily) : EMPTY}</b></span>
                   ) : (
-                    <span className="m-metric" title={money?.cny ? `${money.full}，${money.note}` : undefined}><small>{COPY.col.balance}</small><b>{money ? money.text : EMPTY}</b></span>
+                    <span className="m-metric" title={money?.cny ? `${money.full}，${money.note}` : undefined}><small>{COPY.col.balance}</small><b>{money ? money.text : EMPTY}</b>{money?.staleLabel && <small>{money.staleLabel}</small>}</span>
                   )}
                   <span className="m-metric"><small>{COPY.col.days}</small><b>{v.runway?.text || EMPTY}</b></span>
                   {!v.fixed && !v.archived ? <span className="m-metric m-metric--wide"><small>{COPY.col.burn}</small><span className="m-value">{burnCell(v)}</span></span> : null}

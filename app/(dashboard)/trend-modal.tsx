@@ -57,10 +57,11 @@ const COPY = Object.freeze({
   balanceTitle: "余额",
   dailyTitle: "每天花了多少",
   dailySub: "近 30 天",
-  dailyDenied: "这个上游不给读以前的用量，从加进来那天起算。",
-  dailyPending: "加进来以前的用量还在读，读到后自动补上。",
+  dailyDenied: "这个上游不给读以前的用量，图中按已记录的余额变化估算。",
+  dailyPending: "正在读取上游以前的用量，图中先按已记录的余额变化估算。",
   dailyLoading: "正在读取…",
   dailyNone: "近 30 天没有花费。",
+  dailyFirstRecord: (day: string) => `${day} 最早记录`,
   dailyAdded: (day: string) => `${day} 加进来`,
   dailyCost: "花费",
   dailyToday: "今天",
@@ -76,11 +77,11 @@ const B = 28;
 const H = 240;
 const HOUR = 3_600_000;
 
-// 每天花了多少：近 30 天的格子（最后一格是今天），没有数的天花费记 0（不画柱子，日期位置不变）
+// 每天花了多少：近 30 天的格子（最后一格是今天），没记录的日期保留空格
 const DAILY_DAYS = 30;
 function dailyGrid(spend: any, tz: string, now: number) {
-  const today = spend?.days?.length ? spend.days[spend.days.length - 1].day : dayKeyInTz(now, tz);
-  const byDay = new Map<string, number>((spend?.days || []).map((d: any) => [d.day, Number(d.usd) || 0]));
+  const today = dayKeyInTz(now, tz);
+  const byDay = new Map<string, number>((spend?.days || []).map((d: { day: string; usd: number }) => [d.day, d.usd]));
   const keys = Array.from({ length: DAILY_DAYS }, (_, i) => shiftDayLabel(today, i - (DAILY_DAYS - 1)));
   return { keys, byDay, today };
 }
@@ -146,7 +147,10 @@ function BalanceChart({ points, proj, label, tz }: { points: [number, number][];
     } else if (e.key === "End") {
       e.preventDefault();
       setHover(count - 1);
-    } else if (e.key === "Escape") setHover(null);
+    } else if (e.key === "Escape" && hover !== null) {
+      e.stopPropagation();
+      setHover(null);
+    }
   };
 
   const hp = hover != null ? pointAt(hover) : null;
@@ -338,7 +342,8 @@ export default function TrendModal({
   }, [points, burn, pred]);
 
   const b = station?.balance;
-  const money = b?.ok ? balanceMoneyOf(station, b.remaining) : null;
+  const lastRead = b?.ok ? null : b?.lastSuccessfulAt;
+  const money = (b?.ok || lastRead) && b.remaining != null ? balanceMoneyOf(station, b.remaining) : null;
   // 档位、颜色、可用天数和上游列表、运营总览同一个判断（balanceViewOf），估算用弹窗刚读到的那份；
   // 不再续费的和自营站点不上颜色，也不标档位
   const view = station ? balanceViewOf(pred ? { ...station, prediction: pred } : station, { settings, rules }) : null;
@@ -354,10 +359,10 @@ export default function TrendModal({
   const daily = useMemo(() => {
     if (!spend || spend.state === "none") return null;
     const grid = dailyGrid(spend, tz, Date.now());
-    const items = grid.keys.map((key) => ({ key, cost: (grid.byDay.get(key) ?? 0) * rate }));
+    const items = grid.keys.map((key) => ({ key, cost: grid.byDay.has(key) ? grid.byDay.get(key)! * rate : null }));
     // 加进来那天画一条竖虚线；30 天以前加进来的、或就在最左最右一根的不画（Bars 里头尾不画）
     const index = spend.since ? grid.keys.indexOf(spend.since) : -1;
-    return { items, marker: index > 0 ? { index, text: COPY.dailyAdded(formatDayKey(spend.since, tz)) } : undefined };
+    return { items, marker: index > 0 ? { index, text: (spend.sinceSource === "added" ? COPY.dailyAdded : COPY.dailyFirstRecord)(formatDayKey(spend.since, tz)) } : undefined };
   }, [spend, tz, rate]);
   const rangeLabel = RANGES.find((r) => r.value === range)?.label;
 
@@ -378,8 +383,9 @@ export default function TrendModal({
         <div className="jy-trend">
           <dl className="jy-trend-figs">
             <div>
-              <dt>{COPY.current}</dt>
+              <dt>{lastRead ? "上次余额" : COPY.current}</dt>
               <dd className="fig">{money ? money.text : EMPTY}</dd>
+              {lastRead && <dd>{at(Date.parse(lastRead), tz)}</dd>}
               {money
                 ? <dd title={money.note}>{money.cny || RATE_UNSET}</dd>
                 : <dd>{b ? BALANCE_STATE_TEXT.unreadable : BALANCE_STATE_TEXT.pending}</dd>}

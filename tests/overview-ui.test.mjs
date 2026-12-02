@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { formatAsOfTime } from "../lib/format.js";
 import { overviewFixture } from "./fixtures/overview-page.mjs";
 const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || "playwright");
 const baseURL = process.env.OVERVIEW_UI_BASE_URL || "http://localhost:3099";
@@ -43,6 +44,15 @@ test("真实首页：客户消费复用用户快照，与财务毛利分别展�
   assert.equal(calls.some(call => /history/.test(call.path)), false);
   assert.match(await page.locator(".jy-ov-attention-strip").textContent(), /昨日对账尚未齐全/);
   assert.equal(await page.locator(".jy-ov-metric.is-lead .jy-ov-currency").textContent(), "¥");
+});
+
+test("上游余额本次未读到时，保留上次成功金额和读取时间", async t => {
+  const { page } = await openPage(t, { transform: data => ({ ...data, upstreams: [{ ...data.upstreams[0], name: "测试供应商",
+    balance: { ok: false, remaining: 0, lastSuccessfulAt: "2026-11-21T07:15:00Z", checkedAt: "2026-11-22T02:00:00Z" } }] }) });
+  const row = page.locator(".jy-ov-supplier-list li").first();
+  assert.match(await row.innerText(), /余额读不到/);
+  assert.match(await row.innerText(), /余额 [¥$]0.00/);
+  await row.getByText(`上次成功 ${formatAsOfTime("2026-11-21T07:15:00Z", "Asia/Shanghai")}`, { exact: true }).waitFor();
 });
 
 test("昨天只切经营数据，当前客户余额不倒退；详情链接带选择日期", async t => {
