@@ -42,10 +42,11 @@ async function revealResultOf(revealKeys, station, tokenIds) {
 // cachedSnapshot：上一次读取服务给的原始渠道列表（{ channels }）。读取服务回 304（它那一份没变）时，调用方想重新对一遍上游目录就传它——
 // 304 只说明读取服务的数没变，不说明上游目录没变（用户加了上游、补了 api_key:reveal 权限，渠道还是那把 Key，认出来的结果就该变）；
 // 不传就照旧：304 直接返回 channels: null，由调用方沿用上一次认出的结果
-export async function identifyChannels(rt, ownStation, { channelIds = null, etag = null, cachedSnapshot = null, queryMetadata = queryNewApiReconciliationMetadata, querySub2Metadata = queryReconciliationMetadata, revealKeys = queryRevealedTokenKeys } = {}) {
+export async function identifyChannels(rt, ownStation, { channelIds = null, requiredChannelIds = [], etag = null, cachedSnapshot = null, fresh = false, queryMetadata = queryNewApiReconciliationMetadata, querySub2Metadata = queryReconciliationMetadata, revealKeys = queryRevealedTokenKeys } = {}) {
   const config = keyAgentConfigOf(ownStation);
   if (!config) return { ok: false, code: "KEY_AGENT_NOT_CONFIGURED" };
-  let snapshot = await fetchKeyAgentSnapshot({ url: config.url, token: config.token, etag });
+  if (fresh) rt._keyAgentSub2Catalogue?.clear();
+  let snapshot = await fetchKeyAgentSnapshot({ url: config.url, token: config.token, etag, fresh });
   if (!snapshot.ok) return snapshot;
   if (snapshot.status === 304) {
     if (!cachedSnapshot?.channels) return { ok: true, status: 304, stale: snapshot.stale, staleReason: snapshot.staleReason, etag: snapshot.etag, channels: null };
@@ -87,25 +88,53 @@ export async function identifyChannels(rt, ownStation, { channelIds = null, etag
     return loadedLists.get(station.id);
   };
 
-  const channels = [], pendingChannels = [], rawFingerprintOf = new Map(); // `${channelId}:${index}` -> 读取服务给的指纹（第二轮分打码撞了要用）
+  const channels = [], membersByFingerprint = new Map();
   for (const channel of snapshot.channels) {
     if (channelIds && !channelIds.includes(Number(channel.id))) continue;
     if (channel.keyless) { channels.push({ channelId: Number(channel.id), keyless: true }); continue; }
     const candidates = matchCostStations(upstreams, channel.baseUrl).filter((station) => station.type === "newapi" || isSub2(station));
     const candidateTokenLists = await Promise.all(candidates.map(loadList));
     const identified = identifyChannel(channel, { allTokenLists: candidateTokenLists, candidateTokenLists }, config.fingerprintKey);
-    for (const slot of identified.slots) rawFingerprintOf.set(`${identified.channelId}:${slot.index}`, channel.keys.find((key) => Number(key.i) === slot.index)?.f);
+    for (const slot of identified.slots) {
+      const key = channel.keys.find((item) => Number(item.i) === slot.index);
+      Object.defineProperty(slot, "fingerprint", { value: key.f, enumerable: false });
+      const group = key.f || slot;
+      if (!membersByFingerprint.has(group)) membersByFingerprint.set(group, []);
+      membersByFingerprint.get(group).push({ key, slot, candidateTokenLists, required: requiredChannelIds.includes(identified.channelId) });
+    }
     channels.push(identified);
-    if (identified.slots.some((slot) => slot.state === "not_found")) pendingChannels.push({ channel, identified, candidateTokenLists });
   }
-  if (pendingChannels.length) {
+  const pending = [], crossHostFingerprints = new Set();
+  for (const members of membersByFingerprint.values()) {
+    const missing = members.filter(({ slot }) => slot.state === "not_found");
+    const known = members.find(({ slot }) => slot.state === "identified")?.slot.matches[0];
+    // 同一指纹代表同一把实际 Key。直连账号和代理的初步结果不一致时，为整组读取完整证据。
+    const mixed = known && members.some(({ slot }) => slot.state !== "identified"
+      || slot.matches[0].stationId !== known.stationId || slot.matches[0].tokenId !== known.tokenId);
+    const acrossHosts = mixed || (missing.length && members.some((item) => item.required));
+    if (acrossHosts) crossHostFingerprints.add(members[0].key.f);
+    if (acrossHosts || missing.length) pending.push({ members, missing, acrossHosts, known });
+  }
+  if (pending.length) {
     const kindFresh = (station) => { const kind = catalogKinds.get(station.id); return kind && Date.now() - kind.at < CATALOG_KIND_TTL_MS ? kind : null; };
-    const others = identifiableUpstreams.filter((station) => !loadedLists.has(station.id) && kindFresh(station)?.hasFullKeys !== false);
+    const unanchored = pending.filter((group) => !group.known);
+    const exactRequired = unanchored.some((group) => group.acrossHosts);
+    const others = unanchored.length ? identifiableUpstreams.filter((station) => !loadedLists.has(station.id) && (exactRequired || kindFresh(station)?.hasFullKeys !== false)) : [];
     await Promise.all(others.map(loadList));
     const allTokenLists = [...loadedLists.values()];
-    for (const { channel, identified, candidateTokenLists } of pendingChannels) {
-      identified.slots = identified.slots.map((slot) => slot.state !== "not_found" ? slot
-        : { index: slot.index, ...identifyKeySlot(channel.keys.find((key) => Number(key.i) === slot.index), { allTokenLists, candidateTokenLists }, config.fingerprintKey) });
+    for (const { members, missing, acrossHosts, known } of pending) {
+      if (!acrossHosts) {
+        for (const { slot, key, candidateTokenLists } of missing) Object.assign(slot, identifyKeySlot(key, { allTokenLists, candidateTokenLists }, config.fingerprintKey));
+        continue;
+      }
+      const ownCandidates = new Set(members.flatMap((item) => item.candidateTokenLists));
+      const candidateTokenLists = allTokenLists.filter((list) => ownCandidates.has(list) || (!known && list.tokens != null));
+      const result = identifyKeySlot(members[0].key, { allTokenLists, candidateTokenLists }, config.fingerprintKey);
+      if (result.state === "identified" && result.matches[0].via === "mask") result.state = "ambiguous";
+      for (const { slot } of members) {
+        delete slot.matches;
+        Object.assign(slot, result);
+      }
     }
   }
 
@@ -115,8 +144,8 @@ export async function identifyChannels(rt, ownStation, { channelIds = null, etag
   for (const channel of channels) {
     if (channel.keyless) continue;
     for (const slot of channel.slots) {
-      if (slot.state !== "ambiguous" || !slot.matches.every((match) => match.via === "mask")) continue; // 指纹撞车 reveal 分不开：保持 ambiguous
-      for (const match of slot.matches) {
+      if (slot.state !== "ambiguous") continue;
+      for (const match of slot.matches.filter((item) => item.via === "mask")) {
         if (!neededByStation.has(match.stationId)) neededByStation.set(match.stationId, new Set());
         neededByStation.get(match.stationId).add(Number(match.tokenId));
       }
@@ -131,16 +160,15 @@ export async function identifyChannels(rt, ownStation, { channelIds = null, etag
     for (const channel of channels) {
       if (channel.keyless) continue;
       for (const slot of channel.slots) {
-        if (slot.state !== "ambiguous" || !slot.matches.every((match) => match.via === "mask")) continue;
-        const fingerprint = rawFingerprintOf.get(`${channel.channelId}:${slot.index}`);
+        if (slot.state !== "ambiguous" || !slot.matches.some((match) => match.via === "mask")) continue;
+        const fingerprint = slot.fingerprint;
         const byStation = new Map();
-        for (const match of slot.matches) byStation.set(match.stationId, [...(byStation.get(match.stationId) || []), match]);
-        const resolved = [];
-        let anyUnreadable = false;
+        for (const match of slot.matches.filter((item) => item.via === "mask")) byStation.set(match.stationId, [...(byStation.get(match.stationId) || []), match]);
+        const possible = slot.matches.filter((item) => item.via !== "mask");
         for (const [stationId, candidates] of byStation) {
           const result = revealResults.get(stationId);
           if (!result.ok) {
-            anyUnreadable = true;
+            possible.push(...candidates);
             // 不另起一种需处理：沿用 #107 那条路已经定好的码（design/ui-copy-spec.md §8.2，这一条还没接进需处理清单，留给接的人用这个码）
             if (result.code === "ACCESS_TOKEN_SCOPE_DENIED" && result.scope === "api_key:reveal") {
               let issue = revealIssues.find((item) => item.upstreamStationId === stationId);
@@ -152,14 +180,32 @@ export async function identifyChannels(rt, ownStation, { channelIds = null, etag
           for (const candidate of candidates) {
             const fullKey = result.keys[candidate.tokenId];
             // 返回里没有这把（超过一轮能取的批数、或上游没给）：没读全，不能当成「这把不是」，保持 ambiguous 下一轮再试
-            if (fullKey == null) { anyUnreadable = true; continue; }
-            if (fingerprintKey(fullKey, config.fingerprintKey) === fingerprint) resolved.push({ ...candidate, via: "revealed" });
+            if (fullKey == null) possible.push(candidate);
+            else if (fingerprintKey(fullKey, config.fingerprintKey) === fingerprint) possible.push({ ...candidate, via: crossHostFingerprints.has(fingerprint) ? "fingerprint" : "revealed" });
           }
         }
-        if (resolved.length === 1) { slot.state = "identified"; slot.matches = resolved; }
-        else if (resolved.length > 1) { slot.matches = resolved; } // 仍然不止一把（撞的是真指纹，不是打码误判），维持 ambiguous
-        else if (!anyUnreadable) { slot.state = "not_found"; delete slot.matches; } // 候选都读到了、没有一把对上
-        // anyUnreadable 且没解出来：保持 ambiguous，matches 不变，下一轮再试
+        if (possible.length) {
+          slot.matches = possible;
+          if (possible.length === 1 && possible[0].via !== "mask") slot.state = "identified";
+        } else { slot.state = "not_found"; delete slot.matches; }
+      }
+    }
+    for (const { stationId, tokens } of loadedLists.values()) {
+      const revealed = revealResults.get(stationId);
+      if (!revealed?.ok) continue;
+      for (const token of tokens || []) if (revealed.keys[token.id] != null) token.fingerprint = fingerprintKey(revealed.keys[token.id], config.fingerprintKey);
+    }
+    const allTokenLists = [...loadedLists.values()];
+    for (const channel of channels) {
+      if (channel.keyless) continue;
+      const raw = snapshot.channels.find((item) => Number(item.id) === channel.channelId);
+      const candidates = matchCostStations(upstreams, raw.baseUrl);
+      for (const slot of channel.slots) {
+        if (slot.state === "identified" || slot.matches?.length) continue;
+        const exact = identifyKeySlot(raw.keys.find((key) => Number(key.i) === slot.index), {
+          allTokenLists, candidateTokenLists: allTokenLists.filter((list) => list.tokens != null || candidates.some((station) => station.id === list.stationId)),
+        }, config.fingerprintKey);
+        if (exact.state === "identified" && exact.matches.every((match) => match.via === "fingerprint")) Object.assign(slot, exact);
       }
     }
   }
@@ -200,7 +246,10 @@ export async function identifyChannelsCached(rt, ownStation, options = {}) {
   }
   // 同一个自营站点同时来几个调用（轮询、页面查询、报告）：合并成一次，别各读一遍上游目录（缓存在 await 之后才写，挡不住同时进来的）
   const inflight = (rt._keyAgentIdentifyInflight ||= new Map());
-  if (inflight.has(ownStation.id)) return inflight.get(ownStation.id);
+  if (inflight.has(ownStation.id)) {
+    if (!options.fresh) return inflight.get(ownStation.id);
+    await inflight.get(ownStation.id);
+  }
   const promise = identifyChannelsCachedOnce(rt, ownStation, options).finally(() => inflight.delete(ownStation.id));
   inflight.set(ownStation.id, promise);
   return promise;
@@ -209,11 +258,14 @@ async function identifyChannelsCachedOnce(rt, ownStation, options) {
   const cache = rt._keyAgentIdentifyCache;
   const now = Date.now();
   // options.fresh：用户点「开始算利润」这种要拿最新结果的地方，不用 4 分钟缓存（etag 照用，读取服务没变就是 304）
-  if (!options.fresh && cache && cache.stationId === ownStation.id && now - cache.at < IDENTIFY_CACHE_MS) return cache.result;
+  const required = options.requiredChannelIds || [];
+  const additionalProof = cache && required.some((id) => !(cache.checkedChannelIds || []).includes(id)
+    && cache.result.channels?.some((channel) => channel.channelId === id && channel.slots?.some((slot) => slot.state !== "identified")));
+  if (!options.fresh && !additionalProof && cache && cache.stationId === ownStation.id && now - cache.at < IDENTIFY_CACHE_MS) return cache.result;
   const sameStation = cache?.stationId === ownStation.id;
   const good = sameStation ? cache.lastGood ?? null : null;
   const result = await identifyChannels(rt, ownStation, { ...options, etag: good?.etag ?? null,
-    cachedSnapshot: good && hasUnresolved(good.result) && now - good.comparedAt >= UNRESOLVED_RECHECK_MS ? { channels: good.snapshotChannels } : null });
+    cachedSnapshot: good && (options.fresh || additionalProof || (hasUnresolved(good.result) && now - good.comparedAt >= UNRESOLVED_RECHECK_MS)) ? { channels: good.snapshotChannels } : null });
   trackKeyAgentReachability(rt, ownStation.id, result); // 只在真的问了一次（没命中 4 分钟缓存）才记，不按调用次数记
   if (!result.ok) { rt._keyAgentIdentifyCache = { at: now, stationId: ownStation.id, result, lastGood: good }; return result; }
   // fetchedAtMs：这一份结果是什么时候真的从读取服务拿到的（200 或 304，不带 X-Agent-Stale 才有）。缓存命中返回的还是原来那份，
@@ -221,7 +273,9 @@ async function identifyChannelsCachedOnce(rt, ownStation, options) {
   // （不在这里写：读完就先写，a 就成了 b，中途重启还会让它退不回去，见 server/reconciliation.js keyAgentRoundFor）
   // 304 重新对上游目录时某个候选上游这一轮读不到（slot 变成 unresolved）：这次比对不算数——读取服务那一份没变（304），上一份认出来的
   // 还是对的，不让一次上游抖动把原本认得出的渠道降级、再沿用十几分钟；也不更新 comparedAt，下一轮缓存到期接着重对
-  const recheckFailed = result.status === 304 && result.channels != null && !!good && unresolvedCount(result) > unresolvedCount(good.result);
+  const recheckFailed = !options.fresh && result.status === 304 && result.channels != null && !!good
+    && unresolvedCount(result) > unresolvedCount(good.result)
+    && !result.channels.some((channel) => channel.slots?.some((slot) => slot.state !== "identified" && slot.matches?.length));
   const resolvedBase = (result.channels == null || recheckFailed) && good
     ? { ...result, channels: good.result.channels, revealIssues: good.result.revealIssues }
     : result;
@@ -242,7 +296,7 @@ async function identifyChannelsCachedOnce(rt, ownStation, options) {
   const compared = result.channels != null && !recheckFailed;
   const nextGood = result.stale ? good : { etag: result.etag ?? good?.etag ?? null, result: resolved, snapshotChannels: result.snapshotChannels ?? good?.snapshotChannels ?? null,
     comparedAt: compared ? now : good?.comparedAt ?? now };
-  rt._keyAgentIdentifyCache = { at: now, stationId: ownStation.id, result: resolved, lastGood: nextGood };
+  rt._keyAgentIdentifyCache = { at: now, stationId: ownStation.id, result: resolved, lastGood: nextGood, checkedChannelIds: required };
   return resolved;
 }
 

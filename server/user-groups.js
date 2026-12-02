@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { businessTimeZone, dayKeyInTz, dayStartInTz } from "../lib/business-time.js";
 import { presetTimeRange } from "../lib/time-range.js";
-import { QUOTA_PER_UNIT, queryOwnData, queryOwnFlow, queryOwnGroupRatios } from "../lib/providers.js";
+import { stationQuotaUnit, queryOwnData, queryOwnFlow, queryOwnGroupRatios } from "../lib/providers.js";
 import { OWN_RATE_LIMIT, ownRequestState } from "../lib/own-request-budget.js";
 
 const HOUR = 3600000, HISTORY_TTL = 10 * 60000, PAGE_SIZE = 50;
@@ -20,7 +20,7 @@ export function resolveUserGroupsWindow(input, now = Date.now(), tz = businessTi
 
 // 保留原始额度再汇总；同组内的模型、渠道和 Key 只做加总，不重新乘倍率。
 export function buildUserGroupPage({ directory, current = [], usage = [], flow = [], ready, live, startMs, endMs, asOf, balanceAt, rate, paused, error = null, intervalMs, tz, preset,
-  ratios = null, ratiosAt = null, ratiosError = null }, input = {}) {
+  quotaPerUnit, ratios = null, ratiosAt = null, ratiosError = null }, input = {}) {
   const totals = new Map(), grouped = new Map(), currentByName = new Map(current.map(user => [user.username, user]));
   for (const row of usage) {
     const name = row.username ?? row.key;
@@ -46,11 +46,11 @@ export function buildUserGroupPage({ directory, current = [], usage = [], flow =
     if (ready && total.quota > assigned) groups.push({ name: null, quota: total.quota - assigned, requests: null, pending: live });
     return { id: user.id, username: user.username, disabled: user.status !== 1, big: previous?.big || false,
       balanceUsd: user.quotaUsd ?? previous?.balanceUsd ?? null, days: previous?.days ?? null, runwayState: previous?.runwayState ?? "unknown",
-      total: ready ? total.quota / QUOTA_PER_UNIT : null, requests: ready ? total.requests : null, pending,
+      total: ready ? total.quota / quotaPerUnit : null, requests: ready ? total.requests : null, pending,
       groups: !ready || assigned > total.quota ? null : groups.map(group => {
         const special = group.name == null ? null : ratios?.overrides[user.group]?.[group.name] ?? null;
         const ratio = special ?? (group.name == null ? null : ratios?.base[group.name] ?? null);
-        return { name: group.name, amount: group.quota / QUOTA_PER_UNIT, requests: group.requests, ratio,
+        return { name: group.name, amount: group.quota / quotaPerUnit, requests: group.requests, ratio,
           ratioSource: ratio == null ? null : special != null ? "user" : "group",
           share: total.quota > 0 ? group.quota / total.quota : 0, pending: group.pending === true };
       }) };
@@ -75,7 +75,7 @@ export function buildUserGroupPage({ directory, current = [], usage = [], flow =
     list: { rows: matched.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), total: matched.length, page, pages, pageSize: PAGE_SIZE } };
 }
 
-export async function userGroupsPage(rt, { own, page, directory, ops, input, refresh = false, now = Date.now(), readers = { user: queryOwnData, flow: queryOwnFlow, ratios: queryOwnGroupRatios } }) {
+export async function userGroupsPage(rt, { own, page, directory, ops, input, refresh = false, now = Date.now(), readers = { user: queryOwnData, flow: queryOwnFlow, ratios: queryOwnGroupRatios, unit: stationQuotaUnit } }) {
   const window = resolveUserGroupsWindow(input, now), midnight = dayStartInTz(dayKeyInTz(now, window.tz), window.tz);
   if (refresh && !window.live && !page.paused) await ops.refreshLive();
   const identity = createHash("sha256").update(JSON.stringify([own.id, own.baseUrl, own.userId, own.authVersion, own.accessToken])).digest("hex");
@@ -106,7 +106,7 @@ export async function userGroupsPage(rt, { own, page, directory, ops, input, ref
         } else {
           [usage, flow] = await Promise.all([readers.user(own, startMs, endMs, "user", { includeQuotaUnits: true }), readers.flow(own, startMs, endMs, { includeQuotaUnits: true })]);
         }
-        entry.data = { usage, flow, startMs, endMs: cutoff, at }; entry.error = null;
+        entry.data = { usage, flow, quotaPerUnit: await readers.unit(own), startMs, endMs: cutoff, at }; entry.error = null;
       } catch (error) { entry.error = error?.code || "USER_GROUPS_UNAVAILABLE"; }
       return entry;
     })().finally(() => { entry.promise = null; });
@@ -136,7 +136,7 @@ export async function userGroupsPage(rt, { own, page, directory, ops, input, ref
   const current = rt._userOpsPageCache?.payload || page, liveDirectory = rt._userOpsDirectory?.stationId === own.id ? rt._userOpsDirectory : directory;
   const ready = !!liveDirectory && entries.every(entry => entry.data);
   const data = entries.map(entry => entry.data).filter(Boolean);
-  return buildUserGroupPage({ directory: liveDirectory?.users || [], current: current.users || [], usage: ready ? data.flatMap(item => item.usage) : [], flow: ready ? data.flatMap(item => item.flow) : [], ready,
+  return buildUserGroupPage({ quotaPerUnit: data.at(-1)?.quotaPerUnit, directory: liveDirectory?.users || [], current: current.users || [], usage: ready ? data.flatMap(item => item.usage) : [], flow: ready ? data.flatMap(item => item.flow) : [], ready,
     live: window.live, preset: window.preset, startMs: window.startMs, endMs: ready ? data.at(-1).endMs : window.endMs,
     asOf: ready ? data.at(-1).at : null, balanceAt: liveDirectory?.at ?? page.balanceSyncedMs ?? null,
     rate: page.rate, paused: page.paused, error: entries.find(entry => entry.error)?.error || null, intervalMs, tz: window.tz,

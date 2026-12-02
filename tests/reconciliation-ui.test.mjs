@@ -1,6 +1,7 @@
 // Start the local dev server first. Set PLAYWRIGHT_MODULE to a Playwright module
 // path when it is bundled outside this project, and PLAYWRIGHT_CHANNEL=msedge
 // when Chromium is unavailable locally.
+import { financialSummaryFixture } from "../server/test-support/financial-summary-fixture.js";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import realTest from "node:test";
@@ -8,10 +9,10 @@ import { after } from "node:test";
 import assert from "node:assert/strict";
 import { deriveKnownChannelCoverage, summarizeReconciliationWindowGroups } from "../lib/reconciliation-view.js";
 import { BINDING_COPY, CREDENTIAL_FIELDS, ONBOARDING_KEY_ONLY_MONITOR, ONBOARDING_PURPOSES, ONBOARDING_PURPOSE_HINT, ONBOARDING_PURPOSE_REQUIRED, SECRET_FIELD_TEXT, UPSTREAM_FORM_TEXT, UPSTREAM_TYPES, normalizeBatchInput } from "../lib/channel-onboarding.js";
-import { ADMIN_UNMARKED, BALANCE_STATE_TEXT, EMPTY, basisText, FIXED_COST_TEXT, INCOME_UNREAD, MINUS, NO_UPSTREAM_TEXT, OWN_STATION_UNSET, OWN_STATION_UNSET_TITLE, RANGE_TEXT, formatDayKey, RATE_UNSET_PARITY, RATE_UNSET_USD, SELL_PRICE_UNSET, formatCompact, formatRate, formatSellPrice, formatZonedDateTime, formatZonedTime, formatZonedWindow, formatMoney, refreshFailedText } from "../lib/format.js";
+import { ADMIN_UNMARKED, BALANCE_STATE_TEXT, EMPTY, basisText, FIXED_COST_TEXT, INCOME_UNREAD, MINUS, NO_UPSTREAM_TEXT, OWN_STATION_UNSET, OWN_STATION_UNSET_TITLE, RANGE_TEXT, formatAsOfTime, formatDayKey, RATE_UNSET_PARITY, RATE_UNSET_USD, SELL_PRICE_UNSET, formatCompact, formatRate, formatSellPrice, formatZonedDateTime, formatZonedTime, formatZonedWindow, formatMoney, refreshFailedText } from "../lib/format.js";
 import { COVERAGE_ANSWERS, COVERAGE_QUESTION, INCOMPLETE_DAY_TEXT, coverageNeedsAnswer, fillIssueCopy, reconciliationChannelStatus, reconciliationIssue } from "../lib/reconciliation-contract.js";
 import { DESTINATION_CHANGED, HISTORY_KEPT, testReadText, workflowAction, workflowActionMeta } from "../lib/workflow-actions.js";
-import { CONSOLE_UNREACHABLE, ERROR_CATEGORIES, describeError, errorText, failureSentence, failureText } from "../lib/error-copy.js";
+import { CONSOLE_UNREACHABLE, NO_INCLUDED_GROUPS_TEXT, ERROR_CATEGORIES, describeError, errorText, failureSentence, failureText } from "../lib/error-copy.js";
 import { NAV_LABELS, STATION_TABS } from "../lib/brand.js";
 import { CHANNEL_TYPES } from "../lib/notify.js";
 import { costBasisOf } from "../lib/profit.js";
@@ -199,7 +200,7 @@ async function openDailyPage(t, options = {}) {
   const page = await openFixturePage(t, async (route) => {
     const url = new URL(route.request().url()), method = route.request().method();
     if (url.pathname === "/api/auth/me") return fulfill(route, { username: "fixture" });
-    if (url.pathname === "/api/reconciliation/configuration") return fulfill(route, options.configuration || profitConfiguration(rows));
+    if (url.pathname === "/api/reconciliation/configuration") return options.readConfig ? options.readConfig(route) : fulfill(route, options.configuration || profitConfiguration(rows));
     if (url.pathname === "/api/settings") return fulfill(route, { settings: {}, tz: PROFIT_TZ, ownLog: options.ownLog ?? null });
     // 侧栏数需处理的条数
     if (url.pathname === "/api/reconciliation" && method === "GET") return fulfill(route, { actions: [] });
@@ -211,9 +212,37 @@ async function openDailyPage(t, options = {}) {
     if (url.pathname === "/api/reconciliation/channels/options") return fulfill(route, options.channelOptions || { ok: false, code: "CHANNEL_CATALOGUE_STALE" });
     if (options.extraAPI) return options.extraAPI(route, url.pathname);
     throw new Error("unexpected daily fixture API: " + url.pathname);
-  }, options.viewport, options.clock, null, options.path, options.supplierView);
+  }, options.viewport, options.clock, null, options.path, options.supplierView, options.startWithError);
   return { page, profitReads, queries, detailReads, historyRequests };
 }
+test("每日利润可查看缺少上游开关记录的业务日，显示历史账单原值", async t => {
+  const { page } = await openDailyPage(t, { pageOf: () => ({ ...profitPage(todayRows()), legacyInclusionDays: ["2026-10-07", "2026-10-08"] }) });
+  const income = page.locator(".jy-profit-metric__value").first();
+  const before = await income.innerText();
+  assert.equal(before, "$7.50");
+  await page.getByRole("button", { name: "有 2 天的「算进利润」设置待核", exact: true }).click();
+  await page.getByText("2026-10-07、2026-10-08", { exact: true }).waitFor();
+  await page.getByText(PROFIT_COPY.notice.legacyAmounts, { exact: true }).waitFor();
+  assert.equal(await income.innerText(), before);
+});
+
+test("每日利润首次读配置失败，重试后恢复范围、手动刷新和前台轮询", async t => {
+  let configs = 0;
+  const { page, profitReads } = await openDailyPage(t, { startWithError: true, clock: Date.parse(PROFIT_AS_OF),
+    readConfig: route => ++configs === 1 ? failJSON(route, 503, { error: "配置未就绪" }) : fulfill(route, profitConfiguration(todayRows())) });
+  await page.getByRole("button", { name: REFRESH, exact: true }).click();
+  await page.locator(".jy-profit-metric").first().waitFor();
+  assert.equal(configs, 2);
+  await page.getByRole("button", { name: "选择时间范围", exact: true }).waitFor();
+  const manual = page.waitForResponse(res => res.url().includes("/api/reconciliation/profit") && res.request().postDataJSON()?.forceToday === true);
+  await page.getByRole("button", { name: "刷新当前页面数据", exact: true }).click();
+  await manual;
+  const auto = page.waitForResponse(res => res.url().includes("/api/reconciliation/profit") && res.request().postDataJSON()?.refreshToday === true && !res.request().postDataJSON()?.forceToday);
+  await page.clock.fastForward(120000);
+  await auto;
+  assert.ok(profitReads.length >= 3);
+});
+
 // 页面上的字都来自 copy.ts（页面文件不能导出）和共用的常量，这里只填夹具的数
 const metricOf = (page, title) => page.locator(".jy-profit-metric").filter({ has: page.getByText(title, { exact: true }) });
 const rowOf = (page, name) => page.locator(`.jy-profit-row[data-row-key]`).filter({ has: page.locator(".jy-profit-row__line strong", { hasText: name }) });
@@ -550,7 +579,7 @@ test("按 Key 算利润（近 7 天）：换过 Key 的渠道标签带日子；�
 test("每日利润小毛病：人民币时顶上四个数不折行、四格一样高；还在读取的行没有「计算明细」（电脑不出链接，手机点不开、没有「›」），手机上只写一次「还在读取」", async (t) => {
   const cny = { income: 7, cost: 7, costBasis: "usage" };
   const rows = [{ ...profitRow("rule-1", "Rule A", { income: 178.78, cost: 61.2 }), rates: cny }, { ...profitRow("rule-2", "Rule B", { income: 5, cost: 1 }), rates: cny, reading: true, counted: false, incomeUsd: null, actualCostUsd: null, grossProfitUsd: null }];
-  const pageOf = () => ({ ...profitPage(rows), displayCurrency: "CNY" });
+  const pageOf = () => ({ ...profitPage(rows), displayCurrency: "CNY", financialSummary: financialSummaryFixture({ incomeCny: 1251.46, upstreamCostCny: 428.4, fixedCostCny: 3.5 }) });
   const { page } = await openDailyPage(t, { rows, pageOf, viewport: { width: 1440, height: 900 } });
   const boxes = () => page.locator(".jy-profit-metric").evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().height)));
   const heights = await boxes(); assert.equal(new Set(heights).size, 1, `四格一样高：${heights}`);
@@ -941,7 +970,7 @@ test("后台标签页不刷新：页面在后台时定时刷新一个请求都�
 const shellFallback = { "/api/meta": { types: [], rules: {}, settings: {} }, "/api/stations": { stations: [], settings: {} }, "/api/reconciliation/channels/options": { ok: false, code: "CHANNEL_CATALOGUE_STALE" } };
 // 每个页面收到的渠道接入请求，供只读断言使用
 const onboardingRequests = new WeakMap();
-async function openFixturePage(t, handler, viewport, clock = false, onboardingHandler = null, path = "/reconciliation", supplierView = false) {
+async function openFixturePage(t, handler, viewport, clock = false, onboardingHandler = null, path = "/reconciliation", supplierView = false, startWithError = false) {
   const browser = await launchBrowser();
   const context = await browser.newContext({ serviceWorkers: "block", ...(viewport ? { viewport, isMobile: true, hasTouch: true } : {}) });
   t.after(() => context.close());
@@ -971,9 +1000,9 @@ async function openFixturePage(t, handler, viewport, clock = false, onboardingHa
   });
   await page.goto(`${baseURL}${path}`, { timeout: 30000 });
   // 核算页等第一行出来；其他页面（上游资源）由调用方等自己的就绪标志
-  if (path.startsWith("/reconciliation")) {
+  if (path.startsWith("/reconciliation") && !startWithError) {
     const channels = page.getByRole("button", { name: "渠道明细", exact: true });
-    await channels.or(page.getByText(PROFIT_COPY.table.emptyTitle, { exact: true })).first().waitFor();
+    await channels.or(page.getByText(PROFIT_COPY.table.emptyTitle, { exact: true })).or(page.getByText(NO_INCLUDED_GROUPS_TEXT, { exact: true })).first().waitFor();
     if (!supplierView && await channels.count()) {
       if (path.includes("ruleId=")) await page.waitForFunction(() => [...document.querySelectorAll('button')].some((button) => button.textContent === "渠道明细" && button.getAttribute("aria-pressed") === "true"));
       else await channels.click();
@@ -1030,6 +1059,28 @@ test("按天挡：一个渠道中间一天需处理时，这一行照样写算�
   await bangOf(rowA, "Rule A").click(); await page.locator(".jy-issue-pop").getByRole("link", { name: /^去换 Key/ }).waitFor(); await page.locator(".jy-profit-caption").click(); await page.locator(".jy-issue-pop").waitFor({ state: "hidden" }); await page.waitForTimeout(400);
   assert.equal((await rowA.getAttribute("class")).includes("is-clickable"), false, "多天的行点不开");
   if (process.env.UI_SHOT_DIR) await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/profit-per-day-block-1440x900.png` });
+});
+
+test("整日排除的利润页说明范围，模型价格缺失时小计显示未知", async t => {
+  const excluded = await openDailyPage(t, { pageOf: () => ({ ...profitPage([]), financialSummary: {
+    incomeUnconfirmed: { errorCode: "NO_INCLUDED_GROUPS" }, incomeCny: null, upstreamCostCny: null, grossProfitCny: null, netProfitCny: null, fixedCostCny: 0 } }) });
+  await excluded.page.getByText(NO_INCLUDED_GROUPS_TEXT, { exact: true }).waitFor();
+  const sample = profitDetail(), model = sample.expected.byModel[0];
+  const { page } = await openDailyPage(t, { pageOf: () => profitPage(yesterdayRows(), { preset: "yesterday" }),
+    detail: (route, params) => fulfill(route, { ...sample, gap: null, expected: { ...sample.expected, usd: null, reason: "UPSTREAM_RESPONSE_INVALID",
+      byModel: params.ruleIds === "rule-2" ? [] : [model, { ...model, model: "缺少价格的模型", beforeRatioUsd: null, usd: null }] } }) });
+  for (const name of ["Rule A", "Rule B"]) {
+    await rowOf(page, name).getByRole("button", { name: new RegExp(PROFIT_COPY.table.day.detail) }).click();
+    const modal = page.locator(".jy-profit-drawer");
+    await modal.getByText("上游未返回有效的额度换算单位", { exact: true }).waitFor();
+    await modal.getByRole("button", { name: new RegExp(PROFIT_COPY.detail.verify.title) }).click();
+    if (name === "Rule A") {
+      assert.deepEqual(await modal.locator(".jy-profit-models tbody tr > td:nth-child(3)").allInnerTexts(), ["$1.00", EMPTY]);
+      assert.equal(await modal.locator(".jy-profit-models tfoot tr > td:nth-child(3)").innerText(), EMPTY);
+    } else await modal.locator(".jy-profit-detail__sec").getByText("上游未返回有效的额度换算单位", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "hidden" });
+  }
 });
 
 test("计算明细：上面收入、上游成本、毛利三节；下面「核对上游扣费」可收起，右边一句结论；对不上的那天默认展开，对得上的收起；没有「改时间」", async (t) => {
@@ -1179,11 +1230,11 @@ test("上游列表：测试读取不写库，读成功的那一行在下次刷�
 });
 
 // 读不到余额：名字后面的红色感叹号（行高不变）；「另有 N 件」在列表下面
-async function openIssuePage(t, viewport, { code = "AUTHENTICATION_FAILED" } = {}) {
+async function openIssuePage(t, viewport, { code = "AUTHENTICATION_FAILED", retained = {} } = {}) {
   const now = Date.now(), tests = [];
   const ok = (id, name) => ({ id, name, type: "newapi", baseUrl: `https://${id}.test`, monitorEnabled: true, hasAccessToken: true, balance: { ok: true, remaining: 100, checkedAt: new Date(now).toISOString() }, prediction: { etaDays: 30, burnPerDay: 3, basis: "近 3 小时" }, spark: [] });
   const stations = [ok("a", "主力上游"), { id: "bad", name: "邮箱密码登录", type: "sub2api-password", baseUrl: "https://mail.example.io", monitorEnabled: true,
-    balance: { ok: false, code, error: 'POST /api/v1/auth/login → 401 {"code":"INVALID_CREDENTIALS"}', checkedAt: new Date(now - 60000).toISOString() }, prediction: null, spark: [] }];
+    balance: { ...retained, ok: false, code, error: 'POST /api/v1/auth/login → 401 {"code":"INVALID_CREDENTIALS"}', checkedAt: new Date(now - 60000).toISOString() }, prediction: null, spark: [] }];
   const page = await openFixturePage(t, async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/auth/me") return fulfill(route, { username: "fixture" });
@@ -1214,7 +1265,7 @@ test("上游列表：读不到余额的问题收进名字后面的感叹号，�
   const pop = page.locator(".jy-issue-pop"); await pop.waitFor();
   assert.match(await pop.locator("b").innerText(), /^读不到：登录信息不对或过期了$/);
   await pop.getByText(/^数据截至/).waitFor(); await pop.getByText("查看详细原因").waitFor();
-  assert.equal(await pop.getByRole("button", { name: "测试读取" }).isVisible(), true);
+  await pop.getByRole("button", { name: "测试读取" }).waitFor();
   if (process.env.UI_SHOT_DIR) { await page.mouse.move(700, 600); await page.waitForTimeout(500); await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/issue-pop-1440x900.png` }); }
   await pop.getByRole("button", { name: "测试读取" }).click();
   await page.waitForFunction(() => !document.querySelector(".jy-issue-pop"), null, { timeout: 5000 }).catch(() => {});
@@ -2513,6 +2564,7 @@ test("编辑固定成本的上游：用不到的汇率、余额提醒线、其�
   // 改成按用量算：原来的值照旧填着（藏起来时没丢）
   const pickType = async (label) => { await drawer.getByRole("combobox", { name: "类型", exact: true }).click(); await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option").filter({ hasText: label }).first().click(); };
   await pickType("New API"); await drawer.getByLabel("采购系数", { exact: true }).waitFor();
+  await drawer.getByText("关掉后只看余额。从当前业务日起，这个上游绑定渠道的收入和对应成本都不算进利润。", { exact: true }).waitFor();
   assert.equal(await drawer.getByLabel("采购系数", { exact: true }).inputValue(), "7.2"); assert.equal(await drawer.getByLabel("余额提醒线", { exact: true }).inputValue(), "3");
   // 改回固定成本、改一笔金额后保存：汇率、余额提醒线、其他地址照原值带上；不再续费一律 false（会关掉到期提醒，固定成本的表单里没有这个开关）
   await pickType("固定成本"); await drawer.getByLabel("第 1 笔金额（¥）", { exact: true }).fill("320");
@@ -2684,6 +2736,7 @@ test("上游资源：绑定渠道选中一把 Key 时核用量：渠道有收入
   const keys = [{ id: 9, name: "oai", status: 1, group: "default" }, { id: 30, name: "oai-07", status: 1, group: "default" }];
   const hint = "这把 Key 最近 24 小时在上游没有用量，可「云帆-claude4.6-1.5」这 24 小时有收入，可能选错了。到 New API 里看「云帆-claude4.6-1.5」填的是不是这把；如果是刚换上、还没开始用，就不用管。";
   const idle = await openBindModal(t, { upstream: "云帆", host: "api.yunfan-ai.com", matching: [100], keys, keyUsage: { checked: true, idle: true } });
+  await pickChannelKey(idle.bind, "oai-07 · 分组 default");
   await idle.bind.getByText(hint, { exact: true }).waitFor();
   assert.equal(await idle.bind.getByText(hint, { exact: true }).locator("svg, img").count(), 0, "前面不加图标");
   assert.equal(await idle.bind.getByRole("button", { name: "绑定", exact: true }).isEnabled(), true, "提醒不拦「绑定」");
@@ -2691,6 +2744,7 @@ test("上游资源：绑定渠道选中一把 Key 时核用量：渠道有收入
   await shot(idle.page, "bind-key-idle-1440x900");
   for (const keyUsage of [{ checked: true, idle: false }, { checked: false, idle: false }, "fail"]) {
     const quiet = await openBindModal(t, { upstream: "云帆", host: "api.yunfan-ai.com", matching: [100], keys, keyUsage });
+    await pickChannelKey(quiet.bind, "oai · 分组 default");
     await quiet.page.waitForTimeout(400);
     assert.ok(quiet.usageReads.length >= 1, "选中 Key 后问过一次");
     assert.equal(await quiet.bind.getByText("可能选错了").count(), 0, "不该提醒：" + JSON.stringify(keyUsage));
@@ -2786,6 +2840,10 @@ async function openBindModal(t, { upstream, host, keys, matching, viewport, keyU
   await page.waitForTimeout(500);
   return { page, bind, posts, keyReads, usageReads };
 }
+async function pickChannelKey(modal, label) {
+  await modal.getByRole("combobox", { name: /^(?:新 Key|Key)$/ }).click();
+  await modal.locator(".ant-select-item-option").getByText(label, { exact: true }).click();
+}
 const shot = async (page, name) => { if (process.env.UI_SHOT_DIR) await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/${name}.png` }); };
 // 弹窗什么都不超出去：弹窗在屏幕里，渠道列表框、搜索框在弹窗里
 async function assertBindModalFits(page, bind) {
@@ -2803,14 +2861,14 @@ async function assertBindModalFits(page, bind) {
 }
 
 test("上游资源：绑定渠道（地址对得上一个）：对得上的一组在前、默认选好，Key 只剩一把也选好，「绑定」能点，提交的是这个渠道和这把 Key", async (t) => {
-  const { page, bind, posts } = await openBindModal(t, { upstream: "云帆", host: "api.yunfan-ai.com", matching: [100], keys: [{ id: 9, name: "oai", status: 1, group: "default" }, { id: 30, name: "oai-07", status: 1, group: "default" }, { id: 31, name: "停用的", status: 2 }] });
+  const { page, bind, posts } = await openBindModal(t, { upstream: "云帆", host: "api.yunfan-ai.com", matching: [100], keys: [{ id: 9, name: "oai", status: 2, group: "default" }, { id: 30, name: "oai-07", status: 1, group: "default" }, { id: 31, name: "停用的", status: 2 }] });
   await bind.getByText("云帆 · api.yunfan-ai.com", { exact: true }).waitFor();
   assert.deepEqual(await bind.locator(".jy-bind-group").allInnerTexts(), ["地址对得上这个上游", "其他渠道"]);
   assert.equal(await bind.getByRole("radio", { name: /云帆-claude4.6-1.5/ }).isChecked(), true, "只有一个启用的渠道对得上，默认选好");
   assert.equal(await bind.getByText("已禁用", { exact: true }).count(), 0, "已禁用的默认不列");
   await bind.getByText("显示已禁用的 7 个", { exact: true }).waitFor();
   assert.equal(await bind.getByText(/没有渠道的地址对得上/).count(), 0);
-  await bind.getByText("这个上游只剩这一把 Key 没绑渠道，已经替你选好", { exact: true }).waitFor();
+  await bind.getByText("这个上游只有一把可选的 Key，已经替你选好", { exact: true }).waitFor();
   assert.equal(await bind.getByRole("button", { name: "绑定", exact: true }).isEnabled(), true);
   assert.equal(await bind.getByText(/利润/).count(), 0, "小窗口里不出现「利润」");
   await assertBindModalFits(page, bind);
@@ -2826,7 +2884,7 @@ test("上游资源：绑定渠道（地址对得上一个）：对得上的一�
   assert.deepEqual(posts[0], { ownStationId: "own", channelId: 100, upstreamStationId: "up1", tokenId: 30 });
 });
 
-test("上游资源：绑定小窗口打开时现读一次 Key 列表（force=true）；同名 Key 灰着点不了、后面写原因；已绑的写绑在哪个渠道；已停用 / 已过期 / 额度用完；能选的在前", async (t) => {
+test("上游资源：绑定小窗口打开时现读一次 Key 列表（force=true）；同名 Key 灰着点不了、后面写原因；已绑的仍可合用；已停用 / 已过期 / 额度用完；能选的在前", async (t) => {
   const keys = [{ id: 11, name: "jyuan", status: 1, group: "default" }, { id: 12, name: "jyuan", status: 1, group: "default" }, { id: 13, name: "jyuan", status: 1, group: "default" }, { id: 14, name: "jyuan", status: 1, group: "default" },
     { id: 9, name: "oai", status: 1, group: "default" }, { id: 15, name: "测试", status: 2 }, { id: 16, name: "旧的", status: 3 }, { id: 17, name: "没额度", status: 4 }, { id: 30, name: "oai-16", status: 1, group: "default" }];
   const { page, bind, keyReads } = await openBindModal(t, { upstream: "碎", host: "api.sui.example", matching: [100], keys });
@@ -2834,10 +2892,10 @@ test("上游资源：绑定小窗口打开时现读一次 Key 列表（force=tru
   await bind.locator(".ant-select").click();
   const items = page.locator(".ant-select-dropdown .ant-select-item-option");
   const texts = (await items.allInnerTexts()).map((text) => text.replace(/\s+/g, " ").trim());
-  assert.equal(texts[0], "oai-16 · 分组 default", "能选的在前");
+  assert.deepEqual(texts.slice(0, 2), ["oai · 分组 default", "oai-16 · 分组 default"], "可共用的 Key 和未绑定的 Key 都能选");
   assert.equal(texts.length, 9);
   assert.ok(texts.includes("jyuan · 分组 default 上游里有 4 把叫「jyuan」，系统分不清，到上游把要用的那把改个不重复的名字"));
-  assert.ok(texts.includes("oai · 分组 default 已绑在「已绑的」"));
+  assert.notEqual(await items.first().getAttribute("aria-disabled"), "true");
   assert.ok(texts.includes("测试 已停用") && texts.includes("旧的 已过期") && texts.includes("没额度 额度用完了"));
   assert.equal(await items.filter({ hasText: "上游里有 4 把" }).first().getAttribute("aria-disabled"), "true", "点不了");
   assert.equal(await page.locator(".jy-key-none").count(), 0, "有能选的：顶上不写那句");
@@ -2847,12 +2905,12 @@ test("上游资源：绑定小窗口打开时现读一次 Key 列表（force=tru
 });
 
 test("上游资源：一把能选的都没有时，下拉顶上写「这个上游里没有能选的 Key，原因写在每一把后面」，不能选的照样列出来；读不到写「读不到这个上游的 Key 列表」", async (t) => {
-  const keys = [{ id: 11, name: "jyuan", status: 1 }, { id: 12, name: "jyuan", status: 1 }, { id: 9, name: "oai", status: 1 }];
+  const keys = [{ id: 11, name: "jyuan", status: 1 }, { id: 12, name: "jyuan", status: 1 }, { id: 9, name: "oai", status: 2 }];
   const { page, bind } = await openBindModal(t, { upstream: "碎", host: "api.sui.example", matching: [100], keys });
   await bind.locator(".ant-select").click();
   await page.locator(".jy-key-none").getByText("这个上游里没有能选的 Key，原因写在每一把后面", { exact: true }).waitFor();
   assert.equal(await page.locator(".ant-select-dropdown .ant-select-item-option").count(), 3, "不能选的照样列出来");
-  assert.equal(await bind.getByText("这个上游只剩这一把 Key 没绑渠道，已经替你选好", { exact: true }).count(), 0);
+  assert.equal(await bind.getByText("这个上游只有一把可选的 Key，已经替你选好", { exact: true }).count(), 0);
   assert.equal(await bind.getByRole("button", { name: "绑定", exact: true }).isDisabled(), true);
   await page.setViewportSize({ width: 375, height: 812 }); await page.waitForTimeout(400);
   await shot(page, "keys-reasons-375x812");
@@ -3007,12 +3065,12 @@ test("上游资源：「去上游资源」的地址（/stations?action=channels&
 });
 
 // 「换 Key」：渠道抽屉每行「换 Key」「解绑」；小窗口只剩一把新 Key 时替你选好；提交走 select-key（已绑定的渠道选新 Key）；换好的提示按后台返回的字段拼
-async function openSwapPage(t, { result = {}, viewport, path = "/stations", keys, keyUsage = { checked: false, idle: false } } = {}) {
+async function openSwapPage(t, { result = {}, viewport, path = "/stations", keys, rotation, keyUsage = { checked: false, idle: false } } = {}) {
   const posts = [];
   const stations = [{ id: "own", name: "我的站", type: "newapi", isOwn: true, baseUrl: "https://own.test", monitorEnabled: true },
     { id: "up1", name: "云帆", type: "newapi", baseUrl: "https://up1.test", monitorEnabled: true, hasAccessToken: true, balance: { ok: true, remaining: 100, checkedAt: new Date().toISOString() }, prediction: { etaDays: 30, burnPerDay: 3, basis: "近 3 小时" } }];
   const channels = [
-    { channelId: 1, name: "高速 A", address: "up1.test", enabled: true, ruleId: "r1", upstreamStationId: "up1", tokenId: 9, tokenName: "oai-01", tokenGroup: "default", sinceDay: "2026-10-12", suggestedUpstreamId: null },
+    { channelId: 1, name: "高速 A", address: "up1.test", enabled: true, rotation, ruleId: "r1", upstreamStationId: "up1", tokenId: 9, tokenName: "oai-01", tokenGroup: "default", sinceDay: "2026-10-12", suggestedUpstreamId: null },
     { channelId: 2, name: "长文本 C", address: "up1.test", enabled: true, ruleId: "r2", upstreamStationId: "up1", tokenId: 10, tokenName: "oai-03", tokenGroup: "default", sinceDay: "2026-10-14", suggestedUpstreamId: null }];
   const tokens = keys || [{ id: 9, name: "oai-01", status: 1, group: "default" }, { id: 10, name: "oai-03", status: 1, group: "default" }, { id: 30, name: "oai-16", status: 1, group: "default" }, { id: 31, name: "停用的", status: 2 }];
   const page = await openFixturePage(t, async (route) => {
@@ -3021,7 +3079,8 @@ async function openSwapPage(t, { result = {}, viewport, path = "/stations", keys
     if (p === "/api/stations") return fulfill(route, { stations, settings: { refreshIntervalSec: 60, lowBalanceUsd: 5 }, generatedAt: new Date().toISOString() });
     if (p === "/api/meta") return fulfill(route, { types: [{ value: "newapi", label: "New API", needs: ["accessToken", "userId"] }], rules: {} });
     if (p === "/api/reconciliation") return fulfill(route, { results: [], actions: [] });
-    if (p === "/api/reconciliation/channels/options") return fulfill(route, { ok: true, upstreams: [{ id: "up1", name: "云帆" }], channels });
+    if (p === "/api/reconciliation/channels/options") return fulfill(route, { ok: true, upstreams: [{ id: "up1", name: "云帆" }, { id: "up2", name: "其他上游" }], channels });
+    if (p === "/api/reconciliation/upstreams/up2/keys") return fulfill(route, { platform: "newapi", tokens: [{ id: 9, name: "同号新 Key", status: 1, group: "default" }] });
     if (p === "/api/reconciliation/upstreams/up1/keys") return fulfill(route, { platform: "newapi", tokens });
     if (p === "/api/reconciliation/channels/key-usage") return fulfill(route, keyUsage);
     if (p === "/api/reconciliation/channels/select-key") { posts.push(route.request().postDataJSON()); await new Promise((resolve) => setTimeout(resolve, 600)); return fulfill(route, { changed: true, ruleId: "r1", ...result }); }
@@ -3034,8 +3093,38 @@ const openSwapDrawer = async (page) => {
   const drawer = page.getByRole("dialog", { name: /云帆的渠道/ }); await drawer.waitFor(); return drawer;
 };
 
-test("上游资源：抽屉每行「换 Key」「解绑」；换 Key 小窗口写现在的 Key，新 Key 只剩一把时替你选好，点「换 Key」转圈并写「正在查新 Key 最近的用量」，提交 select-key，提示写从哪天起按新 Key 算、补算了几天", async (t) => {
-  const { page, posts } = await openSwapPage(t, { result: { fromDay: "2026-10-27", recomputedDays: ["2026-10-27", "2026-10-28"], tooOld: null, noRecentUsage: false } });
+test("上游资源：确认跨上游换 Key 的观察时间；更正绑错时才重算历史", async (t) => {
+  for (const mode of ["rotate", "correct"]) {
+    const observedByMs = Date.UTC(2026, 9, 8, 4, 0);
+    const rotation = { upstreamStationId: "up2", tokenId: 9, observedByMs, lastConfirmedAtMs: observedByMs - 3600000 };
+    const { page, posts } = await openSwapPage(t, { rotation, path: "/stations?action=swap-key&stationId=up1&channelId=1" });
+    const modal = page.getByRole("dialog", { name: "换 Key", exact: true });
+    await modal.getByText("同号新 Key · 分组 default", { exact: true }).waitFor();
+    await modal.getByText(/最后确认旧 Key/).waitFor();
+    await modal.getByText(/首次发现新 Key/).waitFor();
+    const field = modal.locator('input[type="datetime-local"]');
+    assert.equal(await field.inputValue(), "");
+    assert.equal(await modal.getByRole("button", { name: "换 Key", exact: true }).isEnabled(), false);
+    if (mode === "correct") {
+      await modal.getByRole("radio", { name: "更正以前绑错的 Key" }).check();
+      assert.equal(await field.count(), 0);
+      await modal.getByRole("button", { name: "确认更正" }).click();
+    } else {
+      const displayed = await modal.getByText(/首次发现新 Key/).innerText();
+      const end = displayed.match(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)[0].replace(" ", "T");
+      await field.fill(end.slice(0, 10) + "T23:59");
+      assert.equal(await modal.getByRole("button", { name: "换 Key", exact: true }).isEnabled(), false);
+      await field.fill(end.replace(/:00$/, ""));
+      await modal.getByRole("button", { name: "换 Key", exact: true }).click();
+    }
+    await modal.waitFor({ state: "hidden" });
+    assert.deepEqual(posts, [{ ownStationId: "own", channelId: 1, upstreamStationId: "up2", tokenId: 9,
+      changeMode: mode, expectedRuleId: "r1", ...(mode === "rotate" && { effectiveAtMs: observedByMs }) }]);
+  }
+});
+
+test("上游资源：抽屉每行「换 Key」「解绑」；换 Key 小窗口写现在的 Key，新 Key 只剩一把时替你选好，点「换 Key」转圈并写「正在更换 Key」，提交 select-key，只确认操作成功", async (t) => {
+  const { page, posts } = await openSwapPage(t, { result: { queuedDays: 2 }, keys: [{ id: 9, name: "oai-01", status: 1 }, { id: 30, name: "oai-16", status: 1, group: "default" }, { id: 31, name: "停用的", status: 2 }] });
   await page.setViewportSize({ width: 1440, height: 900 });
   const drawer = await openSwapDrawer(page);
   assert.deepEqual(await drawer.locator("tbody tr").first().getByRole("button").allInnerTexts(), ["换 Key", "解绑"]);
@@ -3044,35 +3133,35 @@ test("上游资源：抽屉每行「换 Key」「解绑」；换 Key 小窗口�
   const modal = page.getByRole("dialog", { name: "换 Key", exact: true }); await modal.waitFor();
   await modal.getByText("高速 A · 云帆", { exact: true }).waitFor();
   assert.equal(await modal.locator(".jy-swap-current").innerText(), "oai-01 · 分组 default");
-  await modal.getByText("这个上游只剩这一把 Key 没绑渠道，已经替你选好", { exact: true }).waitFor();
+  await modal.getByText("这个上游只有一把可选的 Key，已经替你选好", { exact: true }).waitFor();
   await modal.getByText("oai-16 · 分组 default", { exact: true }).waitFor();
-  await modal.getByText("不用记几点换的：系统会查新 Key 从哪天开始有用量，从那天起按新 Key 算，没算进来的日子自动补上。", { exact: true }).waitFor();
+  assert.equal(await modal.locator(".jy-swap-note").count(), 0, "不显示内部核算机制说明");
   assert.equal(await modal.getByText(/利润/).count(), 0, "上游资源里不出现利润");
   if (process.env.UI_SHOT_DIR) { await page.waitForTimeout(500); await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/swap-modal-1440x900.png` }); }
   await modal.getByRole("button", { name: "换 Key", exact: true }).click();
-  await modal.getByText("正在查新 Key 最近的用量，要几秒", { exact: true }).waitFor();
+  await modal.getByText("正在更换 Key", { exact: true }).waitFor();
   for (let i = 0; i < 60 && !posts.length; i++) await page.waitForTimeout(100);
-  assert.deepEqual(posts[0], { ownStationId: "own", channelId: 1, upstreamStationId: "up1", tokenId: 30 });
-  await page.locator(".ant-message").getByText("已换成 oai-16，从 10月27日起按新 Key 算，补算了 2 天", { exact: true }).waitFor();
+  const { effectiveAtMs, ...request } = posts[0];
+  assert.ok(Math.abs(Date.now() - effectiveAtMs) < 120000);
+  assert.deepEqual(request, { ownStationId: "own", channelId: 1, upstreamStationId: "up1", tokenId: 30, changeMode: "rotate", expectedRuleId: "r1" });
+  await page.locator(".ant-message").getByText("已换成 oai-16", { exact: true }).waitFor();
   if (process.env.UI_SHOT_DIR) await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/swap-toast-1440x900.png` });
 });
 
-test("上游资源：换好的提示——后台没带字段只写「已换成 xxx」；新 Key 最近没用量；有 31 天以前没自动重算的日子时提示不自动消失，点关闭才收起", async (t) => {
+test("上游资源：换好的提示只确认操作成功，重算排队不冒充已补算", async (t) => {
   const run = async (result, expected, { persistent = false } = {}) => {
     const { page } = await openSwapPage(t, { result });
     const drawer = await openSwapDrawer(page);
     await drawer.getByRole("button", { name: "换 Key 高速 A", exact: true }).click();
-    const modal = page.getByRole("dialog", { name: "换 Key", exact: true }); await modal.getByText("oai-16 · 分组 default", { exact: true }).waitFor();
+    const modal = page.getByRole("dialog", { name: "换 Key", exact: true }); await pickChannelKey(modal, "oai-16 · 分组 default");
     await modal.getByRole("button", { name: "换 Key", exact: true }).click();
     const note = persistent ? page.locator(".ant-notification-notice").filter({ hasText: expected }) : page.locator(".ant-message").getByText(expected, { exact: true });
     await note.waitFor();
     if (persistent) { await page.waitForTimeout(5500); assert.equal(await note.count(), 1, "5 秒以后还在"); await note.locator(".ant-notification-notice-close").click(); await note.waitFor({ state: "hidden" }); }
   };
   await run({}, "已换成 oai-16");
-  await run({ noRecentUsage: true }, "已换成 oai-16。往前查没找到新 Key 的用量，从今天起按新 Key 算");
-  await run({ fromDay: new Date().toLocaleDateString("sv", { timeZone: "Asia/Shanghai" }), recomputedDays: 0, tooOld: null }, "已换成 oai-16，从今天起按新 Key 算");
-  await run({ fromDay: "2026-09-20", recomputedDays: 31, tooOld: { from: "2026-09-20", to: "2026-09-27" } },
-    "已换成 oai-16，从 9月20日起按新 Key 算，补算了 31 天。9月20日–9月27日 在 31 天以前，没自动补算；要按新 Key 算，到每日利润选那天点「重新读取」。", { persistent: true });
+  await run({ queuedDays: 2 }, "已换成 oai-16");
+
 });
 
 test("上游资源：换 Key 小窗口选中新 Key 时核用量：渠道有收入、新 Key 没用量 → 下拉框下面提醒一句，「换 Key」照样能点；有用量不提醒", async (t) => {
@@ -3082,7 +3171,7 @@ test("上游资源：换 Key 小窗口选中新 Key 时核用量：渠道有收�
     const drawer = await openSwapDrawer(page);
     await drawer.getByRole("button", { name: "换 Key 高速 A", exact: true }).click();
     const modal = page.getByRole("dialog", { name: "换 Key", exact: true }); await modal.waitFor();
-    await modal.getByText("oai-16 · 分组 default", { exact: true }).waitFor();
+    await pickChannelKey(modal, "oai-16 · 分组 default");
     if (shown) await modal.getByText("这把 Key 最近 24 小时在上游没有用量，可「高速 A」这 24 小时有收入，可能选错了。到 New API 里看「高速 A」填的是不是这把；如果是刚换上、还没开始用，就不用管。", { exact: true }).waitFor();
     else { await page.waitForTimeout(400); assert.equal(await modal.getByText("可能选错了", { exact: false }).count(), 0); }
     assert.equal(await modal.getByRole("button", { name: "换 Key", exact: true }).isEnabled(), true, "提醒不拦「换 Key」");
@@ -3114,7 +3203,7 @@ test("上游资源（手机 375）：渠道抽屉一个渠道一张卡片（名�
   if (process.env.UI_SHOT_DIR) await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/swap-drawer-375x812.png` });
   await drawer.getByRole("button", { name: "换 Key 高速 A", exact: true }).click();
   const modal = page.getByRole("dialog", { name: "换 Key", exact: true }); await modal.waitFor();
-  await modal.getByText("oai-16 · 分组 default", { exact: true }).waitFor();
+  await pickChannelKey(modal, "oai-16 · 分组 default");
   const box = await modal.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 375 && box.y >= 0 && box.y + box.height <= 812, "小窗口放得下");
   if (process.env.UI_SHOT_DIR) { await page.waitForTimeout(500); await page.screenshot({ path: `${process.env.UI_SHOT_DIR}/swap-modal-375x812.png` }); }
   await modal.getByRole("button", { name: "换 Key", exact: true }).click();

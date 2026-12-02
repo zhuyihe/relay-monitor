@@ -93,46 +93,53 @@ export function mockNewApiSelfGroups(request) {
   } } };
 }
 
-function mockReconciliationRows(startSec, endSec, tokenName = "") {
-  const start = Math.max(0, Number(startSec) || 0);
-  const end = Math.max(start, Number(endSec) || Math.floor(Date.now() / 1000));
-  const rows = [];
-  for (let t = start; t <= end; t += 900) {
-    for (const token of MOCK_RECONCILIATION_TOKENS) {
-      if (tokenName && token.name !== tokenName) continue;
-      const phase = Math.floor(t / 900) % 5;
-      rows.push({
-        id: rows.length + 1,
-        created_at: t,
-        type: 2,
-        token_id: token.id,
-        token_name: token.name,
-        group: token.group,
-        model_name: token.id === 101 ? "gpt-5.5" : "gemini-2.5-pro",
-        quota: 180000 + phase * 18000,
-      });
-    }
-  }
-  return rows.sort((a, b) => b.created_at - a.created_at);
+const DEMO_MAX_RANGE_SEC = 366 * 86400;
+const invalidDemoRange = () => ({ status: 400, body: { success: false, message: "演示账单每次可查询最多 366 天，请选择有效日期范围" } });
+
+function demoRange(q) {
+  const end = Number(q.get("end_timestamp") ?? Math.floor(Date.now() / 1000));
+  const start = Number(q.get("start_timestamp") ?? Math.max(0, end - 86400));
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > 8640000000000 || end - start > DEMO_MAX_RANGE_SEC) return null;
+  return { start, end };
+}
+
+function demoTokens(q) {
+  const name = q.get("token_name"), group = q.get("group"), type = Number(q.get("type"));
+  if (type && type !== 2) return [];
+  return MOCK_RECONCILIATION_TOKENS.filter((token) => (!name || token.name === name) && (!group || token.group === group));
 }
 
 export function mockNewApiSelfLogs(request) {
   if (!hasAuth(request)) return unauthorized();
-  const q = new URL(request.url).searchParams;
-  const rows = mockReconciliationRows(q.get("start_timestamp"), q.get("end_timestamp"), q.get("token_name") || "");
-  const page = Math.max(1, Number(q.get("p")) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number(q.get("page_size")) || 10));
-  const items = rows.slice((page - 1) * pageSize, page * pageSize);
-  return { status: 200, body: { success: true, data: { page, page_size: pageSize, total: rows.length, items } } };
+  const q = new URL(request.url).searchParams, range = demoRange(q);
+  if (!range) return invalidDemoRange();
+  const tokens = demoTokens(q);
+  const slots = Math.floor((range.end - range.start) / 900) + 1;
+  const total = slots * tokens.length;
+  const page = Math.max(1, Math.trunc(Number(q.get("p"))) || 1);
+  const pageSize = Math.min(100, Math.max(1, Math.trunc(Number(q.get("page_size"))) || 10));
+  const items = [];
+  const offset = (page - 1) * pageSize;
+  for (let i = offset; i < Math.min(total, offset + pageSize); i++) {
+    const slot = slots - 1 - Math.floor(i / tokens.length);
+    const tokenIndex = i % tokens.length, token = tokens[tokenIndex];
+    const created = range.start + slot * 900;
+    items.push({ id: slot * tokens.length + tokenIndex + 1, created_at: created, type: 2, token_id: token.id,
+      token_name: token.name, group: token.group, model_name: token.id === 101 ? "gpt-5.5" : "gemini-2.5-pro",
+      quota: 180000 + (Math.floor(created / 900) % 5) * 18000 });
+  }
+  return { status: 200, body: { success: true, data: { page, page_size: pageSize, total, items } } };
 }
 
 export function mockNewApiSelfLogStat(request) {
   if (!hasAuth(request)) return unauthorized();
-  const q = new URL(request.url).searchParams;
-  const type = Number(q.get("type") || 0);
-  const rows = mockReconciliationRows(q.get("start_timestamp"), q.get("end_timestamp"), q.get("token_name") || "")
-    .filter((row) => (!type || row.type === type) && (!q.get("group") || row.group === q.get("group")));
-  return { status: 200, body: { success: true, data: { quota: rows.reduce((sum, row) => sum + row.quota, 0), rpm: 0, tpm: 0 } } };
+  const q = new URL(request.url).searchParams, range = demoRange(q);
+  if (!range) return invalidDemoRange();
+  const slots = Math.floor((range.end - range.start) / 900) + 1;
+  // 每五个时间片重复一轮倍率，整轮直接计总额，余下最多四项。
+  let quota = Math.floor(slots / 5) * (5 * 180000 + 10 * 18000);
+  for (let i = 0; i < slots % 5; i++) quota += 180000 + ((Math.floor(range.start / 900) + i) % 5) * 18000;
+  return { status: 200, body: { success: true, data: { quota: quota * demoTokens(q).length, rpm: 0, tpm: 0 } } };
 }
 
 // ---- Sub2API mock：登录 / 刷新 / me（契约与 Wei-Shaw/sub2api 一致） ----------
@@ -242,12 +249,13 @@ function mockOwnRows(startSec, endSec, kind) {
 
 function mockOwnData(request, kind) {
   if (!hasAuth(request)) return unauthorized();
-  const q = new URL(request.url).searchParams;
+  const range = demoRange(new URL(request.url).searchParams);
+  if (!range) return invalidDemoRange();
   return {
     status: 200,
     body: {
       success: true, message: "",
-      data: mockOwnRows(Number(q.get("start_timestamp")) || 0, Number(q.get("end_timestamp")) || 0, kind),
+      data: mockOwnRows(range.start, range.end, kind),
     },
   };
 }
@@ -274,16 +282,12 @@ const MOCK_FLOW = [
 
 export function mockNewApiDataFlow(request) {
   if (!hasAuth(request)) return unauthorized();
-  const q = new URL(request.url).searchParams;
-  const startSec = Number(q.get("start_timestamp")) || 0;
-  const endSec = Number(q.get("end_timestamp")) || 0;
-  if (!startSec || !endSec || endSec < startSec) {
-    return { status: 200, body: { success: false, message: "invalid start_timestamp" } };
-  }
+  const range = demoRange(new URL(request.url).searchParams);
+  if (!range) return invalidDemoRange();
   // 与 /api/data/ 同源：把每个模型的窗内合计按权重拆到各 (用户,分组,渠道) 上，
   // 这样面板算出的「分组口径覆盖率」正好是 100%，跟真实站点一致
   const totals = new Map();
-  for (const row of mockOwnRows(startSec, endSec, "model")) {
+  for (const row of mockOwnRows(range.start, range.end, "model")) {
     const t = totals.get(row.model_name) || { quota: 0, token_used: 0, count: 0 };
     t.quota += row.quota; t.token_used += row.token_used; t.count += row.count;
     totals.set(row.model_name, t);
@@ -353,9 +357,9 @@ function mockLogRows(startSec, endSec) {
 export function mockNewApiLogs(request) {
   if (!hasAuth(request)) return unauthorized();
   const q = new URL(request.url).searchParams;
-  const startSec = Number(q.get("start_timestamp")) || 0;
-  const endSec = Number(q.get("end_timestamp")) || 0;
-  let rows = mockLogRows(startSec, endSec);
+  const range = demoRange(q);
+  if (!range) return invalidDemoRange();
+  let rows = mockLogRows(range.start, range.end);
   for (const [param, field] of [["model_name", "model_name"], ["username", "username"], ["group", "group"], ["token_name", "token_name"]]) {
     const v = q.get(param);
     if (v) rows = rows.filter((r) => r[field] === v);
@@ -375,9 +379,9 @@ export function mockNewApiLogs(request) {
 export function mockNewApiLogStat(request) {
   if (!hasAuth(request)) return unauthorized();
   const q = new URL(request.url).searchParams;
-  const startSec = Number(q.get("start_timestamp")) || 0;
-  const endSec = Number(q.get("end_timestamp")) || 0;
-  let rows = mockLogRows(startSec, endSec);
+  const range = demoRange(q);
+  if (!range) return invalidDemoRange();
+  let rows = mockLogRows(range.start, range.end);
   const type = Number(q.get("type") || 0);
   if (type) rows = rows.filter((row) => row.type === type);
   for (const [param, field] of [["model_name", "model_name"], ["username", "username"], ["group", "group"], ["token_name", "token_name"]]) {

@@ -90,8 +90,12 @@ export const POST = withAuth(async (request, rt) => {
   // 渠道 Key 读取服务（K2a）：只在自营站点、填了地址和令牌时才顺带测，不影响上游本身的测试结果
   if (station.type === "newapi" && body.isOwn === true) {
     const keyAgentUrl = text(body.keyAgentUrl);
-    const keyAgentSecret = text(body.keyAgentSecret) || text(saved?.keyAgentSecret) || "";
-    if (keyAgentUrl || keyAgentSecret) response.keyAgent = await readKeyAgent({ keyAgentUrl, keyAgentSecret });
+    const supplied = text(body.keyAgentSecret);
+    if (keyAgentUrl && saved?.keyAgentSecret && !sameEndpoint(saved.keyAgentUrl, keyAgentUrl) && !supplied) {
+      response.keyAgent = { ok: false, code: "ENDPOINT_CHANGED_SECRET_REQUIRED" };
+    } else if (keyAgentUrl || supplied) {
+      response.keyAgent = await readKeyAgent({ keyAgentUrl, keyAgentSecret: supplied || saved?.keyAgentSecret });
+    }
   }
   return json(response);
 });

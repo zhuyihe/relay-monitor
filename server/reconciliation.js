@@ -1,4 +1,5 @@
 // 对账深模块：把窗口、上游取数、本站收费、快照和告警收敛在一个 Interface 后。
+import { ACCOUNTING_POLICY, currentAccountingRules, relatedAccountingRules, accountingBasis, matchesAccountingBasis, calculationFromAmounts, CALCULATION_BLOCKERS } from "../lib/reconciliation-accounting.js";
 import { OWN_LOG_SLOT_MS } from "../lib/own-log-bucket.js";
 import { OWN_LOAD } from "../lib/own-load.js";
 import { createAutoVerifier } from "./upstream-auto-verify.js";
@@ -37,7 +38,7 @@ import {
 import { OWN_STATION_UNSET, UPSTREAM_GONE } from "../lib/format.js";
 import { CONSUME_LOG_LOOKBACK_MS, applyConsumeLogReading, consumeLogOffOverlap, consumeLogStillOff } from "../lib/consume-log.js";
 import { errorText, ownStationErrorCode } from "../lib/error-copy.js";
-import { ReconciliationRepository, copySegment, reconciliationOwnerRuleState, reconciliationOwnerScope, normalizeConfirmedHistoryOptions } from "./reconciliation-repository.js";
+import { ReconciliationRepository, copySegment, reconciliationOwnerRuleState, reconciliationOwnerScope, normalizeConfirmedHistoryOptions, regroupRotationBoundary } from "./reconciliation-repository.js";
 import { workflowAction } from "../lib/workflow-actions.js";
 import { markOptionUnreadableSeen, notifyOptionUnreadable, notifyReconciliationHealth, optionAlertKey } from "./reconciliation-notify.js";
 import { ERROR_SPEC, OwnLogStore } from "./own-log-store.js";
@@ -51,21 +52,25 @@ import { reconciliationScopeFingerprint, reconciliationSnapshotRecordIdentity, r
 import { connectionDiagnostic, upstreamErrorDetail } from "../lib/connection-test.js";
 import { applyScopePolicy, billingProviderOf, canonicalBillingKey, completedBillingDayWindow, scopePolicyIssues, reconciliationBillingSchedule, isCompletedBillingWindow,
   isScopedBillingPolicy, reconciliationAccountingStart, startOfBillingDay, scopeRecalculatedInWindow } from "../lib/reconciliation-scope-policy.js";
-import { ledgerDecimal, ledgerEntryForSettlement, ledgerReference, ledgerSettlement } from "../lib/reconciliation-ledger.js";
+import { ledgerDecimal, ledgerEntryForSettlement, ledgerPurchaseEvidence, ledgerReference, ledgerSettlement } from "../lib/reconciliation-ledger.js";
 import { splitWindowByDays, stitchChannelRevenue } from "../lib/reconciliation-stitch.js";
-import { SETTLE_LOOKBACK_MAX_PER_ROUND, SETTLE_LOOKBACK_MS, SETTLE_MAX_AUTO_ATTEMPTS, RESETTLE_KEPT_REASONS, RESETTLE_MAX_AGE_MS, RESETTLE_REASON_FLOOR, RESETTLE_REASON_SELECTED_HISTORY, isSettleableWindow, resettleShrunkInfo, sameShrunkAfter, isSettledAt, reasonKindOf, settleRetryDelayMs, settlementOutcome, settlementPrecheck, settlementRecheck } from "../lib/reconciliation-settlement.js";
+import { SETTLE_LOOKBACK_MAX_PER_ROUND, SETTLE_LOOKBACK_MS, SETTLE_MAX_AUTO_ATTEMPTS, RESETTLE_KEPT_REASONS, RESETTLE_MAX_AGE_MS, RESETTLE_REASON_SELECTED_HISTORY, afterArchive, isSettleableWindow, resettleShrunkInfo, sameShrunkAfter, isSettledAt, reasonKindOf, settleRetryDelayMs, settlementOutcome, settlementPrecheck, settlementRecheck } from "../lib/reconciliation-settlement.js";
 import { stationBusinessVersion } from "../db/store.js";
-import { segmentKeyTokens, sumKeyStats } from "../lib/reconciliation-keys.js";
+import { observedKeyName, needsKeyIdBilling } from "../lib/reconciliation-keys.js";
+import { createUpstreamKeyLogReader } from "./upstream-key-log.js";
 import { onboardingBaseUrl, normalizeCoverageDeclaration, ACCOUNT_TYPE_VALUES } from "../lib/channel-onboarding.js";
 import { deriveKnownChannelCoverage, summarizeReconciliationWindowGroups, reconciliationResultActions, reconciliationDisplayStatus,
   reconciliationDisplayCurrency, fixedOffProfitStations, countsInSummary } from "../lib/reconciliation-view.js";
-import { amortizeFixedCost, costInMainUnit, costBasisOf, isConfiguredRate, purchasesOf, rateSnapshotOf, ratesFor } from "../lib/profit.js";
+import { amortizeFixedCost, costInMainUnit, summarizeProfit, costBasisOf, isConfiguredRate, purchasesOf, rateSnapshotOf, ratesFor } from "../lib/profit.js";
 import { billDayOf, businessTimeZone, canonicalTimeZone, checkTimeZone, dayBoundsInTz, dayKeyInTz, dayStartInTz, isDayStartInTz, sameTimeZone, shiftDayLabel, shiftedDayStartInTz } from "../lib/business-time.js";
 import { ownCache, readOwnAdminDirectory, resoldAdminKeysOf, selectCostUpstreams, sharedOwnChannelList } from "./own-helpers.js";
 import { createBillingCapabilityStorage } from "../lib/billing-capability-storage.js";
 import { keyAgentConfigOf } from "./key-agent.js";
 import { createChannelProfitModule } from "./channel-profit.js";
 import { identifyChannelsCached, keyAgentReachability } from "./key-agent-identify.js";
+import { verifyChannelKeyScope } from "./key-binding.js";
+import { channelKeyRef, planChannelKeyBindings } from "../lib/channel-key-binding.js";
+import { hasSupportedKeyGroup } from "../lib/channel-binding.js";
 import { keyAgentExceptionIssueOf } from "./key-agent-resegment.js";
 
 export { reconciliationScopeFingerprint } from "../lib/reconciliation-snapshot.js";
@@ -287,7 +292,7 @@ const ERROR_STATUS = Object.freeze(Object.fromEntries([
   [404, ["RULE_NOT_FOUND", "UPSTREAM_NOT_FOUND"]],
   [409, ["PREVIEW_BASIS_CHANGED", "PREVIEW_REQUIRED", "EFFECTIVE_PREVIEW_CHANGED", "CHANNEL_CONFLICT", "CANONICAL_KEY_CONFLICT", "SOURCE_BINDING_UNCONFIRMED",
     "LEGACY_IDENTITY_UNVERIFIED", "BILLING_CAPABILITY_UNVERIFIED", "COST_OWNER_UNVERIFIED", "RULE_OWN_STATION_CONFLICT", "RULE_DISABLED", "STALE_SCOPE",
-    "AUTHORIZATION_CHANGED", "CHANNEL_SOURCE_CHANGED"]],
+    "AUTHORIZATION_CHANGED", "CHANNEL_SOURCE_CHANGED", "COST_COVERAGE_UNKNOWN"]],
   [503, ["HISTORY_UNAVAILABLE", "KEY_METADATA_UNAVAILABLE", "KEY_PROBE_UNAVAILABLE", "PERSISTENCE_FAILED", "OWN_BILLING_UNAVAILABLE"]],
 ].flatMap(([status, codes]) => codes.map((code) => [code, status]))));
 export function reconciliationErrorResponse(error) {
@@ -346,32 +351,22 @@ function pendingResult(rule, window, detail, { currentSegment = null, transition
   };
 }
 
-function intersectSegment(window, segment) {
-  const startMs = Math.max(window.startMs, segment.effectiveFrom);
-  const endMs = Math.min(window.endMs, segment.effectiveTo ?? window.endMs);
+// 轮换按实际切换时刻划分。普通停止沿用停止当日仍计整天的口径。
+export function accountingWindow(rule, window) {
+  const start = reconciliationAccountingStart(rule);
+  const end = rule.rotationEndMs ?? (rule.archivedAtMs == null ? null : shiftedDayStartInTz(rule.archivedAtMs, 1, window.timezone));
+  if (start == null && end == null) return window;
+  const startMs = Math.max(window.startMs, start ?? window.startMs);
+  const endMs = Math.min(window.endMs, end ?? window.endMs);
   return startMs < endMs ? { ...window, startMs, endMs } : null;
 }
 
-// 按 Key 整体取数的关联从核算起点开始计账。起点是开始那天的 0 点（New API、Sub2API 一样，见 reconciliationAccountingStart）。
-// 已解除的绑定补结解除前的日子（C3）：解除那天整天算（收入和成本都是整天，New API、Sub2API 一样），第二天起不算
-export function accountingWindow(rule, window, platform = null) {
-  const start = reconciliationAccountingStart(rule);
-  const archivedAt = rule.archivedAtMs == null ? NaN : Number(rule.archivedAtMs);
-  if (start == null && !Number.isFinite(archivedAt)) return window;
-  const clipStart = Math.max(window.startMs, start ?? window.startMs);
-  const clipEnd = Number.isFinite(archivedAt) ? Math.min(window.endMs, shiftedDayStartInTz(archivedAt, 1, window.timezone)) : window.endMs;
-  return clipStart < clipEnd ? { ...window, startMs: clipStart, endMs: clipEnd } : null;
-}
+const hasRotation = (rule) => rule.rotationStartMs != null || rule.rotationEndMs != null;
 
-// 上游一侧的窗口：Sub2API 只能按整天读账单，所以从起点那天的 0 点起（当天换绑的下限只管本站收入，收入按秒切得开）；
-// 这样当天从 New API 换绑到 Sub2API 时，收入从旧绑定解除那一刻起算只算一次，上游成本是新 Key 全天的（绑上以前一般没有用量）。其余和 accountingWindow 一样
-export function accountingUpstreamWindow(rule, window, platform = null) {
-  const down = accountingWindow(rule, window, platform);
-  if (!down || (rule.provider ?? platform) !== "sub2api") return down;
-  const start = reconciliationAccountingStart(rule);
-  const wholeDay = start == null ? down.startMs : startOfBillingDay(start, window.timezone);
-  const startMs = Math.max(window.startMs, wholeDay);
-  return startMs < down.endMs ? { ...down, startMs } : down;
+// New API 的事件时间戳按秒记。左端由提供方上取整，轮换的右端也使用同一个秒边界。
+function rotationReadWindow(rule, window) {
+  return window.endMs === rule.rotationEndMs && window.endMs % 1000
+    ? { ...window, endMs: Math.ceil(window.endMs / 1000) * 1000 } : window;
 }
 
 // 已解除的绑定只有锚定过、按整体取数的才补结（解除前这把 Key 只有它在用）；旧版（legacy）规则和没锚定的不回看
@@ -478,29 +473,7 @@ function upstreamErrorHealth(err, resource) {
 }
 
 
-const CALCULATION_BLOCKERS = new Set([
-  "ACCESS_TOKEN_LEGACY_RETIRED",
-  "ACCESS_TOKEN_SCOPE_DENIED",
-  "OWN_CONSUME_LOG_OFF",
-  "OWN_CONSUME_LOG_GAP",
-  "UPSTREAM_FEATURE_UNSUPPORTED",
-  "KEY_INVALID_OR_DENIED",
-  "UPSTREAM_DATA_UNAVAILABLE",
-  "OWN_BILLING_UNAVAILABLE",
-  "OWN_OPTION_UNREADABLE",
-  "OWN_FLOW_INCOMPLETE",
-  "UPSTREAM_EMPTY_WITH_SALES",
-  "SOURCE_BINDING_UNCONFIRMED",
-  "LEGACY_IDENTITY_UNVERIFIED",
-  "CANONICAL_KEY_CONFLICT",
-  "COST_OWNER_UNVERIFIED",
-  "COST_COVERAGE_UNKNOWN",
-  "BILLING_TIMEZONE_UNVERIFIED",
-  "BILLING_WINDOW_MISMATCH",
-  "DUPLICATE_CHANNEL_ASSIGNMENT",
-  "WAITING_FOR_BILL",
-  "UPSTREAM_CAPABILITY_UNVERIFIED",
-]);
+
 
 // reference 问题只作参考（如固定采购上游的 Key 账单不全），不挡毛利。
 // 快照内容的指纹：去掉每轮都会变的各种时刻和窗口终点（「今天」的窗口终点就是现在），只看金额、问题、分段这些
@@ -515,16 +488,6 @@ function snapshotContentFingerprint(rows) {
   return createHash("sha256").update(JSON.stringify(rows, (key, value) => SNAPSHOT_VOLATILE_KEYS.has(key) ? undefined : value)).digest("hex");
 }
 
-function calculationFromAmounts(upstreamUsd, downstreamUsd, issues = []) {
-  const differenceUsd = upstreamUsd == null || downstreamUsd == null ? null : downstreamUsd - upstreamUsd;
-  const confirmed = differenceUsd != null && !issues.some((issue) => !issue.reference && CALCULATION_BLOCKERS.has(issue.code));
-  return {
-    differenceUsd,
-    profitUsd: confirmed ? differenceUsd : null,
-    riskDifferenceUsd: confirmed ? null : differenceUsd,
-    marginRate: confirmed && downstreamUsd > 0 ? differenceUsd / downstreamUsd : null,
-  };
-}
 
 function sourceSnapshot(token, metadata, upstream, downstream) {
   return {
@@ -558,11 +521,14 @@ function sourceSnapshot(token, metadata, upstream, downstream) {
 //   lookbackTimeMs：每轮回看最多花多久，缺省 min(20 秒, 刷新间隔的三分之一)，已经发出去的那一天照常做完；
 //   lookbackDelayMs：启动后等多久才开始回看（今天、昨天照常），缺省随机 1–5 分钟，几个进程同时重启时不会一起打上游。
 export function createReconciliationModule(rt, { repository = new ReconciliationRepository(rt.pool),
+  verifyKeyScope = verifyChannelKeyScope,
+  identifyKeyBindings = identifyChannelsCached,
   lookbackBudget = null, lookbackTimeMs = null, lookbackDelayMs = 60000 + Math.floor(Math.random() * 4 * 60000),
   // 自营站点整站日志的小时桶（应付成本 V1-a）：测试传内存实现；ownLogIngest: false 关掉整站读（只在测试里）
   ownLogStore = null, ownLogIngest = true,
   // 自营站点错误日志的计数（模型供需第 1 步，和整站日志同一条流水线）：测试传内存实现；跟着 ownLogIngest 一起关
   ownErrorStore = null,
+  upstreamKeyLog = null,
   // 减压 PR（总指挥 10-26 定）：没人看「今天」页面的起算点，由调用方注入——生产启动那一处（lib/runtime.js）传 Date.now()，
   // 刚启动、还没有页面来过就从这一刻起算 10 分钟，不然每次重启（watchtower 拉新镜像）都会把「没人看」清零；不传就是 null：
   // 从没有页面来过不算没人看（测试走这条，和以前一样）。重启后要是有人开着页面，页面每 30 秒来一次，马上刷新，不用存库。
@@ -572,6 +538,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   const ownLog = createOwnLogIngest(rt, { store: ownLogStore || (rt._ownLogStore ||= new OwnLogStore(rt.pool)), log: (...args) => console.debug(...args) });
   const ownErrorLog = createOwnLogIngest(rt, { store: ownErrorStore || (rt._ownErrorStore ||= new OwnLogStore(rt.pool, ERROR_SPEC)), kind: ERROR_KIND, log: (...args) => console.debug(...args) });
   const upstreamPricing = (rt._upstreamPricing ||= createUpstreamPricing(rt));
+  const keyLog = upstreamKeyLog || (rt._upstreamKeyLog ||= createUpstreamKeyLogReader({ pool: rt.pool }));
   const resultCache = (rt._reconciliationResultCache ||= new Map());
   const inflight = (rt._reconciliationInflight ||= new Map());
   const metadataCache = (rt._reconciliationMetadataCache ||= new Map());
@@ -667,20 +634,37 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 开始算以来：从最早开始算的那天 0 点（按绑定的时区）到现在，不受 31 天上限。没有在算的绑定就是今天。每天的数是账本按日固定的，还没固定的日子现读
   async function sinceInput(input) {
     if (input?.preset !== "since") return input;
-    // 解绑了的绑定的数也留在每日利润里：开始算以来从它们里最早的开始那天算起（解绑得太早的、没锚定的不带，和每日利润页同一口径）
-    const rules = (await repository.listRules({ includeArchived: true })).filter((rule) => rule.enabled || (rule.archivedAtMs != null && archivedSettleable(rule) && Date.now() - Number(rule.archivedAtMs) < 400 * DAY_MS));
+    // 解绑了的绑定的数也留在每日利润里：开始算以来从它们里最早的开始那天算起（没锚定的不带，和每日利润页同一口径）
+    const rules = currentAccountingRules(await repository.listRules({ includeArchived: true })).filter((rule) => rule.enabled || (rule.archivedAtMs != null && archivedSettleable(rule)));
     const timezone = rules[0]?.timezone || businessTimeZone(), now = Date.now();
     const starts = rules.map((rule) => reconciliationAccountingStart(rule)).filter(Number.isFinite);
     const startMs = starts.length ? startOfBillingDay(Math.min(...starts), timezone) : shiftedDayStartInTz(now, 0, timezone);
     return { ...input, preset: "custom", startMs, endMs: now, noCap: true };
   }
 
+  // 日金额也核对保存时的依据，重算完成以前不把旧关系的金额拼进当前结果。
+  // 账号开关以绑定业务日为界。同日的最后一次选择支配整天。
+  function profitInclusionOn(station, day, timezone, today) {
+    const changes = station?.profitInclusionChanges || [];
+    const active = changes.findLast((change) => dayKeyInTz(change.effectiveAtMs, timezone) <= day);
+    if (active) return active.included;
+    if (day === today) return station?.includeInProfit !== false;
+    return changes[0]?.previousIncluded ?? null;
+  }
+
+  async function readAccountingFacts(rules, first, last) {
+    const byId = new Map(rules.map((rule) => [rule.id, rule]));
+    const facts = await repository.listLedgerDayFacts([...byId.keys()], first, last);
+    return facts.filter((fact) => matchesAccountingBasis(byId.get(fact.ruleId), fact.accountingBasis, fact.billDate))
+      .map(({ accountingBasis: savedBasis, ...fact }) => fact);
+  }
+
   // 每日利润页的多天范围（近 7 天、本月、开始算以来、自选范围）：每条绑定逐天相加，不把几天并成一个窗口去读。
   //   - 已固定的整天（过去的日子、账本里有这一行）：取账本那一行的收入、上游成本；
-  //   - 只有今天是实时的：今天现读（用今天记下的 Key，reconciliation_rule_day_keys），一条绑定一次页面最多现读一天，不随范围变长；
+  //   - 只有今天是实时的：今天按当前 Key 现读，一条绑定一次页面最多现读一天，不随范围变长；
   //   - 其余没固定的天（包括还没到固定时候的昨天、自选范围头尾的半天）一律不现读：那一天是「—」，不进合计，页面写「有 N 天还没固定，没算进来」；
   //     今天现读失败也是「—」，不悄悄算少；
-  //   - 永远不固定的日子（sticky 原因，状态行记着，Key 在别的上游那几天也是）：这一天是「—」，不读、不算进合计；
+  //   - 永远不固定的日子（sticky 原因，状态行记着）：这一天是「—」，不读、不算进合计；
   //     RESETTLE_SHRUNK、RESETTLE_TOO_OLD 的天账本里有固定的数，多天合计照取账本（和单天一致）；
   //   后台结账（refreshDue）照旧读上游，那是固定账本用的，不算实时。
   // 每条绑定的结果以最后一天的现读结果为底（状态、倍率、分组），数换成逐天相加的和；窗口换成这条绑定整个范围的窗口，同一页各行的窗口一致。
@@ -689,18 +673,18 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   const HELD_RESETTLE_REASONS = new Set(["RESETTLE_SHRUNK", "RESETTLE_TOO_OLD", "RESETTLE_NOT_DONE"]);
   // 重算后少了一半多、太早没自动重算：账本里有这天的数，不算「永远不固定」（合计、Key 行、小格、柱状图、页顶都按算进来了写），行上仍亮需处理
   const dayBlocked = (state) => state?.manualReason != null && !HELD_RESETTLE_REASONS.has(state.manualReason) && (reasonKindOf(state.manualReason) === "sticky" || reasonKindOf(state.manualReason) === "manual");
-  // 一批状态行分三类：sticky 永远不固定的天；held 账本里有数、要人确认的天；stuck 结账试过没成、状态行记着的天（读不到：换上游那天先绑那条读不到时「读到的先算」用它）
+  // 未固定的天和重结待确认的天分别标记；不再按旧、新绑定拆开处理。
   function classifyDayStates(states) {
-    const out = { sticky: new Map(), held: new Map(), stuck: new Map() };
+    const out = { sticky: new Map(), held: new Map() };
     const put = (map, ruleId, day, value) => { if (!map.has(ruleId)) map.set(ruleId, new Map()); map.get(ruleId).set(day, value); };
     for (const state of states) {
+      // 旧算法留下的整天跨上游标记不再决定当前关系的金额。
+      if (state.manualReason === "KEY_IN_OTHER_UPSTREAM") continue;
       if (dayBlocked(state)) put(out.sticky, state.ruleId, state.billDate, state.manualReason);
       else if (HELD_RESETTLE_REASONS.has(state.manualReason)) put(out.held, state.ruleId, state.billDate, state.manualReason);
-      if ((state.retryReason != null || state.manualReason != null) && state.manualReason !== "KEY_IN_OTHER_UPSTREAM" && !HELD_RESETTLE_REASONS.has(state.manualReason)) put(out.stuck, state.ruleId, state.billDate, state.manualReason ?? state.retryReason);
     }
     return out;
   }
-  const dayPairsOf = (map) => new Map([...map].map(([ruleId, days]) => [ruleId, new Set(days.keys())]));
   const moneyOfResult = (result) => {
     const income = Number(result.downstream?.knownAmountUsd ?? result.downstream?.amountUsd);
     const upstream = result.upstream || {};
@@ -713,18 +697,22 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     for (const rule of rules) {
       const w = resolveReconciliationWindow({ ...input, timezone: rule.timezone }, now);
       // 已解绑的：解绑那天（含）以后的天不是它的天，不算「还没固定」
-      const endDay = rule.archivedAtMs == null ? null : dayKeyInTz(Number(rule.archivedAtMs), rule.timezone);
-      per.push({ rule, w, tz: rule.timezone, labels: dayLabelsOf(w, rule.timezone, now).filter((day) => endDay == null || day <= endDay) });
+      const endDay = rule.rotationEndMs != null ? dayKeyInTz(rule.rotationEndMs - 1, rule.timezone) : rule.archivedAtMs == null ? null : dayKeyInTz(rule.archivedAtMs, rule.timezone);
+      const fromDay = rule.rotationStartMs == null ? null : dayKeyInTz(rule.rotationStartMs, rule.timezone);
+      const labels = dayLabelsOf(w, rule.timezone, now).filter((day) => (fromDay == null || day >= fromDay) && (endDay == null || day <= endDay));
+      if (labels.length) per.push({ rule, w, tz: rule.timezone, labels });
     }
-    if (!per.some((item) => item.labels.length >= 2)) return null;
+    if (!per.some(({ w, tz }) => dayKeyInTz(w.startMs, tz) !== dayKeyInTz(Math.min(w.endMs - 1, now), tz))) return null;
     const ruleIds = per.map((item) => item.rule.id);
     const firstDay = per.map((item) => item.labels[0]).sort()[0], lastDay = per.map((item) => item.labels.at(-1)).sort().at(-1);
     const facts = new Map();
-    for (const fact of await repository.listLedgerDayFacts(ruleIds, firstDay, lastDay)) {
+    const dayFacts = await readAccountingFacts(rules, firstDay, lastDay);
+    for (const fact of dayFacts) {
       if (!facts.has(fact.ruleId)) facts.set(fact.ruleId, new Map());
       facts.get(fact.ruleId).set(fact.billDate, fact);
     }
-    const { sticky, stuck } = classifyDayStates(await repository.listSettlementStates(ruleIds, { billDates: per.flatMap((item) => item.labels) }).catch(() => []));
+    const { sticky, held } = classifyDayStates(await repository.listSettlementStates(ruleIds, { fromDate: firstDay, toDate: lastDay }).catch(() => []));
+    const excludedDays = new Map(), liveResults = new Map();
     const notCounted = []; // { ruleId, day, reason }：没算进来的天（没固定、现读失败、Sub2API 半天）；sticky 的日子页面本来就带原因，不在这里
     // 现读请求：按（起点, 终点）合并，同一天的几条绑定一次读。「今天」（范围终点在今天里）用 today 预设，和单天一样走实时窗口
     const requests = new Map();
@@ -737,24 +725,6 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const todayLive = day === dayKeyInTz(now, tz) && w.endMs >= now - LIVE_END_SLACK_MS;
       return { key: todayLive ? `today:${dayStart}` : `${start}:${end}`, input: todayLive ? { preset: "today" } : { preset: "custom", startMs: start, endMs: end, noCap: true }, full: todayLive || (start === dayStart && end === dayEnd) };
     };
-    // 按「渠道 × 天」算（用户 10-30 定）：同一个渠道同一天可能挂着几条绑定（同一天换上游：A 收入 0 + 成本，B 收入 + 成本），
-    // 这几条都固定了（或者都是今天现读到的）这一天才算进合计；只有一条有数的整天不算，不然会出现只有成本、没有收入的假亏损
-    const groupOf = (rule) => `${rule.ownStationId}|${(rule.channels || []).map((channel) => Number(channel.channelId)).sort((a, b) => a - b).join(",")}`;
-    const coversDay = ({ rule, tz, labels }, day) => {
-      const from = reconciliationAccountingStart(rule), to = rule.archivedAtMs == null ? null : dayKeyInTz(Number(rule.archivedAtMs), tz);
-      return day >= (Number.isFinite(from) ? dayKeyInTz(from, tz) : labels[0]) && (to == null || day <= to);
-    };
-    const peersOf = (item, day) => per.filter((other) => other.rule.id !== item.rule.id && groupOf(other.rule) === groupOf(item.rule) && coversDay(other, day));
-    // 换上游那天，先绑那条（已解绑）这天读不到（结账试过没成，状态行记着），后绑那条已经固定了：读到的先算，先绑那条这天的成本先按 0；
-    // 先绑那条以后固定了，这里就不再是「没固定」，自动换成真数。返回没固定的那几条，不满足条件是 null
-    const unreadDays = new Map(); // ruleId → Set(day)
-    const markUnread = (ruleId, day) => { if (!unreadDays.has(ruleId)) unreadDays.set(ruleId, new Set()); unreadDays.get(ruleId).add(day); };
-    const relaxedMissing = (item, day) => {
-      const group = [item, ...peersOf(item, day)], missing = group.filter((other) => !facts.get(other.rule.id)?.has(day));
-      if (!missing.length || missing.length === group.length) return null;
-      const holder = group.reduce((best, other) => (laterBound(other.rule, best.rule) ? other : best));
-      return facts.get(holder.rule.id)?.has(day) && missing.every((other) => other.rule.archivedAtMs != null && stuck.get(other.rule.id)?.has(day)) ? missing : null;
-    };
     const plan = new Map();
     for (const item of per) {
       const { rule, labels, tz } = item, today = dayKeyInTz(now, tz), started = reconciliationAccountingStart(rule);
@@ -763,13 +733,13 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       for (const day of labels) {
         if (day < startDay) continue;
         const stickyReason = sticky.get(rule.id)?.get(day), fact = facts.get(rule.id)?.get(day), request = requestFor(item, day);
-        if (stickyReason === "KEY_IN_OTHER_UPSTREAM") continue; // 当天只要有一刻 Key 在别的上游，这天就是「—」，有账本行也不算
-        // 这条自己没固定、但就是上面说的「读不到的先绑那条」：这天它的成本先按 0，不算没读成，也不悄悄丢
-        if (request.full && day < today && !fact && relaxedMissing(item, day)?.some((other) => other.rule.id === rule.id)) { markUnread(rule.id, day); continue; }
+        const included = fact ? fact.includedInProfit : profitInclusionOn(upstreamStation(rule.upstreamStationId), day, tz, today);
+        if (included === false) {
+          if (!excludedDays.has(rule.id)) excludedDays.set(rule.id, new Set());
+          excludedDays.get(rule.id).add(day);
+          continue;
+        }
         if (request.full && day < today && fact) {
-          const missing = peersOf(item, day).filter((other) => !facts.get(other.rule.id)?.has(day));
-          const relaxed = missing.length ? relaxedMissing(item, day) : null;
-          if (missing.length && !relaxed) { if (missing.some((other) => !sticky.get(other.rule.id)?.get(day))) notCounted.push({ ruleId: rule.id, day, reason: "NOT_SETTLED" }); continue; }
           entry.ledger.income += fact.revenueUsd ?? 0;
           entry.ledger.cost += fact.costBasis === "fixed" ? 0 : fact.costUsd ?? 0; // 固定成本的上游那天上游成本记 0（毛利不扣 cost_usd）
           entry.ledger.days += 1;
@@ -784,7 +754,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     for (const item of per) {
       const { rule, labels, tz } = item, today = dayKeyInTz(now, tz);
       const day = labels.includes(today) && requestFor(item, today).full ? today
-        : [...labels].reverse().find((label) => facts.get(rule.id)?.has(label) && sticky.get(rule.id)?.get(label) !== "KEY_IN_OTHER_UPSTREAM") ?? labels.at(-1);
+        : [...labels].reverse().find((label) => facts.get(rule.id)?.has(label)) ?? labels.at(-1);
       const request = requestFor(item, day);
       need(rule, request.key, request.input);
       skeletonKey.set(rule.id, request.key);
@@ -801,40 +771,19 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const found = (answers.get(key) || answers.get(onlyAnswer))?.results.find((row) => row.rule.id === ruleId);
       return found || null;
     };
-    const liveUsable = (ruleId, live) => { const piece = resultAt(live.key, ruleId, `${live.key}|${[...requests.get(live.key).ruleIds].sort().join(",")}`); return !!piece && countsInSummary(piece); };
-    const dropLive = new Set(); // 今天：同渠道的另一条没读到，这条今天也不算
-    const unreadToday = new Set(); // 今天：已解绑的那条没读成、收入记在后绑的那条上（它读成了）：不拖垮整行，行上亮「成本可能少算了」
-    const usableToday = (item, day) => plan.get(item.rule.id).live.some((entry) => entry.day === day && liveUsable(item.rule.id, entry));
-    for (const item of per) for (const live of plan.get(item.rule.id).live) {
-      const group = [item, ...peersOf(item, live.day)];
-      const unusable = group.filter((other) => !usableToday(other, live.day));
-      if (!unusable.length) continue;
-      // 只在今天放宽（过去的天靠账本，不能出假亏损）：没读成的都是已解绑的、而且收入记在它上面的那条（后绑）读成了
-      const holder = group.reduce((best, other) => (laterBound(other.rule, best.rule) ? other : best));
-      if (unusable.every((other) => other.rule.archivedAtMs != null) && usableToday(holder, live.day)) { for (const other of unusable) unreadToday.add(`${other.rule.id}|${live.day}`); continue; }
-      dropLive.add(`${item.rule.id}|${live.day}`);
-    }
     const rows = [];
     const liveKeys = new Map(); // 规则 -> 今天现读的每把 Key 的数（每把 Key 分开算，每日利润页的 keys 用）
     for (const item of per) {
       const { rule, w } = item, entry = plan.get(rule.id);
       let skeleton = resultAt(skeletonKey.get(rule.id), rule.id, `${skeletonKey.get(rule.id)}|${[...requests.get(skeletonKey.get(rule.id)).ruleIds].sort().join(",")}`);
       if (!skeleton) continue;
-      // 底是「Key 在别的上游」那一句提示（这一天不算）：用这条绑定最近一个算得出的日子的现读结果当底，状态才不被这件事盖住
-      if (skeleton.health?.code === "KEY_IN_OTHER_UPSTREAM") {
-        const day = [...item.labels].reverse().find((label) => label >= item.labels[0] && !sticky.get(rule.id)?.has(label) && label < lastDay);
-        if (day) {
-          const request = requestFor(item, day), answer = await run(request.key, request.input, new Set([rule.id]));
-          skeleton = answer.results.find((row) => row.rule.id === rule.id) || skeleton;
-        }
-      }
-      let income = entry.ledger.income, cost = entry.ledger.cost, counted = entry.ledger.days, costUnread = false, readingToday = false, todayReadAt = Infinity;
+      let income = entry.ledger.income, cost = entry.ledger.cost, counted = entry.ledger.days, readingToday = false, todayReadAt = Infinity;
       for (const live of entry.live) {
         const piece = resultAt(live.key, rule.id, `${live.key}|${[...requests.get(live.key).ruleIds].sort().join(",")}`);
-        if (unreadToday.has(`${rule.id}|${live.day}`)) { costUnread = true; continue; } // 已解绑的这条今天没读成：不记没算进来的天，页面按渠道亮提示
         if (piece?.todayReading) { readingToday = true; continue; } // 今天这一格还在读取：不算「没读成」，页面给「还在读取」
         if (piece?.todayReadAtMs != null) todayReadAt = Math.min(todayReadAt, piece.todayReadAtMs);
-        if (!piece || !countsInSummary(piece) || dropLive.has(`${rule.id}|${live.day}`)) { notCounted.push({ ruleId: rule.id, day: live.day, reason: "READ_FAILED" }); continue; }
+        if (!piece || !countsInSummary(piece)) { notCounted.push({ ruleId: rule.id, day: live.day, reason: "READ_FAILED" }); continue; }
+        liveResults.set(rule.id, piece);
         const money = moneyOfResult(piece);
         income += money.income; cost += money.cost; counted += 1;
         if (piece.upstreamKeys?.length) liveKeys.set(rule.id, piece.upstreamKeys);
@@ -846,12 +795,12 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const liveAllDropped = counted === 0 && entry.live.length > 0;
       const merged = countsInSummary(skeleton) && !liveAllDropped
         ? { ...skeleton, window: w, downstream: addKeys(skeleton.downstream, ["amountUsd", "knownAmountUsd"], income), upstream: addKeys(skeleton.upstream, ["amountUsd", "knownAmountUsd", "countedAmountUsd"], cost),
-            calculation: addKeys(skeleton.calculation, ["profitUsd"], income - cost) }
+            calculation: calculationFromAmounts(cost, income) }
         : counted > 0
           ? { ...skeleton, window: w, countedDays: counted, downstream: { ...skeleton.downstream, amountUsd: income, knownAmountUsd: income }, upstream: { ...skeleton.upstream, amountUsd: cost, knownAmountUsd: cost, countedAmountUsd: cost },
-              calculation: { ...skeleton.calculation, profitUsd: income - cost } }
+              calculation: calculationFromAmounts(cost, income) }
           : { ...skeleton, window: w, ...(liveAllDropped ? { calculation: { ...skeleton.calculation, profitUsd: null } } : {}) };
-      if (costUnread) merged.todayCostUnread = true;
+      merged.rangeAggregated = true;
       if (readingToday) merged.todayReading = true;
       if (Number.isFinite(todayReadAt)) merged.todayReadAtMs = todayReadAt; else delete merged.todayReadAtMs; // 这一行今天那块实际用的结果的读取时刻，不是别的天的
       rows.push(merged);
@@ -859,7 +808,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     // 半天（范围从一天中间开始或结束）不算：合计不加，小格、Key 行、柱状图也跳过这天（页面同一个口径）
     const partialDays = new Map();
     for (const item of notCounted) if (item.reason === "PARTIAL_DAY") { if (!partialDays.has(item.ruleId)) partialDays.set(item.ruleId, new Set()); partialDays.get(item.ruleId).add(item.day); }
-    return { response, results: rows, stickyDays: sticky, notCounted, liveKeys, unreadDays, partialDays };
+    return { response, results: rows, stickyDays: sticky, heldDays: held, dayFacts, notCounted, liveKeys, liveResults, excludedDays, partialDays };
   }
 
   // 每日利润页只读缓存：这条绑定轮询最近一次读到的「今天」（同一天、口径没变、没超过两个轮询间隔 + 2 分钟）；不合格返回 null
@@ -932,9 +881,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // （页面上的确认框，C3、E 做；在那之前没有人传，手动「重新读取」读出来少了一半多也先挡着）。
       // 其他日子（普通请求日、RESETTLE_TOO_OLD 的日子）手动读取也照样判，读出来少了一半多先挡下、记 RESETTLE_SHRUNK
       const confirmShrink = origin === "manual" && confirmed === true && state?.manualReason === "RESETTLE_SHRUNK";
-      // 程序自己发起的重结（以前按解绑那一刻切开的日子改成整天算，floorResettleRound）：旧数是切开的半天，新数本来就该少一块（收入记到后绑的那条上），不判「少一半以上」
-      const autoConfirm = state?.resettleReason === RESETTLE_REASON_FLOOR;
-      result = await inspectRule(rule.id, window, { mode: "settle", origin, ownerRegistry, resettleRequestedAt: state?.resettleRequestedAt ?? null, confirmShrink, confirmedAfter, autoConfirm, trigger, priorState: state });
+      // 明确更正绑定的重算按已确认的新关系保存；普通重读仍保留日志缺失的金额减少检查。
+      result = await inspectRule(rule.id, window, { mode: "settle", origin, ownerRegistry, resettleRequestedAt: state?.resettleRequestedAt ?? null, confirmShrink, confirmedAfter, trigger, priorState: state });
     } catch (err) {
       if (err?.code === "RULE_NOT_FOUND") throw err;
       const known = ["PERSISTENCE_FAILED", "HISTORY_UNAVAILABLE"].includes(err?.code);
@@ -962,7 +910,6 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   }
 
   function clearRuleResults(ruleId) {
-    invalidatePeerRules(); // 绑定变了（建、解绑、重新打开、换 Key）：同渠道的「最后绑上的那条」要重新找
     ruleGenerations.set(ruleId, (ruleGenerations.get(ruleId) || 0) + 1);
     const prefix = `${ruleId}:`;
     latestToday.delete(ruleId);
@@ -974,6 +921,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
 
   // 启用规则集合决定同一实际 Key 的成本归属；一条规则变更也会影响其它规则。
   function clearBillingResults(ruleId) {
+    ownCache(rt).clear();
     rt._reconciliationBillingGeneration = (rt._reconciliationBillingGeneration || 0) + 1;
     const ids = new Set(ruleGenerations.keys());
     if (ruleId) ids.add(ruleId);
@@ -1054,34 +1002,29 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     return value;
   }
 
-  // 渠道的 Key（读取服务认出来的）每一轮对一遍，做三件事：
-  //   1. 记下这个渠道今天用过的 Key（reconciliation_rule_day_keys）：平时一把，换 Key 那天两把。上游成本 = 这几把 Key 当天整天用量之和，
-  //      一天一个请求，不切时刻、没有过渡段（失效的旧 Key 失效以后没有用量，新 Key 建之前也没有用量，加起来不会多）。
-  //   2. 渠道换成了同一个上游的另一把 Key：把绑定的 Key、规范 Key 改成新的（倍率变了才切段，应付成本那天不比差额）；读取服务断过一段又恢复时，
-  //      断掉的那几天 Key 集合取「断之前最后认出的那把 + 恢复后第一次认出的那把」两把都算。
-  //   3. 不支持的情况只留一句：Key 不在这个上游（别的上游、或者哪个已加的上游里都没有）、一个渠道几把 Key、一条绑定里的渠道不是同一把 Key、
-  //      两个渠道用同一把 Key，都记成「渠道的 Key 对不上上游」（CHANNEL_KEY_UNMATCHED），从第一次认出的那一刻起这几天先不固定；
-  //      上游令牌没有读完整 Key 的权限（打码撞了）并进「上游拒绝读取」（KEY_INVALID_OR_DENIED），提示去更新那个上游的登录信息。
-  // 读取服务读不到（连不上、401/503、旧结果）：从最后一次读到的时刻起先不算，连续 3 次升成需处理（keyAgentExceptionIssueOf）。
-  // 只给已经锚定过身份（rule.canonicalKey 不是 null）的绑定记 Key、换 Key。事项（rules.key_issue_code / since）持久化，重启不丢，读得到、重新判断以后才清。
-  // 返回 { keyIssues, keyAgentDown, rules }：rules 是换 Key 落库以后重新读的绑定（没换时原样返回）。
-  const DAY_KEY_FILL_MAX_DAYS = 8; // 读取服务断过以后补记的最多天数（结账回看不超过 7 天）
+  // 读取服务观察到的是当前配置。真正的切换时间由操作者确认，轮询不能代填。
   async function keyAgentRoundFor(rules, resources) {
-    const keyIssues = new Map(); // ruleId -> { code, sinceMs, channelId?, upstreamStationId? }
+    const enabled = rules.filter((rule) => rule.enabled);
+    const keyIssues = new Map(enabled.filter((rule) => rule.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED").map((rule) => [rule.id, rule.keyIssue]));
     const keyAgentDown = new Map(); // ruleId -> { code, sinceMs }：读取服务读不到，从 sinceMs 起先不算
     const openIssue = (rule) => rule.keyIssue ?? null;
     const now = Date.now();
     const issueFor = (rule, code, extra = {}) => ({ code, sinceMs: keyIssues.get(rule.id)?.sinceMs ?? openIssue(rule)?.sinceMs ?? now, ...extra });
-    const dayKeyMemo = (rt._dayKeyMemo ||= new Map()); // 这个进程里已经记过的「绑定 + 日期 + Key」，同一天同一把不重复写库
-    const enabled = rules.filter((rule) => rule.enabled);
     const byOwnStation = new Set();
     let applied = false;
     for (const ownStationId of new Set(enabled.map((rule) => rule.ownStationId))) {
       const ownStation = upstreamStation(ownStationId);
-      if (!ownStation || !keyAgentConfigOf(ownStation)) continue;
       const stationRules = enabled.filter((rule) => rule.ownStationId === ownStationId);
+      if (!ownStation) continue;
+      if (!keyAgentConfigOf(ownStation)) {
+        for (const rule of stationRules.filter((rule) => rule.keyVerification)) {
+          if (!keyIssues.has(rule.id)) keyIssues.set(rule.id, issueFor(rule, "SOURCE_BINDING_UNCONFIRMED"));
+          byOwnStation.add(ownStationId);
+        }
+        continue;
+      }
       const stationLastSuccessAtMs = ownStation.keyAgentLastSuccessAtMs ?? null; // 这一轮读之前「上一次读成功」的时刻
-      const identified = await identifyChannelsCached(rt, ownStation).catch(() => null);
+      const identified = await identifyChannelsCached(rt, ownStation, { requiredChannelIds: stationRules.flatMap((rule) => rule.channels.map((channel) => Number(channel.channelId))) }).catch(() => null);
       if (!identified?.ok || identified.stale === true || !identified.channels) {
         // 读不到：库里已经记着的事项继续挡（事项只有读得到、重新判断以后才清）；从最后一次读到的时刻起这个站点下各绑定先不算
         for (const rule of stationRules.filter((item) => openIssue(item))) keyIssues.set(rule.id, { ...rule.keyIssue });
@@ -1098,81 +1041,82 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       }
       byOwnStation.add(ownStationId);
       const observedAt = identified.readAtMs ?? identified.fetchedAtMs ?? now;
-      const snapshotByChannelId = new Map(identified.channels.map((channel) => [Number(channel.channelId), channel]));
       // 哪个上游里都找不到这把 Key：才是需处理的 CHANNEL_KEY_UNMATCHED。Key 在另一个已经加了的上游里、几把 Key 的渠道这些是「这一版还不算」（页面上只提示），
       // 不进需处理、不记 Key
       const unmatchedChannelIds = new Set(identified.channels.filter((channel) => !channel.keyless && channel.slots?.length === 1 && channel.slots[0].state === "not_found").map((channel) => Number(channel.channelId)));
       const revealUpstreamByChannel = new Map((identified.revealIssues || []).flatMap((item) => (item.channelIds || []).map((id) => [Number(id), item.upstreamStationId])));
-      const refByChannelId = new Map();
-      for (const channel of identified.channels) {
-        const slot = channel.slots?.length === 1 ? channel.slots[0] : null;
-        if (channel.keyless || !slot || slot.state !== "identified" || slot.matches?.length !== 1) continue;
-        refByChannelId.set(Number(channel.channelId), { upstreamStationId: slot.matches[0].stationId, tokenId: Number(slot.matches[0].tokenId), tokenName: slot.matches[0].tokenName ?? null });
-      }
-      let pending = false; // 这个站点下这一轮有没有没处理完的：有就不推进「上一次读成功」
+      const optouts = new Set((await repository.listChannelOptouts(ownStationId)).map((row) => Number(row.channelId)));
+      let pending = false;
+      const handled = new Set();
       for (const rule of stationRules) {
-        if (rule.canonicalKey == null) continue; // 没锚定过的绑定还没开始算，不记 Key、不进需处理
+        if (handled.has(rule.id) || rule.canonicalKey == null) continue;
         const channelIds = rule.channels.map((channel) => Number(channel.channelId));
-        const refs = channelIds.map((id) => refByChannelId.get(id) ?? null);
-        const denied = channelIds.find((id) => revealUpstreamByChannel.has(id));
-        if (denied != null) { keyIssues.set(rule.id, issueFor(rule, "KEY_INVALID_OR_DENIED", { channelId: denied, upstreamStationId: revealUpstreamByChannel.get(denied) })); pending = true; continue; }
-        const unmatched = channelIds.find((id) => unmatchedChannelIds.has(id));
-        if (unmatched != null) { keyIssues.set(rule.id, issueFor(rule, "CHANNEL_KEY_UNMATCHED", { channelId: unmatched })); pending = true; continue; }
-        const ref = refs.find(Boolean);
-        // Key 换到了另一个已经加了的上游：这一版不算这个渠道（一个渠道一个上游，第一次认出来就定了）。从这一刻起这条绑定不算（已经算出来的日子留着），
-        // 记成只提示的 KEY_IN_OTHER_UPSTREAM，不进需处理；不记 Key；Key 回到原来的上游，下一轮自己解开
-        if (ref && ref.upstreamStationId !== rule.upstreamStationId) {
-          keyIssues.set(rule.id, issueFor(rule, "KEY_IN_OTHER_UPSTREAM", { channelId: channelIds[0], upstreamStationId: ref.upstreamStationId }));
-          // 当天只要有一刻 Key 在别的上游，这一天就是「—」、不算进合计，Key 回来以后也不补成少算的数：记成永远不固定的日子（sticky）
-          const stateDay = dayKeyInTz(observedAt, rule.timezone), movedMemo = (rt._movedDayMemo ||= new Set());
-          if (!movedMemo.has(`${rule.id}|${stateDay}`)) { // 这一天的状态行已经记过就不再写
-            const already = (await repository.listSettlementStates([rule.id], { billDates: [stateDay] }).catch(() => []))[0];
-            if (already?.manualReason === "KEY_IN_OTHER_UPSTREAM") movedMemo.add(`${rule.id}|${stateDay}`);
-            else await repository.recordSettlementState(rule.id, stateDay, { op: "manual", reason: "KEY_IN_OTHER_UPSTREAM", sourceVersion: null, attempts: 0,
-              manualSince: now, firstFailedAt: now, lastAttemptAt: now, nextAttemptAt: null, detail: { code: "KEY_IN_OTHER_UPSTREAM" } }, now).then(() => movedMemo.add(`${rule.id}|${stateDay}`), () => {});
+        try {
+          const plan = planChannelKeyBindings(stationRules, identified, channelIds, optouts);
+          const pendingMembers = plan.affected.filter((member) => member.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED");
+          if (plan.changed || pendingMembers.length) {
+            const moves = plan.affected.flatMap((member) => member.channels.flatMap(({ channelId }) => {
+              const ref = channelKeyRef(identified.channels.find((item) => Number(item.channelId) === Number(channelId)));
+              return ref && (ref.stationId !== member.upstreamStationId || Number(ref.tokenId) !== Number(member.tokenId)) ? [{ channelId, ref }] : [];
+            }));
+            if (moves.length) {
+              if (moves.some(({ ref }) => !billingStation(upstreamStation(ref.stationId)))) {
+                throw codedError("SOURCE_BINDING_UNCONFIRMED", issueText("SOURCE_BINDING_UNCONFIRMED"));
+              }
+              for (const member of plan.affected) {
+                const { channelId, ref } = moves.find((move) => member.channels.some((item) => item.channelId === move.channelId)) ?? moves[0];
+                const previous = openIssue(member);
+                const lastConfirmedAtMs = previous?.code === "KEY_ROTATION_TIME_REQUIRED" ? previous.lastConfirmedAtMs
+                  : stationLastSuccessAtMs ?? member.keyVerification?.verifiedAtMs;
+                const sameTarget = previous?.code === "KEY_ROTATION_TIME_REQUIRED" && previous.upstreamStationId === ref.stationId && previous.tokenId === Number(ref.tokenId);
+                keyIssues.set(member.id, { code: "KEY_ROTATION_TIME_REQUIRED", channelId, upstreamStationId: ref.stationId, tokenId: Number(ref.tokenId),
+                  sinceMs: lastConfirmedAtMs ?? previous?.sinceMs ?? reconciliationAccountingStart(member) ?? observedAt,
+                  ...(lastConfirmedAtMs == null ? {} : { lastConfirmedAtMs }),
+                  ...(previous?.multipleChanges || (previous?.code === "KEY_ROTATION_TIME_REQUIRED" && !sameTarget) ? { multipleChanges: true } : {}),
+                  observedByMs: sameTarget ? previous.observedByMs ?? observedAt : observedAt });
+              }
+              pending = true;
+            } else if (pendingMembers.length) {
+              // 旧 Key 恢复时，哪怕又有渠道加入同组，也不能在确认中间时段前自动改组。
+              for (const member of pendingMembers) {
+                const previous = member.keyIssue;
+                const current = channelKeyRef(identified.channels.find((item) => Number(item.channelId) === Number(previous.channelId)));
+                if (current && (current.stationId !== previous.upstreamStationId || Number(current.tokenId) !== previous.tokenId)) {
+                  keyIssues.set(member.id, { ...previous, multipleChanges: true, tokenId: Number(current.tokenId), upstreamStationId: current.stationId, observedByMs: observedAt });
+                }
+              }
+              pending = true;
+            } else {
+              await rebindCurrentKey({ ownStationId, channelId: channelIds[0] }, { identified, automatic: true });
+              applied = true;
+            }
+          } else if (!rule.keyVerification?.version || rule.keyVerification.etag !== identified.etag) {
+            const resource = resources.get(rule.upstreamStationId);
+            if (!resource?.identity || canonicalBillingKey(upstreamStation(rule.upstreamStationId), resource.identity, rule.tokenId) !== rule.canonicalKey) {
+              throw codedError("SOURCE_BINDING_UNCONFIRMED", issueText("SOURCE_BINDING_UNCONFIRMED"));
+            }
+            const proof = await verifyKeyScope(rt, ownStation, { stationId: rule.upstreamStationId, tokenId: rule.tokenId }, channelIds, { identified });
+            await repository.recordKeyVerification(rule, proof);
+            rule.keyVerification = proof;
           }
-          continue;
-        }
-        // 同一条绑定的渠道各用各的 Key、几把 Key 的渠道：这一版也不算，不记 Key、不进需处理，页面上只提示一句；
-        // 这个站点的成功时刻先不推进，库里已有的事项照旧
-        if (new Set(refs.filter(Boolean).map((item) => `${item.upstreamStationId}:${item.tokenId}`)).size > 1
-          || channelIds.some((id) => (snapshotByChannelId.get(id)?.slots?.length ?? 0) > 1)) {
-          pending = true; if (openIssue(rule)) keyIssues.set(rule.id, { ...rule.keyIssue });
-          continue;
-        }
-        if (!ref) { // 这一轮一把都没认出来（读不到、不认 Key 的渠道）：沿用库里的事项，这个站点的成功时刻先不推进
-          if (channelIds.some((id) => !snapshotByChannelId.get(id)?.keyless)) pending = true;
-          if (openIssue(rule)) keyIssues.set(rule.id, { ...rule.keyIssue });
-          continue;
-        }
-        if (channelIds.some((id) => !refs[channelIds.indexOf(id)] && !snapshotByChannelId.get(id)?.keyless)) { pending = true; if (openIssue(rule)) keyIssues.set(rule.id, { ...rule.keyIssue }); continue; } // 有渠道这一轮没认出来：等下一轮
-        const today = dayKeyInTz(observedAt, rule.timezone);
-        // 读取服务第一次认出这条绑定：从开始算那天到昨天，每天补一行，用这条绑定当时配的那把 Key（装读取服务之前结账用的就是它），
-        // 这样每天都有 Key 记录，不会有「没记录的天按现在的 Key 读」
-        const backfilled = (rt._dayKeyBackfilled ||= new Set());
-        if (!backfilled.has(rule.id)) {
-          const filled = await fillMissingDayKeys(rule, today);
-          if (filled) backfilled.add(rule.id); else pending = true;
-        }
-        const changed = Number(ref.tokenId) !== Number(rule.tokenId);
-        if (changed) {
-          const result = await applyKeyChange(rule, ref, { observedAt, stationLastSuccessAtMs, resources, today });
-          if (result.conflict) { pending = true; if (openIssue(rule)) keyIssues.set(rule.id, { ...rule.keyIssue }); continue; } // 新 Key 已经在别的绑定里：这一版不算，只提示
-          if (!result.done) { pending = true; continue; }
-          applied = true;
-        } else if (dayKeyMemo.get(`${rule.id}|${today}`) !== String(ref.tokenId)) {
-          const wrote = await repository.recordDayKeys(rule.id, [{ billDate: today, upstreamStationId: ref.upstreamStationId, tokenId: ref.tokenId, tokenName: ref.tokenName }]).then(() => true, () => false);
-          if (wrote) dayKeyMemo.set(`${rule.id}|${today}`, String(ref.tokenId)); else pending = true;
+          for (const member of plan.affected) handled.add(member.id);
+        } catch (error) {
+          const denied = channelIds.find((id) => revealUpstreamByChannel.has(id));
+          const unmatched = channelIds.find((id) => unmatchedChannelIds.has(id));
+          const code = denied != null ? "KEY_INVALID_OR_DENIED" : unmatched != null ? "CHANNEL_KEY_UNMATCHED" : "SOURCE_BINDING_UNCONFIRMED";
+          keyIssues.set(rule.id, openIssue(rule)?.code === "KEY_ROTATION_TIME_REQUIRED" ? openIssue(rule) : issueFor(rule, code, { channelId: denied ?? unmatched ?? channelIds[0] }));
+          pending = true;
         }
       }
-      const confirmedAt = identified.confirmedAtMs ?? identified.fetchedAtMs;
+      const { confirmedAtMs: confirmedAt = identified.fetchedAtMs } = identified;
       if (!pending && confirmedAt != null) await rt.store.setKeyAgentLastSuccessAt?.(ownStationId, confirmedAt)?.catch?.(() => {});
     }
     // 事项（持久化）：这一轮判断出来的写进去，解开了就清掉
     await Promise.all(enabled.filter((rule) => byOwnStation.has(rule.ownStationId)).map(async (rule) => {
       const issue = keyIssues.get(rule.id) ?? null, previous = openIssue(rule);
-      if ((issue?.code ?? null) !== (previous?.code ?? null) || (issue?.sinceMs ?? null) !== (previous?.sinceMs ?? null)) {
-        await repository.markKeyIssue(rule.id, issue ? { code: issue.code, sinceMs: issue.sinceMs } : null).catch(() => {});
+      if (["code", "sinceMs", "observedByMs", "lastConfirmedAtMs", "channelId", "upstreamStationId", "tokenId", "multipleChanges"].some((field) => (issue?.[field] ?? null) !== (previous?.[field] ?? null))) {
+        await repository.markKeyIssue(rule.id, issue);
+        clearBillingResults(rule.id);
       }
     }));
     return { keyIssues, keyAgentDown, rules: applied ? await repository.listRules().catch(() => rules) : rules };
@@ -1181,154 +1125,179 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 今天「有收入、Key 一点用量都没有」要连着多久才提醒换 Key（防上游账单晚到误报）
   const KEY_IDLE_TODAY_MS = 60 * 60 * 1000;
 
-  // 每天都有 Key 记录：从开始算那天到昨天，还没记录的天补一行，用这条绑定现在配的那把 Key（装读取服务之前、手动选 Key 之前结账用的就是它）；
-  // 最多补最近 800 天（超出的丢最老的）。前提：过去的天用的都是绑定现在配的这把 Key。返回 false 是没写成
-  async function fillMissingDayKeys(rule, today) {
-    const rows = await missingDayKeyRows(rule, today);
-    if (rows == null) return false;
-    if (!rows.length) return true;
-    return repository.recordDayKeys(rule.id, rows).then(() => true, () => false);
-  }
-  // 要补的每天 Key（只读，不写）：读不到返回 null
-  async function missingDayKeyRows(rule, today) {
-    const segments = await repository.listSegments(rule.id).catch(() => null);
-    if (!segments) return null;
-    // 开始日：新策略的绑定取核算起点；老绑定（legacy-v3）没有核算起点，取第一个分段的起点，没有就是建绑定那天（ruleStartDay）
-    const startDay = await ruleStartDay(rule, today), yesterday = shiftDayLabel(today, -1);
-    if (startDay > yesterday) return [];
-    const have = await repository.listDayKeys([rule.id], startDay, yesterday).then((all) => all[rule.id] || {}, () => null);
-    if (!have) return null;
-    const current = [{ upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId, tokenName: rule.tokenName }];
-    // 这一天用的 Key：碰到这一天的分段上挂的 Key（更老的分段带的是别的 Key），分段没挂 Key 或这天没有分段就是绑定现在配的这把
-    const keysOn = (day) => {
-      const dayStart = dayStartInTz(day, rule.timezone), dayEnd = dayStartInTz(shiftDayLabel(day, 1), rule.timezone);
-      const hit = segments.filter((segment) => segment.effectiveFrom < dayEnd && (segment.effectiveTo == null || segment.effectiveTo > dayStart));
-      const keys = hit.flatMap((segment) => (segment.keys || []).map((key) => ({ upstreamStationId: key.upstreamStationId ?? rule.upstreamStationId, tokenId: key.tokenId, tokenName: key.tokenName ?? null })));
-      const unique = new Map(keys.map((key) => [String(key.tokenId), key]));
-      return unique.size ? [...unique.values()] : current;
-    };
-    const rows = [];
-    for (let day = yesterday, guard = 0; day >= startDay && guard < 800; day = shiftDayLabel(day, -1), guard += 1) {
-      if (!have[day]) for (const key of keysOn(day)) rows.push({ billDate: day, ...key });
+  async function recalculateBinding(ruleId, before = null) {
+    clearBillingResults(ruleId);
+    const all = await repository.listRules({ includeArchived: true });
+    const rule = all.find((item) => item.id === ruleId);
+    if (!rule) return 0;
+    const related = relatedAccountingRules(all, [rule, ...(before && before.ownSource?.namespaceKey === rule.ownSource?.namespaceKey ? [before] : [])]);
+    const earliest = Math.min(...related.map((item) => reconciliationAccountingStart(item) ?? Date.now()));
+    const now = Date.now(), firstMs = Math.max(earliest, shiftedDayStartInTz(now, -31, rule.timezone));
+    let queuedDays = 0;
+    const relatedIds = new Set(related.filter((item) => item.rotationEndMs == null).map((item) => item.id));
+    for (const target of currentAccountingRules(all).filter((item) => relatedIds.has(item.id) && isScopedBillingPolicy(item.billingPolicy))) {
+      clearBillingResults(target.id);
+      const today = dayKeyInTz(now, target.timezone), first = dayKeyInTz(Math.max(firstMs, target.rotationStartMs ?? firstMs), target.timezone);
+      const saved = all.find((item) => item.id === target.id);
+      if (!target.archivedAt && target.rotationStartMs == null && firstMs < (reconciliationAccountingStart(saved) ?? Infinity)) {
+        await repository.extendHistory(target.id, dayStartInTz(first, target.timezone));
+      }
+      const days = [];
+      for (let day = first; day < today; day = shiftDayLabel(day, 1)) {
+        const lastMs = target.rotationEndMs != null ? target.rotationEndMs - 1 : target.archivedAtMs;
+        if (lastMs == null || day <= dayKeyInTz(lastMs, target.timezone)) days.push(day);
+      }
+      if (days.length) queuedDays += await repository.requestResettle(target.id, days, { reason: "current_binding", now });
     }
-    return rows;
+    rt._reconciliationPollKick?.();
+    return queuedDays;
   }
 
-  // [first, last] 里哪些天 tokenId 这把 Key 在同一个上游里别的绑定的每天 Key 里（没记每天 Key 的天按那条绑定现在的 Key 算）：返回 (day) => boolean。
-  // 往前找新 Key 第一次有用量的那天、被挡住的天改给新 Key，都用它：这一天这把 Key 是别的渠道的，就不回补成这条绑定的。读不到抛错，不悄悄算两遍
-  async function keyHeldByOthers(rule, tokenId, first, last) {
-    const peers = (await peerRules()).filter((other) => other.id !== rule.id && other.upstreamStationId === rule.upstreamStationId && (() => { const range = bindingDayRange(other); return range.from <= last && range.to >= first; })());
-    let theirs = {};
-    if (peers.length) { try { theirs = await repository.listDayKeys(peers.map((other) => other.id), first, last); } catch { throw codedError("KEY_PROBE_UNAVAILABLE", "上游暂时读不到，请稍后再试"); } }
-    return (day) => peers.some((other) => { const range = bindingDayRange(other); return day >= range.from && day <= range.to && (theirs[other.id]?.[day] || [{ tokenId: other.tokenId }]).some((key) => !key.yielded && Number(key.tokenId) === Number(tokenId)); });
-  }
-
-  // 换 Key 时找新 Key 哪天开始用的（D）：从今天往前一天一天查新 Key 在上游的用量，碰到第一个没用量的天就停，最多查 31 天，也不早于这条绑定的开始日；
-  // 查到的最早有用量的那天是 D，一天都没有就是今天。今天本身没用量不算断（可能刚过零点、或上游账单还没到），从昨天接着查。只读上游，一天一个请求
-  const SWAP_LOOKBACK_DAYS = 31;
-  async function findKeyFirstUseDay(rule, upstream, metadata, token, today, startDay) {
-    const used = (stat) => [stat?.amountUsd, stat?.knownAmountUsd, stat?.quotaUnits].some((value) => Number(value) > 0);
-    const readDay = async (day) => {
-      const startMs = dayStartInTz(day, rule.timezone), endMs = Math.min(dayStartInTz(shiftDayLabel(day, 1), rule.timezone), Date.now());
-      if (endMs <= startMs) return false;
-      try { return used(await upstreamWindowFor(upstream, metadata, token, { startMs, endMs, timezone: rule.timezone }, { readOnly: true })); }
-      catch { throw codedError("KEY_PROBE_UNAVAILABLE", "上游暂时读不到，请稍后再试"); }
-    };
-    // 一把 Key 一天只算在一个渠道上：往前查碰到「这把 Key 那天在同一个上游里别的绑定的每天 Key 里」就停，那一天和更早的都不算进来
-    // （查到的用量是那个渠道的，不能回补成这条绑定的；没记每天 Key 的天按那条绑定现在的 Key 算）
-    const heldByOther = await keyHeldByOthers(rule, token?.id, startDay, today);
-    if (heldByOther(today)) return { fromDay: today, noRecentUsage: false };
-    const usedToday = await readDay(today);
-    let first = usedToday ? today : null, checked = 1;
-    for (let day = shiftDayLabel(today, -1); day >= startDay && checked < SWAP_LOOKBACK_DAYS; day = shiftDayLabel(day, -1), checked += 1) {
-      if (heldByOther(day) || !await readDay(day)) break;
-      first = day;
-    }
-    return { fromDay: first ?? today, noRecentUsage: first == null };
-  }
-
-  // 换 Key（每日利润页、上游资源的渠道抽屉）：同一个上游里换一把 Key，一步完成，用户不用知道几点换的。
-  // 和读取服务认出换 Key 同一个算法（applyKeyChange），再加两件事：
-  //   1. 去上游查新 Key 哪天开始有用量（D）；D 到换的那天（含）每天新旧两把都算整天，换的那天以后只算新的；
-  //   2. D 到昨天里已经固定的天，写重结请求重算（和改时间、换 Key 时刻同一套，最远 31 天，更早的不动、返回 tooOld）；
-  //      被 CHANNEL_KEY_NO_USAGE 挡住的天改按新 Key 重新排队结账（新 Key 那天也没用量的，结账时兜底照样会挡，不会把 0 成本固定进账本）。
-  // 换之前先把过去没记录的天补成旧 Key（不然它们会按新 Key 读）。只读上游，不读用户的 New API；只在点的这一下读
-  // reopen：这条绑定是最近解绑的，选了另一把 Key——重新打开和换 Key 在同一个事务里（先占新 Key，不去占旧 Key；换不成整体回滚，绑定还是解绑着）
-  async function changeRuleKeyManual(ruleId, tokenId, { reopen = false } = {}) {
-    const rule = await repository.getRule(ruleId, { includeArchived: reopen });
-    if (!rule || (reopen ? !rule.archivedAt : !rule.enabled || rule.archivedAt)) throw ruleNotFound();
-    const configured = upstreamStation(rule.upstreamStationId);
-    if (!billingStation(configured)) throw codedError("UPSTREAM_NOT_FOUND", "找不到这个上游");
-    const upstream = { ...configured };
-    let metadata;
-    try { metadata = await metadataFor(upstream, { force: true, timezone: rule.timezone }); } catch { throw codedError("KEY_METADATA_UNAVAILABLE", "读不到这个上游的 Key 列表"); }
-    const token = metadata.tokens.find((item) => item.id === Number(tokenId));
-    if (!token || token.status !== 1 || !tokenNameIsUnique(metadata, token)) throw codedError("INVALID_REQUEST", "请选一把名字不重复的 Key");
-    const identity = { provider: metadata.platform, baseUrl: onboardingBaseUrl(upstream.baseUrl), accountId: String(metadata.accountId ?? metadata.userId) };
-    const ref = { upstreamStationId: rule.upstreamStationId, tokenId: token.id, tokenName: token.name };
-    const old = { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId, tokenName: rule.tokenName };
-    const now = Date.now(), today = dayKeyInTz(now, rule.timezone), yesterday = shiftDayLabel(today, -1);
-    // 下面先把要写的都算好（只读上游和库），最后一次事务写：换 Key、补没记录的天、D 以后的每天 Key、重结请求、被挡住的日子，半路失败整体回滚
-    const fillDayKeys = await missingDayKeyRows(rule, today);
-    if (fillDayKeys == null) throw codedError("KEY_CHANGE_FAILED", "没能换成这把 Key，请稍后再试");
-    const startDay = await ruleStartDay(rule, today);
-    const { fromDay, noRecentUsage } = await findKeyFirstUseDay(rule, upstream, metadata, token, today, startDay);
-    const built = await buildKeyChangePlan(rule, ref, { observedAt: now, stationLastSuccessAtMs: now, resources: new Map([[rule.upstreamStationId, { identity, metadata }]]) });
-    if (!built) throw codedError("KEY_CHANGE_FAILED", "没能换成这把 Key，请稍后再试");
-    // D 到换的那天（含）每天新旧两把都算整天，换的那天以后只算新的（新 Key 提前试过的话，D 第二天到换的那天旧 Key 的成本不能漏）
-    const days = [];
-    for (let day = fromDay; day <= today; day = shiftDayLabel(day, 1)) days.push(day);
-    // 重新打开的绑定：旧 Key 只算到解绑那天为止（解绑那一刻起它就不是这个渠道的了，可能已经给了别的渠道），
-    // 所以解绑那天以后的天只写新 Key
-    const archivedDay = reopen && rule.archivedAtMs != null ? dayKeyInTz(Number(rule.archivedAtMs), rule.timezone) : null;
-    // 原来那把 Key 在别的绑定那边某天让给了这条绑定（对方那天记着它、yielded）：这天原来那把 Key 留着，和新 Key 一起记——不然改过去的天把它拿掉，对方又让出去了，这把 Key 两边都不算
-    // 下面四处读库读不到就抛 KEY_CHANGE_FAILED、什么都不写（读失败当成「没有」往下算会写错：拿掉对方让出的 Key、丢掉第一次换下来的 Key、不写重结请求、被挡的天不重新排队）
-    const failed = () => codedError("KEY_CHANGE_FAILED", "没能换成这把 Key，请稍后再试");
-    const yieldedToMe = new Set();
-    if (days.length) {
-      const peers = (await peerRules()).filter((other) => other.id !== rule.id && other.upstreamStationId === rule.upstreamStationId);
-      const theirs = peers.length ? await repository.listDayKeys(peers.map((other) => other.id), fromDay, today).catch(() => { throw failed(); }) : {};
-      for (const other of peers) for (const [day, list] of Object.entries(theirs[other.id] || {})) if (list.some((key) => key.yielded && Number(key.tokenId) === Number(old.tokenId))) yieldedToMe.add(day);
-    }
-    // 这些天里已经记着的 Key（31 天里连着换两次：第一次换下来的旧 Key 在这几天也记着，不能因为这次换 Key 被丢掉）：每天写「已经记着的 + 新 Key」，
-    // 这天没记录的按当前的旧 Key 算（上面先补成旧 Key 的那些天）
-    const recordedKeys = days.length ? ((await repository.listDayKeys([rule.id], fromDay, today).catch(() => { throw failed(); }))[rule.id] || {}) : {};
-    const dayRows = days.flatMap((billDate) => {
-      const keep = (archivedDay == null || billDate <= archivedDay) || yieldedToMe.has(billDate);
-      const known = keep ? (recordedKeys[billDate]?.length ? recordedKeys[billDate].map((key) => ({ upstreamStationId: key.upstreamStationId ?? old.upstreamStationId, tokenId: key.tokenId, tokenName: key.tokenName ?? null, ...(key.yielded ? { yielded: true } : {}) })) : [old]) : [];
-      const list = [...known.filter((key) => Number(key.tokenId) !== Number(ref.tokenId)), ...(yieldedToMe.has(billDate) && !known.some((key) => Number(key.tokenId) === Number(old.tokenId)) ? [old] : []), ref];
-      return list.map((key) => ({ billDate, ...key }));
-    });
-    // D 到昨天里已经固定（账本里有）的天：写重结请求重算；超过 31 天的不动
-    const recomputed = new Set(), tooOldDays = [], resettleDates = [];
-    if (fromDay < today) {
-      const fixed = await repository.listLedgerDayFacts([rule.id], fromDay, yesterday).catch(() => { throw failed(); });
-      for (const fact of fixed) {
-        const endMs = dayStartInTz(shiftDayLabel(fact.billDate, 1), rule.timezone);
-        if (now - endMs > RESETTLE_MAX_AGE_MS) tooOldDays.push(fact.billDate); else { resettleDates.push(fact.billDate); recomputed.add(fact.billDate); }
+  function stoppedRotationRules(allRules, ownId, namespace, channelIds) {
+    const inactiveIds = new Set(channelIds);
+    for (const rule of allRules) {
+      if (rule.ownStationId === ownId && rule.enabled && !rule.archivedAt) {
+        for (const channel of rule.channels) inactiveIds.delete(Number(channel.channelId));
       }
     }
-    // 被挡住的几天：Key 集合换成新的一把（D 以后的已经换好），状态行标成「原因没了」，下一轮轮询按新 Key 结账固定
-    // 那天这把 Key 在同一个上游别的绑定的每天 Key 里（比如 Key 刚从别的渠道挪过来、控制台还没改，那边照常固定着）：这一天照样改成新 Key、重新排队结账，
-    // 但这条绑定这天这把 Key 让出去（yielded）：成本记 0、收入照算，这把 Key 只在别的绑定那边算一次，不回头改别的绑定已经固定的天
-    const blocked = (await repository.listSettlementStates([rule.id]).catch(() => { throw failed(); })).filter((state) => state.manualReason === "CHANNEL_KEY_NO_USAGE");
-    const heldBlocked = blocked.length ? await keyHeldByOthers(rule, token.id, blocked.map((state) => state.billDate).sort()[0], today) : () => false;
-    const before = blocked.filter((state) => state.billDate < fromDay);
-    const recheckStates = blocked.map((state) => {
-      const window = { preset: "custom", startMs: dayStartInTz(state.billDate, rule.timezone), endMs: dayStartInTz(shiftDayLabel(state.billDate, 1), rule.timezone), timezone: rule.timezone };
-      recomputed.add(state.billDate);
-      return { billDate: state.billDate, state: settlementRecheck({ window, state, blocker: null, now }) };
+    return allRules.filter((rule) => rule.ownStationId === ownId && rule.ownSource?.namespaceKey === namespace
+      && rule.archivedAt && rule.rotationStartMs != null && rule.rotationEndMs == null
+      && rule.channels.some((channel) => inactiveIds.has(Number(channel.channelId))));
+  }
+
+  async function writeBindingGroups(affected, groups, { stopped, rotationAtMs = null, effectiveAtMs, historyFromMs, clearOptouts, guard }) {
+    if (stopped.length) {
+      const now = Date.now();
+      rotationAtMs ??= effectiveAtMs ?? now;
+      if (!Number.isSafeInteger(rotationAtMs) || rotationAtMs > now || stopped.some((rule) => rotationAtMs < rule.archivedAtMs)) {
+        throw codedError("KEY_ROTATION_TIME_INVALID", "重新绑定的时间不能早于停算时间或晚于现在");
+      }
+    }
+    const stoppedPredecessors = stopped.map((rule) => ({ id: rule.id, endMs: Math.min(rotationAtMs, shiftedDayStartInTz(rule.archivedAtMs, 1, rule.timezone)) }));
+    const boundary = regroupRotationBoundary(affected, rotationAtMs);
+    let queuedDays = 0;
+    const saved = await repository.regroupRules(affected, groups, { historyFromMs, rotationAtMs, stoppedPredecessors, clearOptouts, guard,
+      enqueueRotation: async (tx, { boundary: cut, previous, saved: next, stoppedPredecessors = [] }) => {
+        const now = Date.now();
+        const ends = new Map([...previous.map((rule) => [rule.id, cut]), ...stoppedPredecessors.map(({ id, endMs }) => [id, endMs])]);
+        for (const target of [...previous, ...stopped, ...next]) {
+          const end = ends.get(target.id);
+          const day = dayKeyInTz(end ?? cut, target.timezone), today = dayKeyInTz(now, target.timezone);
+          const days = [];
+          if (end != null) {
+            if (day < today && end > dayStartInTz(day, target.timezone) && end > (target.rotationStartMs ?? -Infinity)) days.push(day);
+          } else {
+            for (let date = day; date < today; date = shiftDayLabel(date, 1)) days.push(date);
+          }
+          if (days.length) queuedDays += await tx.requestResettle(target.id, days, { reason: "key_rotation", now });
+        }
+      } });
+    for (const rule of [...affected, ...stopped, ...saved]) clearBillingResults(rule.id);
+    if (boundary != null) rt._reconciliationPollKick?.();
+    else queuedDays = await recalculateBinding(saved[0].id, affected[0] || null);
+    return { saved, queuedDays };
+  }
+
+  async function rebindCurrentKey({ ownStationId, channelId, upstreamStationId = null, tokenId = null, changeMode, expectedRuleId, effectiveAtMs }, { identified = null, automatic = false } = {}) {
+    return serializeWrite(async () => {
+      const own = upstreamStation(ownStationId);
+      if (!own?.isOwn || own.type !== "newapi") throw codedError("OWN_STATION_UNSET", OWN_STATION_UNSET);
+      identified ||= await identifyKeyBindings(rt, own, { fresh: true, requiredChannelIds: [Number(channelId)] });
+      if (!identified.ok || identified.stale || !identified.channels) throw codedError("SOURCE_BINDING_UNCONFIRMED", "渠道当前使用的 Key 还没读到，请稍后再试");
+      const ref = channelKeyRef(identified.channels.find((channel) => Number(channel.channelId) === Number(channelId)));
+      if (!ref || (upstreamStationId && ref.stationId !== upstreamStationId) || (tokenId != null && Number(ref.tokenId) !== Number(tokenId))) {
+        throw codedError("SOURCE_BINDING_UNCONFIRMED", "所选 Key 与渠道当前使用的不一致，请重新读取后选择");
+      }
+      const rules = (await repository.listRules()).filter((rule) => rule.enabled && !rule.archivedAt && rule.ownStationId === own.id);
+      const bound = rules.find((rule) => rule.channels.some((item) => Number(item.channelId) === Number(channelId)));
+      if (changeMode != null && !["rotate", "correct"].includes(changeMode)) throw codedError("INVALID_REQUEST", "请选择换 Key 的处理方式");
+      if (expectedRuleId != null && expectedRuleId !== bound?.id && changeMode === "rotate" && effectiveAtMs != null
+        && bound?.rotationStartMs === effectiveAtMs && bound.upstreamStationId === ref.stationId && Number(bound.tokenId) === Number(ref.tokenId)) {
+        const previous = await repository.getRule(expectedRuleId, { includeArchived: true });
+        if (previous?.ownStationId === own.id && previous.rotationEndMs === effectiveAtMs && previous.channels.some((item) => Number(item.channelId) === Number(channelId))) {
+          return { changed: false, ruleId: bound.id, queuedDays: 0 };
+        }
+      }
+      if ((changeMode != null && !expectedRuleId) || (expectedRuleId != null && expectedRuleId !== bound?.id)) {
+        throw codedError("STALE_SCOPE", "渠道绑定已变化，请刷新后重新确认");
+      }
+      const rotates = !!bound && !automatic && changeMode !== "correct";
+      const optouts = automatic ? new Set((await repository.listChannelOptouts(own.id)).map((row) => Number(row.channelId))) : new Set();
+      const plan = planChannelKeyBindings(rules, identified, [Number(channelId)], optouts);
+      const pendingRotations = plan.affected.map((rule) => rule.keyIssue).filter((issue) => issue?.code === "KEY_ROTATION_TIME_REQUIRED");
+      if (rotates && pendingRotations.some((issue) => {
+        const actual = channelKeyRef(identified.channels.find((channel) => Number(channel.channelId) === Number(issue.channelId)));
+        return issue.multipleChanges || !actual || actual.stationId !== issue.upstreamStationId || Number(actual.tokenId) !== issue.tokenId;
+      })) {
+        throw codedError("KEY_ROTATION_TIME_INVALID", "待确认期间观测到多次变化，无法用一个时间还原这些账单");
+      }
+      const [catalogue, identity] = await Promise.all([ownChannelsFor(own, { force: true }), queryAccountIdentity(own)]);
+      const source = ownSourceFor(own, identity), byId = new Map(catalogue.map((channel) => [Number(channel.id), channel]));
+      if (plan.affected.some((rule) => rule.ownSource && rule.ownSource.namespaceKey !== source.namespaceKey)) {
+        throw codedError("SOURCE_BINDING_UNCONFIRMED", issueText("SOURCE_BINDING_UNCONFIRMED"));
+      }
+      if (!plan.changed) {
+        const current = plan.affected.find((rule) => rule.channels.some((channel) => Number(channel.channelId) === Number(channelId)));
+        const upstream = upstreamStation(ref.stationId), metadata = await metadataFor(upstream, { force: !automatic, timezone: current.timezone });
+        if (current.canonicalKey && canonicalBillingKey(upstream, metadata, ref.tokenId) === current.canonicalKey && current.ownSource?.namespaceKey === source.namespaceKey) {
+          bindingToken(metadata, ref.tokenId);
+          if (!automatic) await repository.removeChannelOptouts(own.id, plan.groups.flatMap((group) => group.channelIds));
+          if (changeMode === "correct" && current.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED") {
+            await repository.markKeyIssue(current.id, null);
+            return { changed: true, ruleId: current.id, queuedDays: await recalculateBinding(current.id) };
+          }
+          return { changed: false, ruleId: current.id, queuedDays: 0 };
+        }
+      }
+      let rotationAtMs = null;
+      if (rotates) {
+        const now = Date.now();
+        rotationAtMs = effectiveAtMs ?? (pendingRotations.length ? null : now);
+        const first = Math.max(...plan.affected.map((member) => member.rotationStartMs ?? reconciliationAccountingStart(member) ?? 0));
+        if (!Number.isSafeInteger(rotationAtMs) || rotationAtMs < first || rotationAtMs > now ||
+          pendingRotations.some((issue) => rotationAtMs < (issue.lastConfirmedAtMs ?? -Infinity) || rotationAtMs > (issue.observedByMs ?? Infinity))) {
+          throw codedError("KEY_ROTATION_TIME_INVALID", "请确认实际换 Key 的时间，时间须在原绑定有效期和已观察到的范围内");
+        }
+      }
+      const groups = [];
+      for (const group of plan.groups) {
+        const upstream = upstreamStation(group.ref.stationId);
+        if (!billingStation(upstream)) throw codedError("UPSTREAM_NOT_FOUND", "找不到这个上游");
+        const metadata = await metadataFor(upstream, { force: true, timezone: businessTimeZone() });
+        const token = bindingToken(metadata, group.ref.tokenId);
+        const canonicalKey = canonicalBillingKey(upstream, metadata, token.id);
+        if (!canonicalKey) throw codedError("COST_OWNER_UNVERIFIED", issueText("COST_OWNER_UNVERIFIED"));
+        const prior = plan.affected.find((rule) => rule.upstreamStationId === upstream.id && Number(rule.tokenId) === Number(token.id));
+        const onlyMine = !upstream.accountUse || upstream.accountUse === "only_mine";
+        groups.push({ upstreamStationId: upstream.id, ownStationId: own.id, tokenId: token.id, tokenName: token.name, fixedGroup: token.group,
+          initialRatio: metadata.groups?.[token.group]?.ratio ?? null, timezone: prior?.timezone || businessTimeZone(), enabled: true,
+          provider: metadata.platform, canonicalKey, ownSource: source, billingPolicy: "immediate",
+          costCoverage: prior?.costCoverage ?? (onlyMine ? "complete" : "unknown"),
+          coverageDeclaration: prior?.coverageDeclaration ?? normalizeCoverageDeclaration({ answer: onlyMine ? "none" : "unknown" }),
+          keyVerification: await verifyKeyScope(rt, own, group.ref, group.channelIds, { identified }),
+          sourceBinding: Object.fromEntries(group.channelIds.flatMap((id) => {
+            const revision = rt.onboardingSource?.getSourceCatalogue?.()?.channels?.find((channel) => Number(channel.id) === id)?.revision;
+            return revision ? [[id, revision]] : [];
+          })),
+          channels: group.channelIds.map((id) => ({ channelId: id, name: String(byId.get(id)?.name || `渠道 #${id}`) })) });
+      }
+      const allRules = await repository.listRules({ includeArchived: true });
+      const selectedIds = new Set(plan.groups.flatMap((group) => group.channelIds));
+      const stopped = stoppedRotationRules(allRules, own.id, source.namespaceKey, selectedIds);
+      const related = relatedAccountingRules(allRules, allRules.filter((rule) => rule.ownStationId === own.id && rule.ownSource?.namespaceKey === source.namespaceKey
+        && rule.channels.some((channel) => selectedIds.has(channel.channelId))));
+      const historyFromMs = related.length ? Math.min(...related.map((rule) => reconciliationAccountingStart(rule) ?? Date.now())) : dayStartInTz(dayKeyInTz(Date.now(), businessTimeZone()), businessTimeZone());
+      const { saved, queuedDays } = await writeBindingGroups(plan.affected, groups, { stopped, rotationAtMs, effectiveAtMs, historyFromMs, clearOptouts: !automatic });
+      return { changed: true, ruleId: saved.find((rule) => rule.channels.some((channel) => Number(channel.channelId) === Number(channelId))).id,
+        ruleIds: saved.map((rule) => rule.id), queuedDays };
     });
-    const extra = { now, fillDayKeys, replaceDayKeys: { dates: [...days, ...before.map((state) => state.billDate)], rows: [...dayRows, ...before.map((state) => ({ billDate: state.billDate, ...ref, ...(heldBlocked(state.billDate) ? { yielded: true } : {}) }))] },
-      resettleDates, recheckStates };
-    let result;
-    try { result = await repository.changeRuleKey(rule.id, built.plan, { detectedAt: now, extra, reopen }); } catch { throw codedError("KEY_CHANGE_FAILED", "没能换成这把 Key，请稍后再试"); }
-    if (result.conflict) throw codedError("KEY_ALREADY_BOUND", "这把 Key 已经在别的渠道算利润了");
-    if (result.stale) throw codedError("KEY_CHANGE_FAILED", "没能换成这把 Key，请稍后再试");
-    (rt._dayKeyMemo ||= new Map()).set(`${rule.id}|${today}`, String(ref.tokenId));
-    clearBillingResults(rule.id);
-    const tooOld = tooOldDays.length ? { from: tooOldDays.sort()[0], to: tooOldDays.sort().at(-1) } : null;
-    return { rekeyedDays: blocked.map((state) => state.billDate).sort(), fromDay, recomputedDays: recomputed.size, tooOld, noRecentUsage };
+  }
+
+  async function changeRuleKeyManual(ruleId, tokenId, { reopen = false, changeMode, effectiveAtMs, expectedRuleId = ruleId } = {}) {
+    const rule = await repository.getRule(ruleId, { includeArchived: reopen });
+    if (!rule || (reopen ? !rule.archivedAt : !rule.enabled || rule.archivedAt)) throw ruleNotFound();
+    return rebindCurrentKey({ ownStationId: rule.ownStationId, channelId: rule.channels[0].channelId, upstreamStationId: rule.upstreamStationId, tokenId,
+      changeMode, effectiveAtMs, expectedRuleId: reopen ? undefined : expectedRuleId });
   }
 
   // 绑定、换 Key 时当场核用量（小窗口里选中一把 Key 时查）：这个渠道最近 24 小时有收入、这把 Key 最近 24 小时在上游一点用量都没有 → idle: true（页面在下拉框下面提醒，不拦）。
@@ -1366,7 +1335,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const metadata = await metadataFor(upstream, {}); // 和小窗口刚读过的 Key 目录是同一份缓存（getUpstreamKeys，5 分钟），不另读
       const token = metadata?.tokens?.find((item) => item.id === Number(tokenId));
       if (!token) return unknown;
-      const stat = await upstreamWindowFor(upstream, metadata, token, { startMs: fromMs, endMs: now, timezone: tz }, { readOnly: true });
+      const rule = upstream.type === "newapi" ? await knownRuleForKey(upstream, metadata, token.id) : null;
+      const stat = await upstreamWindowFor(upstream, metadata, token, { startMs: fromMs, endMs: now, timezone: tz }, { readOnly: true, rule });
+      if (stat.state === "pending") return unknown;
       const used = [stat?.amountUsd, stat?.knownAmountUsd, stat?.quotaUnits].some((value) => Number(value) > 0);
       return { checked: true, idle: !used };
     })().catch(() => unknown);
@@ -1377,49 +1348,6 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     return promise;
   }
 
-  // 这条绑定从哪天开始算（补每天 Key、找新 Key 第一天有用量都不早于它）：新策略取核算起点，老绑定取第一个分段的起点，没有就是建绑定那天
-  async function ruleStartDay(rule, today) {
-    const segments = await repository.listSegments(rule.id).catch(() => []);
-    const started = reconciliationAccountingStart(rule), firstSegment = segments.reduce((min, segment) => (min == null || segment.effectiveFrom < min ? segment.effectiveFrom : min), null);
-    const from = Number.isFinite(started) ? started : Number.isFinite(firstSegment) && firstSegment > 0 ? firstSegment : Date.parse(rule.createdAt);
-    return Number.isFinite(from) ? dayKeyInTz(from, rule.timezone) : today;
-  }
-
-  // 渠道换成了同一个上游的另一把 Key：绑定的 Key 改成新的；这几天（上一次读成功那天到今天）Key 集合两把都记上。
-  // 返回 { done }；新 Key 已经在别的绑定里（唯一约束）返回 { conflict: true }，什么也不写
-  async function applyKeyChange(rule, ref, { observedAt, stationLastSuccessAtMs, resources, today }) {
-    const built = await buildKeyChangePlan(rule, ref, { observedAt, stationLastSuccessAtMs, resources });
-    if (!built) return { done: false };
-    // 换 Key 那几天的 Key 集合：旧的、新的都记（读取服务没断时就是今天一天）；和换 Key 同一个事务
-    const fromDay = dayKeyInTz(Math.max(built.plan.windowStart, observedAt - DAY_KEY_FILL_MAX_DAYS * DAY_MS), rule.timezone);
-    const days = [];
-    for (let day = fromDay; day <= today; day = shiftDayLabel(day, 1)) days.push(day);
-    const keys = [{ upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId, tokenName: rule.tokenName }, ref];
-    const fillDayKeys = days.flatMap((billDate) => keys.map((key) => ({ billDate, upstreamStationId: key.upstreamStationId, tokenId: key.tokenId, tokenName: key.tokenName })));
-    let result;
-    try { result = await repository.changeRuleKey(rule.id, built.plan, { detectedAt: observedAt, extra: { now: observedAt, fillDayKeys } }); } catch { return { done: false }; }
-    if (result.conflict) return { conflict: true };
-    if (result.stale) return { done: false };
-    (rt._dayKeyMemo ||= new Map()).set(`${rule.id}|${today}`, String(ref.tokenId));
-    clearBillingResults(rule.id);
-    return { done: true };
-  }
-
-  // 换 Key 的计划（分组、倍率变了才切段；规范 Key 要上游身份）。上游这一轮身份读不到、没有开着的分段：返回 null
-  async function buildKeyChangePlan(rule, ref, { observedAt, stationLastSuccessAtMs, resources }) {
-    const resource = resources.get(rule.upstreamStationId), upstream = upstreamStation(rule.upstreamStationId);
-    if (!resource?.identity || !upstream) return null; // 上游这一轮身份读不到：不拿读不到的身份算规范 Key，下一轮再换
-    const open = (await repository.listSegments(rule.id).catch(() => [])).find((segment) => segment.effectiveTo == null);
-    if (!open) return null;
-    // [a, b)：上一次读成功到这一次读到。只在新 Key 的分组或倍率和现在不一样时才用来切段（那天应付成本不比差额），上游成本不看它
-    const a = Math.max(open.effectiveFrom, stationLastSuccessAtMs ?? open.effectiveFrom), b = Math.max(observedAt, a);
-    const newToken = resource.metadata?.tokens?.find((item) => Number(item.id) === Number(ref.tokenId));
-    const groupFields = newToken ? { group: newToken.group, ratio: resource.metadata.groupsAvailable ? resource.metadata.groups?.[newToken.group]?.ratio ?? null : null } : {};
-    return { plan: { before: { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId }, after: ref, canonicalKey: canonicalBillingKey(upstream, resource.identity, ref.tokenId), windowStart: a, windowEnd: b, ...groupFields } };
-  }
-
-  // 自动开始：每轮轮询给每个装了读取服务的自营站点问一次（channel-profit.js 的 autoStart）。接入向导没起来（测试、刚启动）就不做；
-  // 任何一步失败都不影响这一轮结账，失败的组自己退避
   async function autoStartRound() {
     if (!rt.channelOnboarding) return;
     const profit = (rt.channelProfit ||= createChannelProfitModule(rt));
@@ -1452,7 +1380,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 轮询（poll）按时间重读：分组和 Key 目录 5 分钟、身份和 /api/status 30 分钟（自营站点的身份也是 30 分钟）；
   // 记在 staleMetadata 里的上游这一轮强制全部重读：出了异常的、这一轮要结账的（refreshDue 放进来），读成功才清掉记号。
   // cacheOnly（每日利润页）：一个请求都不发，目录和身份只取缓存里的（不管多旧，轮询会按时刷新），缓存里没有就当读不到；不核对 Key 识别
-  async function ownerRegistryFor(rules, selected, { observe = true, poll = false, cacheOnly = false } = {}) {
+  async function ownerRegistryFor(rules, selected, { knownRules = rules, observe = true, poll = false, cacheOnly = false, accountingRules = currentAccountingRules([...rules, ...selected.filter((rule) => !rules.some((item) => item.id === rule.id))]) } = {}) {
     // expectedOwnerState 是全部绑定的指纹，只用来作结果缓存的版本；写快照时核对、加锁只看这条绑定同一把 Key 的那一组（ownerScopeFor）
     const billingSource = { ...billingSourceState(), expectedOwnerState: reconciliationOwnerRuleState(rules), ownerRules: rules };
     const selectedIds = new Set(selected.map((rule) => rule.id));
@@ -1508,6 +1436,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       keyAgentDown = round.keyAgentDown;
       if (round.rules !== rules) {
         rules = round.rules;
+        accountingRules = currentAccountingRules(await repository.listRules({ includeArchived: true }));
         billingSource.expectedOwnerState = reconciliationOwnerRuleState(rules);
         billingSource.ownerRules = rules;
         participants = [...rules.filter((rule) => rule.enabled || selectedIds.has(rule.id)), ...selected.filter((rule) => rule.archivedAt)];
@@ -1535,9 +1464,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       duplicateSales.set(id, [...new Set([...(duplicateSales.get(id) || []), ...ids])].sort());
     }
     return { startedAt: Date.now(), rules: Object.freeze(participants.map((rule) => Object.freeze({ ...rule }))), resources, duplicateSales, billingSource: Object.freeze(billingSource),
-      keyIssues, keyAgentDown, keyAgentObserved: observe,
+      keyIssues, keyAgentDown, keyAgentObserved: observe, ledgerRuleIds: knownRules.map((rule) => rule.id), purchaseEvidenceByWindow: new Map(), accountingRules: new Map(accountingRules.map((rule) => [rule.id, rule])),
       // 这一轮（或这一次查询）里共用的：自营站点的 /api/status；哪些自营站点从什么时候起没有新的消费（只有轮询会填）
-      ownStatus: new Map(), ownQuietFrom: new Map(), ownChannels: new Map() };
+      ownStatus: new Map(), ownQuietFrom: new Map(), ownChannels: new Map(), keyBills: new Map() };
   }
 
   // 自营站点的 /api/status（quotaPerUnit）同一个 registry 里只读一次，各绑定共用；读失败不留。
@@ -1651,6 +1580,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     await refreshConsumeLog(own, { force }).catch(() => null);
     const accountingStart = reconciliationAccountingStart(rule) ?? Date.parse(rule.createdAt);
     const clipped = { startMs: Math.max(window.startMs, Number.isFinite(accountingStart) ? accountingStart : -Infinity), endMs: window.endMs };
+    if (rule.rotationEndMs != null) clipped.endMs = Math.min(clipped.endMs, rule.rotationEndMs);
     const overlap = consumeLogOffOverlap(upstreamStation(own.id)?.consumeLogOffPeriods ?? own.consumeLogOffPeriods, clipped);
     const code = overlap.open ? "OWN_CONSUME_LOG_OFF" : overlap.closed ? "OWN_CONSUME_LOG_GAP" : null;
     // 结账那一轮读不到站点设置（网络错、5xx、超时这类会自己好的）：这一天这一轮不固定，按 C2a 退避再试；没权限、令牌作废照常固定
@@ -2005,7 +1935,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   async function ownRevenueWindow(own, rule, segmentWindow, { loadStatus, registry, reuse, settle = false, viaBuckets = false }) {
     const channelIds = rule.channels.map((channel) => channel.channelId);
     // 「今天」实时观测：读整站消费日志的小时桶（todayBuckets 上面写了口径和什么时候退回），一个 stat、管理员日志请求都不发
-    if (viaBuckets && !settle) {
+    // 轮换截点所在的小时桶还会收进截点后的消费，旧段直接按实际时间查。
+    if (viaBuckets && !settle && (rule.rotationEndMs == null || segmentWindow.endMs < rule.rotationEndMs)) {
       const buckets = await todayBuckets(own, segmentWindow, registry).catch(() => null);
       if (buckets) {
         const result = await queryOwnChannelRevenue(own, { channelIds, startMs: segmentWindow.startMs, endMs: segmentWindow.endMs, timezone: segmentWindow.timezone, loadStatus, fromBuckets: buckets.byChannel }).catch(() => null);
@@ -2068,20 +1999,21 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     return result;
   }
 
-  // 一段窗口的渠道收入，多天的按天拼（总指挥 10-25 定）：整天的块先看账本，已经固定的用账本里存的按渠道额度（R1 以后存的是扣过管理员自用的净额，
-  // R1 以前固定的日子里是没扣的，不回头改），只有没固定的块现读；连着的没固定的块合成一段读，不一天一天读。这样近 7 天、本月不用把整段日志翻一遍
-  // （撞页数上限、限流）。一天以内（今天、昨天、结账）就是一块，不拼。拼的代码在 lib/reconciliation-stitch.js，以后 F、G 也用。
+  // 自然日是唯一核算单位。已固定的同口径日期复用账单；其余日期读取原始记录。
   async function ownRevenue(own, rule, segmentWindow, options) {
+    const readWindow = rotationReadWindow(rule, segmentWindow);
+    if (readWindow !== segmentWindow) {
+      const result = await ownRevenue(own, rule, readWindow, options);
+      return { ...result, window: segmentWindow };
+    }
     const pieces = splitWindowByDays(segmentWindow);
-    // 一个渠道一天的收入只记在当天最后绑上的那条绑定上：这条绑定不是最后一条的那些天，收入记 0、不去读自营站点（revenueLostDays）
-    const lost = await revenueLostDays(rule, pieces);
-    if (pieces.length < 2 && !lost.size) return ownRevenueWindow(own, rule, segmentWindow, options);
+    if (pieces.length < 2) return ownRevenueWindow(own, rule, segmentWindow, options);
     const wanted = rule.channels.map((channel) => channel.channelId);
     const fixed = await mapWithConcurrency(pieces, 4, async (piece) => {
-      if (lost.has(dayKeyInTz(piece.startMs, rule.timezone))) return zeroRevenuePiece(rule, piece);
       if (!piece.wholeDay) return null;
       try {
         const entry = await repository.latestLedgerEntry(rule.id, piece);
+        if (!entry || !matchesAccountingBasis(rule, entry.accountingBasis, piece)) return null;
         const downstream = entry && ledgerSettlement(entry)?.result?.downstream;
         // 账本那一天的渠道要覆盖现在要算的每个渠道（后来加过渠道的话，那一天缺的渠道不能当 0），而且都是读全了的
         if (!downstream || downstream.state !== "complete" || !wanted.every((id) => downstream.channels?.some((row) => row.channelId === id && row.billingState === "complete" && row.amountUsd != null))) return null;
@@ -2111,104 +2043,19 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       window: segmentWindow, dataThroughMs: readable.at(-1)?.dataThroughMs ?? segmentWindow.endMs, billingTimezone: first.billingTimezone ?? null };
   }
 
-  // ---- 一个渠道一天的收入只记一次（用户 10-30 定）----
-  // 同一个渠道同一天可能有两条绑定（换上游、几天前解绑的又绑上……）：收入只记在当天最后绑上的那条上、整天算；更早的那条这天收入记 0，
-  // 只记它那把 Key 的整天成本。「最后绑上」按 bound_at_ms（建绑定、重新打开时记下，老绑定没有就是 created_at）；结账和今天现读用同一个函数
-  const boundAtOf = (rule) => rule.boundAtMs ?? (Date.parse(rule.createdAt) || 0);
-  const bindingDayRange = (rule) => {
-    const start = reconciliationAccountingStart(rule) ?? boundAtOf(rule);
-    return { from: dayKeyInTz(start, rule.timezone || businessTimeZone()), to: rule.archivedAtMs == null ? "9999-12-31" : dayKeyInTz(Number(rule.archivedAtMs), rule.timezone || businessTimeZone()) };
-  };
-  let peerCache = { at: 0, rules: null };
-  const invalidatePeerRules = () => { peerCache = { at: 0, rules: null }; };
+  // 更正范围由当前关系确定，历史绑定不分配收入或成本。
   async function peerRules() {
-    if (peerCache.rules && Date.now() - peerCache.at < 5000) return peerCache.rules;
-    const rules = (await repository.listRules({ includeArchived: true })).filter((item) => item.archivedAtMs == null || Date.now() - Number(item.archivedAtMs) < 400 * DAY_MS);
-    peerCache = { at: Date.now(), rules };
-    return rules;
-  }
-  async function revenueLostDays(rule, pieces) {
-    const lost = new Set();
-    if (!rule.ownStationId || !(rule.channels || []).length) return lost;
-    const mine = new Set(rule.channels.map((channel) => Number(channel.channelId)));
-    let peers;
-    try { peers = await peerRules(); } catch { return lost; }
-    // 两条都在绑着（同一个渠道同时在两条启用的绑定里，唯一键本来不许）是异常状态，已经按「渠道重复占用」挡着利润，收入不在这里挪；至少有一条已解绑才按「最后绑上的」分
-    const later = peers.filter((other) => other.id !== rule.id && other.ownStationId === rule.ownStationId && (rule.archivedAtMs != null || other.archivedAtMs != null) && (other.channels || []).some((channel) => mine.has(Number(channel.channelId)))
-      && (boundAtOf(other) > boundAtOf(rule) || (boundAtOf(other) === boundAtOf(rule) && other.id > rule.id)));
-    if (!later.length) return lost;
-    const ranges = later.map(bindingDayRange);
-    for (const piece of pieces) {
-      const day = dayKeyInTz(piece.startMs, rule.timezone);
-      if (ranges.some((range) => range.from <= day && day <= range.to)) lost.add(day);
-    }
-    return lost;
-  }
-  // 这一天收入记在别的绑定上：补一块「收入 0、读全了」的数，拼进别的天里（应付成本那边另判，见 expectedCostForSettlement）
-  function zeroRevenuePiece(rule, piece) {
-    return { startMs: piece.startMs, quotaPerUnit: 1, quotaUnits: 0, amountUsd: 0, knownAmountUsd: 0, adminUsageQuotaUnits: 0, adminUsageAmountUsd: 0, billingTimezone: { state: "verified", timezone: piece.timezone ?? rule.timezone },
-      channels: (rule.channels || []).map((channel) => ({ channelId: channel.channelId, name: channel.name, billingState: "complete", quotaUnits: 0, amountUsd: 0, adminUsageQuotaUnits: 0, adminUsageAmountUsd: 0 })) };
+    return repository.listRules({ includeArchived: true });
   }
 
-  // 一个窗口里每把 Key 的数（每把 Key 分开记账）：costUsd 是这把 Key 的扣费，ratio 是倍率（New API 是它的分组倍率，Sub2API 是 实际扣除 ÷ 标准计费），
-  // rawUsd 是原价用量（New API 是 costUsd ÷ ratio，Sub2API 是标准计费 total_cost）。倍率读不到（分组目录没有、Sub2API 老部署没有 total_cost）ratio、rawUsd 是 null，
-  // 分收入时按成本比例分。固定成本的上游成本记 0，倍率和原价用量不记。一天里倍率变过时 New API 的原价用量是近似值（按现在的分组倍率）
-  function upstreamKeysOf({ rule, keyParts, metadata, platform, costBasis, currentRatio, ownTokenName, totalUsd }) {
-    const merged = new Map();
-    const add = (tokenId, tokenName, costUsd, standardUsd) => {
-      const entry = merged.get(tokenId) || { tokenId, tokenName, costUsd: 0, standardUsd: 0 };
-      entry.costUsd = entry.costUsd != null && Number.isFinite(costUsd) ? entry.costUsd + costUsd : null;
-      entry.standardUsd = entry.standardUsd != null && Number.isFinite(standardUsd) ? entry.standardUsd + standardUsd : null;
-      merged.set(tokenId, entry);
-    };
-    for (const part of keyParts) {
-      if (Array.isArray(part.stats)) for (const stat of part.stats) add(stat.tokenId, stat.tokenName, stat.costUsd, stat.standardUsd);
-      else add(Number(rule.tokenId), ownTokenName ?? rule.tokenName ?? null, Number.isFinite(part.amountUsd) ? part.amountUsd : null, part.standardUsd);
-    }
-    if (merged.size === 1 && totalUsd != null && Number.isFinite(totalUsd)) { const [only] = merged.values(); if (only.costUsd == null) only.costUsd = totalUsd; }
-    const tokens = metadata?.tokens || [];
-    const groupRatio = (tokenId) => {
-      if (platform === "sub2api" || !metadata?.groupsAvailable) return null;
-      const token = tokens.find((item) => Number(item.id) === Number(tokenId));
-      const ratio = token ? Number(metadata.groups?.[token.group]?.ratio) : NaN;
-      return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
-    };
-    return [...merged.values()].map((entry) => {
-      if (costBasis === "fixed") return { tokenId: entry.tokenId, tokenName: entry.tokenName, costUsd: 0, ratio: null, rawUsd: null };
-      let ratio = null, rawUsd = null;
-      if (platform === "sub2api") {
-        if (entry.standardUsd != null && entry.costUsd != null) { rawUsd = entry.standardUsd; ratio = entry.standardUsd > 0 ? entry.costUsd / entry.standardUsd : null; }
-      } else {
-        ratio = Number(entry.tokenId) === Number(rule.tokenId) && Number.isFinite(Number(currentRatio)) && Number(currentRatio) > 0 ? Number(currentRatio) : groupRatio(entry.tokenId);
-        if (ratio != null && entry.costUsd != null) rawUsd = entry.costUsd / ratio;
-      }
-      return { tokenId: entry.tokenId, tokenName: entry.tokenName, costUsd: entry.costUsd, ratio, rawUsd };
-    });
-  }
-
-  // ---- 一把 Key 一天只算在一个渠道上（用户 10-30 定）----
-  // 同一个上游里同一把 Key 同一天出现在两条绑定的每天 Key 里（读取服务挪 Key、解绑后同一天又绑到别的渠道、换 Key 回补……）：只算在后绑的那条上
-  // （后绑 = bound_at_ms 大，一样大 id 大的，和收入归属同一个比法），先绑的那条这天这把 Key 不算。没记每天 Key 的天按绑定现在的那把算（和取数一致）。
-  // 返回这条绑定输掉的 "tokenId|日期"。别的绑定读不到时抛错，不悄悄算两遍
-  const laterBound = (a, b) => boundAtOf(a) > boundAtOf(b) || (boundAtOf(a) === boundAtOf(b) && a.id > b.id);
-  async function lostKeyDays(rule, recorded, first, last) {
-    const peers = (await peerRules()).filter((other) => other.id !== rule.id && other.upstreamStationId === rule.upstreamStationId && laterBound(other, rule)
-      && (() => { const range = bindingDayRange(other); return range.from <= last && range.to >= first; })());
-    const lost = new Set();
-    // 这条绑定自己让出来的（yielded：控制台滞后挪 Key 的几天，那把 Key 在别的绑定那边已经固定）：不管谁先绑，这天这把 Key 都不算在这条上
-    for (const [day, keys] of Object.entries(recorded)) for (const key of keys) if (key.yielded) lost.add(`${key.tokenId}|${day}`);
-    if (!peers.length) return lost;
-    const theirs = await repository.listDayKeys(peers.map((other) => other.id), first, last);
-    for (let day = first; day <= last; day = shiftDayLabel(day, 1)) {
-      const mine = (recorded[day] || [{ tokenId: rule.tokenId }]).map((key) => String(key.tokenId));
-      for (const other of peers) {
-        const range = bindingDayRange(other);
-        if (day < range.from || day > range.to) continue;
-        // 对方让出来的不算它在用
-        for (const key of (theirs[other.id]?.[day] || [{ tokenId: other.tokenId }]).filter((item) => !item.yielded)) if (mine.includes(String(key.tokenId))) lost.add(`${key.tokenId}|${day}`);
-      }
-    }
-    return lost;
+  // 当前关系只有一把 Key；跨自然日的读取片段也只合计这一把的标准用量。
+  function upstreamKeysOf({ rule, keyParts, platform, costBasis, currentRatio, ownTokenName, totalUsd }) {
+    if (costBasis === "fixed") return [{ tokenId: rule.tokenId, tokenName: ownTokenName ?? rule.tokenName, costUsd: 0, ratio: null, rawUsd: null }];
+    const standardUsd = keyParts.length && keyParts.every((part) => part.standardUsd != null) ? keyParts.reduce((sum, part) => sum + part.standardUsd, 0) : null;
+    const ratio = platform === "sub2api" ? (standardUsd > 0 && totalUsd != null ? totalUsd / standardUsd : null)
+      : currentRatio != null && currentRatio >= 0 ? currentRatio : null;
+    const rawUsd = platform === "sub2api" ? standardUsd : ratio > 0 && totalUsd != null ? totalUsd / ratio : null;
+    return [{ tokenId: rule.tokenId, tokenName: ownTokenName ?? rule.tokenName, costUsd: totalUsd, ratio, rawUsd }];
   }
 
   function costOwnerFor(rule, canonicalKey, registry) {
@@ -2263,103 +2110,48 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   }
 
   // 只读查询不核验、不改写账单能力；观测（轮询、刷新）才会核验并保存。
-  async function upstreamWindowFor(upstream, metadata, token, window, { readOnly, statTimeoutMs }) {
-    return queryKeyReconciliationStat(upstream, {
-      token, metadata, timezone: window.timezone, capabilityStore: billingCapabilityStore, readOnly, statTimeoutMs,
+  async function upstreamWindowFor(upstream, metadata, token, window, { readOnly, statTimeoutMs, rule = null, freshAfterMs = 0, registry = null }) {
+    const readWindow = metadata?.platform === "newapi" && rule ? rotationReadWindow(rule, window) : window;
+    if (readWindow !== window) {
+      const result = await upstreamWindowFor(upstream, metadata, token, readWindow, { readOnly, statTimeoutMs, rule, freshAfterMs, registry });
+      return { ...result, window };
+    }
+    const idBilling = upstream.type === "newapi" && needsKeyIdBilling(rule, token, canonicalBillingKey(upstream, metadata, token?.id));
+    const key = JSON.stringify([credentialFingerprint(upstream), canonicalBillingKey(upstream, metadata, token?.id), token?.name, idBilling, rule?.rotationEndMs != null, window.startMs, window.endMs, window.timezone]);
+    if (registry?.keyBills.has(key)) return registry.keyBills.get(key);
+    const read = queryKeyReconciliationStat(upstream, {
+      token, metadata, historicalToken: rule?.rotationEndMs != null, timezone: window.timezone, capabilityStore: billingCapabilityStore, readOnly, statTimeoutMs,
+      ...(idBilling ? { newApiStat: () => keyLog.read(upstream, { token, metadata, ...window, readOnly, statTimeoutMs, freshAfterMs }) } : {}),
       startMs: window.startMs,
       endMs: window.endMs,
       // 元数据已用同一 PAT 读到身份和 /api/status（与 Key 校验同一份观察），各分段直接复用，不再逐段探测。
       userId: metadata.userId,
       status: { quotaPerUnit: metadata.quotaPerUnit, version: metadata.version },
     });
-  }
-
-  // 一段的上游成本（K1c）：这一段里每把 Key 各取一次再相加（lib/reconciliation-keys.js）。每段只有绑定自己那把（或分段没带 Key）时，
-  // 就是原来的单次取数，结果逐字不变；多把 Key、已删 Key 给 K2b 开段以后用。Key 在别的上游里（K2b 的事）这一版读不了，当 Key 身份对不上
-  async function upstreamWindowForSegment(upstream, metadata, token, segment, window, { readOnly, upstreamStationId, statTimeoutMs }) {
-    let wanted = segmentKeyTokens({ segmentKeys: segment?.keys, ruleToken: token, metadata, upstreamStationId });
-    // Sub2API 已删 Key 按「总量减别的 Key」算（querySub2DeletedKeyStat）：传进来的 metadata 可能是这一轮缓存的（5 分钟内），
-    // 「别的 Key」目录里刚建的、已经有用量的新 Key 还没进来，减法会把新 Key 的钱算进已删 Key。观测/结账（非只读）时强制重读一次
-    // Key 目录再判一遍：这一轮内同一个上游重读过就沿用缓存，不会每段都重读（K2b 落地前必须解决，审核 #129 M2）。
-    // New API 的已删 Key 按名字直接取（queryNewApiTokenStat），不走这个减法，不用重读
-    const isSub2 = upstream.type === "sub2api" || upstream.type === "sub2api-password";
-    if (!readOnly && isSub2 && wanted.some((item) => item.deleted)) {
-      metadata = await metadataFor(upstream, { force: true, timezone: window.timezone });
-      wanted = segmentKeyTokens({ segmentKeys: segment?.keys, ruleToken: token, metadata, upstreamStationId });
-    }
-    if (wanted.length === 1 && (wanted[0].own || wanted[0].token?.id === token?.id)) return upstreamWindowFor(upstream, metadata, token, window, { readOnly, statTimeoutMs });
-    if (wanted.some((item) => item.foreign)) throw codedError("UPSTREAM_KEY_UNVERIFIED", "分段里有别的上游的 Key，这一版读不了");
-    return sumKeyStats(await Promise.all(wanted.map((item) => upstreamWindowFor(upstream, metadata, item.token, window, { readOnly, statTimeoutMs }))));
-  }
-
-  // 上游成本（按 Key 整体取数的规则，生产的绑定都是）：每把 Key 只读它被记下的那些天（reconciliation_rule_day_keys，平时一把，换 Key 那天两把），
-  // 连着的天合成一段、一段取一次，再相加。不切时刻、没有过渡段；Key 挪到别的渠道以后，旧 Key 不会在这个渠道没用它的日子里被算进来。
-  // 没记过 Key 的天（还没装读取服务、读取服务第一次认出以前）用绑定现在的那把；窗口只有一把 Key 时一段、一次取数，和没有这张表时逐字相同
-  async function upstreamWindowForDayKeys(rule, upstream, metadata, token, window, { readOnly, statTimeoutMs }) {
-    const first = dayKeyInTz(window.startMs, window.timezone), last = dayKeyInTz(Math.max(window.startMs, window.endMs - 1), window.timezone);
-    const recorded = (await repository.listDayKeys([rule.id], first, last))[rule.id] || {};
-    // 一把 Key 一天只算在一个渠道上：同一天同一把 Key 还在别的（后绑的）绑定里，这天这把 Key 不算在这条上（lostKeyDays，结账和今天现读都走这里）
-    const lost = await lostKeyDays(rule, recorded, first, last);
-    const daysOf = new Map(); // tokenId -> { key, days }
-    for (let day = first; day <= last; day = shiftDayLabel(day, 1)) {
-      // 一个渠道只对一个上游：Key 的上游一律取绑定现在的（合并重复上游以后表里记的还是旧上游的编号）
-      for (const key of recorded[day] || [{ tokenId: rule.tokenId, tokenName: rule.tokenName }]) {
-        if (lost.has(`${key.tokenId}|${day}`)) continue;
-        const entry = daysOf.get(String(key.tokenId)) || { key: { ...key, upstreamStationId: rule.upstreamStationId }, days: [] };
-        entry.days.push(day);
-        daysOf.set(String(key.tokenId), entry);
-      }
-    }
-    const pieces = [];
-    for (const { key, days } of daysOf.values()) {
-      for (let from = 0; from < days.length;) {
-        let to = from;
-        while (to + 1 < days.length && days[to + 1] === shiftDayLabel(days[to], 1)) to += 1;
-        pieces.push({ key, window: { ...window, startMs: Math.max(window.startMs, dayStartInTz(days[from], window.timezone)), endMs: Math.min(window.endMs, dayStartInTz(shiftDayLabel(days[to], 1), window.timezone)) } });
-        from = to + 1;
-      }
-    }
-    // 这个窗口里这条绑定的 Key 全都算在别的绑定上：成本 0，读全了（不去取数）
-    if (!pieces.length) {
-      const platform = upstream.type === "sub2api" || upstream.type === "sub2api-password" ? "sub2api" : "newapi";
-      const zero = { platform, state: "complete", complete: true, amountUsd: 0, knownAmountUsd: 0, actualCostUsd: 0, quotaUnits: platform === "newapi" ? 0 : null, quotaPerUnit: platform === "newapi" ? metadata?.quotaPerUnit ?? 1 : null,
-        window: { startMs: window.startMs, endMs: window.endMs, timezone: window.timezone }, observedAt: Date.now(), currency: "USD", billingTimezone: { state: "verified", timezone: window.timezone } };
-      Object.defineProperty(zero, "keyStats", { value: [], enumerable: false, configurable: true });
-      Object.defineProperty(zero, "keysLost", { value: true, enumerable: false, configurable: true }); // 这个窗口里的 Key 全算在别的绑定上（不是 Key 没用量）
-      return zero;
-    }
-    const results = await Promise.all(pieces.map((piece) => upstreamWindowForSegment(upstream, metadata, token, { keys: [piece.key] }, piece.window, { readOnly, upstreamStationId: rule.upstreamStationId, statTimeoutMs })));
-    const total = results.length === 1 ? { ...results[0] } : sumKeyStats(results);
-    // 每把 Key 各取了多少（每把 Key 分开记账，reconciliation_ledger_keys）：一把 Key 在窗口里分成几段连着的天时各段相加。
-    // costUsd 是读到的扣费（读不全是 null），standardUsd 是 Sub2API 的标准计费（老部署没有就是 null）
-    const byToken = new Map();
-    pieces.forEach((piece, index) => {
-      const stat = results[index], id = Number(piece.key.tokenId), entry = byToken.get(id) || { tokenId: id, tokenName: piece.key.tokenName ?? null, costUsd: 0, standardUsd: 0 };
-      const cost = stat.state === "complete" && !stat.emptySecondWindow ? Number(stat.amountUsd ?? stat.knownAmountUsd) : NaN;
-      entry.costUsd = entry.costUsd != null && Number.isFinite(cost) ? entry.costUsd + cost : null;
-      entry.standardUsd = entry.standardUsd != null && Number.isFinite(stat.standardCostUsd) ? entry.standardUsd + stat.standardCostUsd : null;
-      byToken.set(id, entry);
-    });
-    Object.defineProperty(total, "keyStats", { value: [...byToken.values()], enumerable: false, configurable: true });
-    // 这个窗口里有任何一把 Key 这天算在别的绑定上：剩下的 Key 用量是 0 也不是「没用量」，不判 CHANNEL_KEY_NO_USAGE 这类
-    if (lost.size) Object.defineProperty(total, "keysLost", { value: true, enumerable: false, configurable: true });
-    return total;
-  }
-
-  // 老绑定（legacy-v3，不是 isScopedBillingPolicy）的上游成本：这个窗口里有每天记下的 Key（手动选 Key、读取服务认出换 Key 都会记）就按它们读，
-  // 换 Key 那天旧、新两把都算；没有记录的（没换过 Key、没装过读取服务）照旧按分段上的 Key 读，和以前逐字相同
-  async function upstreamWindowForLegacyBinding(rule, upstream, metadata, token, segment, window, { readOnly, statTimeoutMs }) {
-    const first = dayKeyInTz(window.startMs, window.timezone), last = dayKeyInTz(Math.max(window.startMs, window.endMs - 1), window.timezone);
-    const recorded = await repository.listDayKeys([rule.id], first, last).then((all) => all[rule.id] || {}, () => ({}));
-    if (Object.keys(recorded).length) return upstreamWindowForDayKeys(rule, upstream, metadata, token, window, { readOnly, statTimeoutMs });
-    return upstreamWindowForSegment(upstream, metadata, token, segment, window, { readOnly, upstreamStationId: rule.upstreamStationId, statTimeoutMs });
+    registry?.keyBills.set(key, read);
+    return read;
   }
 
   function tokenNameIsUnique(metadata, token) {
     return metadata.platform === "sub2api" || metadata.tokens.filter((item) => item.name === token.name).length === 1;
   }
 
-  async function validateInput(input, { excludeRuleId = null, authorization = null, existingRule = null, readContext = null } = {}) {
+  function bindingToken(metadata, tokenId) {
+    const token = metadata.tokens.find((item) => item.id === Number(tokenId));
+    if (!token) throw codedError("KEY_INVALID_OR_DENIED", issueText("KEY_INVALID_OR_DENIED"));
+    if (!tokenNameIsUnique(metadata, token)) throw codedError("TOKEN_NAME_AMBIGUOUS", KEY_NAME_AMBIGUOUS_TEXT);
+    if (token.status !== 1) throw codedError("KEY_DISABLED", KEY_DISABLED_TEXT);
+    if (!hasSupportedKeyGroup(metadata.platform, token)) throw codedError("KEY_GROUP_UNSUPPORTED", KEY_GROUP_TEXT);
+    return token;
+  }
+
+  async function knownRuleForKey(upstream, metadata, tokenId) {
+    const canonicalKey = canonicalBillingKey(upstream, metadata, tokenId);
+    if (!canonicalKey) return null;
+    return (await peerRules()).find((rule) => rule.canonicalKey === canonicalKey && rule.tokenId === Number(tokenId)) || null;
+  }
+
+  async function validateInput(input, { excludeRuleId = null, authorization = null, existingRule = null, readContext = null, replaceScope = false, verifiedKeyScope = null } = {}) {
     const configuredUpstream = authorization?.station || upstreamStation(String(input?.upstreamStationId || ""));
     const upstream = configuredUpstream && { ...configuredUpstream };
     if (!billingStation(upstream)) throw codedError("UPSTREAM_NOT_FOUND", "找不到这个上游");
@@ -2408,13 +2200,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     }
     const conflicts = await repository.findChannelConflicts(channelIds, { excludeRuleId: matches[0]?.id || excludeRuleId });
     if (conflicts.length) throw channelConflict(conflicts, channels);
-    const token = metadata.tokens.find((item) => item.id === tokenId);
-    if (!token) throw codedError("KEY_INVALID_OR_DENIED", issueText("KEY_INVALID_OR_DENIED"));
-    if (!tokenNameIsUnique(metadata, token)) throw codedError("TOKEN_NAME_AMBIGUOUS", KEY_NAME_AMBIGUOUS_TEXT);
-    if (token.status !== 1) throw codedError("KEY_DISABLED", KEY_DISABLED_TEXT);
-    if ((metadata.platform !== "sub2api" && !token.group) || token.group === "auto" || token.crossGroupRetry) {
-      throw codedError("KEY_GROUP_UNSUPPORTED", KEY_GROUP_TEXT);
-    }
+    const token = bindingToken(metadata, tokenId);
     const byId = new Map(channels.map((channel) => [Number(channel.id), channel]));
     const missing = channelIds.filter((id) => !byId.has(id));
     if (missing.length) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新渠道列表后重新预览");
@@ -2422,7 +2208,10 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (input?.ownSource && input.ownSource.namespaceKey !== actualOwnSource.namespaceKey) {
       throw codedError("PREVIEW_BASIS_CHANGED", "自营站点有变化，请重新预览");
     }
+    const scopeIds = replaceScope ? channelIds : [...new Set([...channelIds, ...(matches[0]?.channels || []).map((channel) => channel.channelId)])];
+    const keyVerification = verifiedKeyScope ?? await verifyKeyScope(rt, own, { stationId: upstream.id, tokenId }, scopeIds);
     return {
+      keyVerification,
       upstream,
       own,
       token,
@@ -2451,7 +2240,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     const byId = new Map(channels.map((channel) => [Number(channel.id), channel]));
     const missing = channelIds.filter((channelId) => !byId.has(channelId));
     if (missing.length) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新渠道列表后重新预览");
+    const keyVerification = await verifyKeyScope(rt, own, { stationId: existing.upstreamStationId, tokenId: existing.tokenId }, channelIds);
     return {
+      keyVerification,
       timezone,
       channels: channelIds.map((channelId) => ({ channelId, name: String(byId.get(channelId).name || `渠道 #${channelId}`) })),
     };
@@ -2463,6 +2254,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       timezone: valid.timezone, enabled: input?.enabled == null ? valid.existingRule?.enabled ?? true : input.enabled !== false, provider: valid.metadata.platform,
       canonicalKey: valid.canonicalKey, billingPolicy: "immediate", ownSource: valid.ownSource,
       costCoverage: input?.costCoverage ?? valid.existingRule?.costCoverage ?? "unknown", coverageDeclaration: input?.coverageDeclaration ?? valid.existingRule?.coverageDeclaration,
+      keyVerification: valid.keyVerification,
       sourceBinding: input?.sourceBinding || null, channels: valid.channels, previewEffectiveFromMs: null };
   }
 
@@ -2542,7 +2334,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       assertRuleIdentity(target, input);
       input = normalizeReconciliationScopeIntent("replace", target.id, input, target).normalizedPutIntent;
     }
-    const valid = await validateInput(input, { authorization, readContext, ...(target ? { excludeRuleId: target.id, existingRule: target } : {}) });
+    const valid = await validateInput(input, { authorization, readContext, ...(target ? { excludeRuleId: target.id, existingRule: target, replaceScope: true } : {}) });
     if (valid.metadata.capability?.state !== "supported") {
       throw codedError("BILLING_CAPABILITY_UNVERIFIED", issueText("UPSTREAM_CAPABILITY_UNVERIFIED"));
     }
@@ -2574,13 +2366,26 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       fields.sourceBinding = input?.sourceBinding ?? previewGuard?.basis?.channelRevisions ?? null;
       const sourceRule = valid.existingRule || fields;
       const capturedCredential = currentSourceCredential(sourceRule);
+      let resumed = false;
       const saved = await withObservationSourceLock(sourceRule, capturedCredential, async () => {
         if (sourceCredentialFingerprint(upstreamStation(valid.upstream.id), upstreamStation(valid.own.id)) !== valid.validationCredential) return STALE_SCOPE;
+        if (valid.existingRule && credentialFingerprint(upstreamStation(valid.existingRule.upstreamStationId) || {}) !== verifiedRuleCredentials.get(valid.existingRule)) return STALE_SCOPE;
+        const stopped = stoppedRotationRules(await repository.listRules({ includeArchived: true }), valid.own.id, valid.ownSource.namespaceKey,
+          valid.channels.map((channel) => channel.channelId));
+        if (stopped.length) {
+          const current = valid.existingRule, policy = applyScopePolicy(current, fields, Date.now(), { append: !!current });
+          const group = { ...fields, channels: policy.channels, sourceBinding: policy.sourceBinding,
+            costCoverage: policy.costCoverage, coverageDeclaration: policy.coverageDeclaration };
+          const guard = financialGuard(valid, previewGuard);
+          const result = await writeBindingGroups(current ? [current] : [], [group], { stopped, clearOptouts: false,
+            guard: () => guard(current, current?.channels || [], policy) });
+          resumed = true;
+          return result.saved[0];
+        }
         if (valid.existingRule) {
-          if (credentialFingerprint(upstreamStation(valid.existingRule.upstreamStationId) || {}) !== verifiedRuleCredentials.get(valid.existingRule)) return STALE_SCOPE;
           // 复用原授权资源和 Key 身份，不因为另一份同账号资源出现而新建成本规则。
           const appended = await repository.appendChannels(valid.existingRule.id, valid.channels, {
-            costCoverage: fields.costCoverage, sourceBinding: fields.sourceBinding,
+            costCoverage: fields.costCoverage, sourceBinding: fields.sourceBinding, keyVerification: fields.keyVerification,
             provider: fields.provider, canonicalKey: fields.canonicalKey,
             ownSource: fields.ownSource, coverageDeclaration: fields.coverageDeclaration, timezone: fields.timezone,
           }, { guard: financialGuard(valid, previewGuard) });
@@ -2592,6 +2397,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         return created;
       }, billingSource);
       if (saved === STALE_SCOPE) throw staleScope();
+      if (!resumed) await recalculateBinding(saved.id, valid.existingRule || null);
       return saved;
     });
   }
@@ -2604,7 +2410,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const capturedCredential = currentSourceCredential(existing);
       const billingSource = participatingSource(previewGuard);
       let valid;
-      if (previewGuard) valid = await validateInput(input, { excludeRuleId: id, existingRule: existing });
+      if (previewGuard) valid = await validateInput(input, { excludeRuleId: id, existingRule: existing, replaceScope: true });
       else {
         const [mutable, identity, ownIdentity] = await Promise.all([validateMutableRuleInput(existing, input),
           queryAccountIdentity({ ...upstreamStation(existing.upstreamStationId) }), queryAccountIdentity({ ...upstreamStation(existing.ownStationId) })]);
@@ -2624,12 +2430,13 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         coverageDeclaration: input?.coverageDeclaration ?? (input?.costCoverage != null && input.costCoverage !== existing.costCoverage
           ? { answer: input.costCoverage === "complete" ? "none" : "unknown" } : changedMembers ? { answer: "unknown" } : existing.coverageDeclaration),
         sourceBinding: input?.sourceBinding ?? existing.sourceBinding,
+        keyVerification: valid.keyVerification,
       };
       if (previewGuard) fields.sourceBinding = input?.sourceBinding ?? previewGuard.basis.channelRevisions;
       const candidate = applyScopePolicy(existing, fields);
       const completedValid = !candidate.scopeChanged && fields.enabled === existing.enabled && existing.canonicalKey && existing.ownSource
         && Object.keys(existing.sourceBinding || {}).length ? previewGuard ? valid
-          : await validateInput(input, { excludeRuleId: id, existingRule: existing }) : null;
+          : await validateInput(input, { excludeRuleId: id, existingRule: existing, replaceScope: true, verifiedKeyScope: valid.keyVerification }) : null;
       const updated = await withObservationSourceLock(existing, capturedCredential, async () => {
         if (completedValid) {
           const completeFields = financialFields(completedValid, input);
@@ -2657,6 +2464,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         return saved;
       }, billingSource);
       if (updated === STALE_SCOPE) throw staleScope();
+      await recalculateBinding(updated.id, existing);
       return updated;
     });
   }
@@ -2678,12 +2486,13 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         return appended;
       }, billingSource);
       if (saved === STALE_SCOPE) throw staleScope();
+      await recalculateBinding(saved.id, existing);
       return saved;
     });
   }
 
   // 已结账窗口直接读结账结果，不再向上游取数。不看当前关联口径：结账后改关联、换 Key、换凭据，
-  // 已结账的日子都不跟着重算；目前修正切换时间后，仅在轮询时重新结账昨天（账本写下一版）。
+  // 已结账的日子直接读账本；绑定更正通过统一重算入口请求新版。
   // 单个自然日读账本；多日窗口仍读旧版结账记录。
   async function settledResult(rule, window) {
     try {
@@ -2692,12 +2501,13 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         if (!entry) return null;
         const settlement = ledgerSettlement(entry);
         if (!settlement) throw new Error("Invalid settlement record");
+        if (!matchesAccountingBasis(rule, entry.accountingBasis, window)) return null;
         return settledFrom(rule, settlement);
       }
       // 结束不满等待期写下的确认记录不算结账（那时上游还在入账）：1a 之前窗口一结束就会写这种记录；现在也写得出来，
       // 比如多日窗口在等待期满前一刻开始取数、满了以后才保存。B2 起这种记录一律不认
       const record = await repository.latestSettlement(rule.id, window);
-      return record && isSettledAt(window, record.generatedAt) ? settledFrom(rule, record) : null;
+      return record && matchesAccountingBasis(rule, record.result?.accounting?.basis, window) && isSettledAt(window, record.generatedAt) ? settledFrom(rule, record) : null;
     } catch {
       // 读取失败不能当成没有固定账，否则会用上游后来补记的金额替代原账。
       throw codedError("HISTORY_UNAVAILABLE", issueText("HISTORY_UNAVAILABLE"));
@@ -2722,12 +2532,12 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   async function previousSuccess(rule, window, billingFingerprint) {
     if (!billDayOf(window)) return repository.latestSuccessfulResult(rule.id, window, billingFingerprint);
     const entry = await repository.latestLedgerEntry(rule.id, window);
-    return entry ? ledgerSettlement(entry) : null;
+    return entry && matchesAccountingBasis(rule, entry.accountingBasis, window) ? ledgerSettlement(entry) : null;
   }
 
   function settledFrom(rule, record) {
-    return { ...record.result, rule: { ...rule, ownSource: record.result.ownSource ?? null,
-      fixedGroup: record.result.currentSegment?.group ?? rule.fixedGroup },
+    return { ...record.result, rule: Object.defineProperty({ ...rule, ownSource: record.result.ownSource ?? null,
+      fixedGroup: record.result.currentSegment?.group ?? rule.fixedGroup }, "accountingScope", { value: rule.accountingScope, configurable: true }),
       lastSuccessfulAt: record.generatedAt, lastConfirmed: snapshotReference(record), settledAt: record.generatedAt,
       ...(record.ledger ? { ledger: record.ledger } : {}) };
   }
@@ -2737,16 +2547,17 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // settle：结一个已经结束的日子（轮询回看和手动「重新读取」都走这条，计划 C2a）。强制重取，用已存的分段；
   //   不写分段、渠道状态、观测快照，不发告警；只按 settlementOutcome 写账本（多日写确认快照），结成了在同一个事务里删掉状态表那一行。
   // probe（只配 settle）：要人处理的日子到了重判的时刻，只走一遍取数前的判断，不取账单、不写库，返回 { probe: true, blocker }（计划 C2a 2.3）
-  async function inspectRule(ruleId, window, { force = false, liveRevenue = false, origin = "manual", ownerRegistry, mode = "observe", resettle: resettleOption = false, resettleRequestedAt = null, confirmShrink = false, confirmedAfter = null, autoConfirm = false, trigger = null, probe = false, priorState = null } = {}) {
+  async function inspectRule(ruleId, window, { force = false, liveRevenue = false, origin = "manual", ownerRegistry, mode = "observe", resettle: resettleOption = false, resettleRequestedAt = null, confirmShrink = false, confirmedAfter = null, trigger = null, probe = false, priorState = null } = {}) {
     const settle = mode === "settle";
     // 轮询回看带的是状态行里的请求时刻；resettle: true 是调用方（测试、手动）直接要求重结，没有请求时刻可比
-    const resettle = resettleOption || resettleRequestedAt != null;
+    let resettle = resettleOption || resettleRequestedAt != null;
     const observe = mode !== "evaluate";
     if (settle) force = true;
     if (!ruleGenerations.has(ruleId)) ruleGenerations.set(ruleId, 0);
     // 结账（settle）才读已解除的绑定：补结解除前的日子（C3）；别的查询看不到已解除的
     // 已解绑的绑定：结账（补结解绑前的日子）和只读计算（每日利润页里解绑那天今天现读）才读得到
     const firstRule = await repository.getRule(ruleId, { includeArchived: settle || mode === "evaluate" });
+    if (firstRule) Object.defineProperty(firstRule, "accountingScope", { value: ownerRegistry.accountingRules.get(ruleId)?.accountingScope, configurable: true });
     if (!firstRule || (firstRule.archivedAt && !archivedSettleable(firstRule))) throw ruleNotFound();
     const cacheKey = resultKey(firstRule, window);
     const requestCredential = currentSourceCredential(firstRule);
@@ -2768,6 +2579,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (!observe && inflight.has(`${evaluateKey}:settle`)) return inflight.get(`${evaluateKey}:settle`);
 
     const inspectScope = async (rule, generation, billingSource, request) => {
+      const scope = ownerRegistry.accountingRules.get(rule.id)?.accountingScope;
+      Object.defineProperty(rule, "accountingScope", { value: scope, configurable: true });
+      const financialRule = scope ? { ...rule, channels: scope.channels } : rule;
+      if (scope) Object.defineProperty(financialRule, "accountingScope", { value: scope });
+      let chargeKey = !scope || scope.costRuleId === rule.id;
       // 后台读（轮询读今天、结账、回补，origin 都是 poll）等久一点；用户在页面前等着的读取（手动、页面、接入）保持 25 秒
       const statTimeoutMs = origin === "poll" ? BACKGROUND_STAT_TIMEOUT_MS : undefined;
       if (billingSourceState().version !== billingSource.version) return STALE_SCOPE;
@@ -2779,38 +2595,85 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 重结（改了切换时间）只该改分段影响到的金额：汇率和成本计法沿用账本里这天最新一版记下的，不用现在的设置
       // （不然只改了汇率、读数没变，重结也会写出新的一版，已固定的人民币利润跟着变；和 G「改上游设置，已固定的不变」同一个规矩）。
       // 账本里记的汇率是空的（当时没设置）就还是按没设置算，不因为现在设了汇率就算「内容变了」
-      let savedLedger = null;
-      if (settle && resettle && !probe) {
-        try { const prior = await repository.latestLedgerEntry(rule.id, window); savedLedger = prior ? ledgerReference(prior) : null; } catch { throw codedError("HISTORY_UNAVAILABLE", issueText("HISTORY_UNAVAILABLE")); }
+      let priorLedger = null;
+      if (settle && !probe) {
+        try { priorLedger = await repository.latestLedgerEntry(rule.id, window); } catch { throw codedError("HISTORY_UNAVAILABLE", issueText("HISTORY_UNAVAILABLE")); }
+        if (priorLedger && !ledgerSettlement(priorLedger)) throw codedError("HISTORY_UNAVAILABLE", issueText("HISTORY_UNAVAILABLE"));
+        // 旧算法或旧关系的版本只能作为审计记录，更正用当前核心重算并写新版。
+        if (priorLedger && !matchesAccountingBasis(rule, priorLedger.accountingBasis, window)) resettle = true;
       }
+      const savedLedger = resettle && priorLedger ? ledgerReference(priorLedger) : null;
       const financialSnapshot = ratesFor({ own, upstream, saved: savedLedger });
-      if (savedLedger) {
-        const unset = { cnyPerUsd: 1, source: "default" };
-        if (savedLedger.rates?.income == null) financialSnapshot.income = unset;
-        if (savedLedger.rates?.cost == null) financialSnapshot.cost = unset;
+      // 回填轮换给同一渠道另建了规则。原账已经固定的主站售价仍是当天的收入依据。
+      if (settle && !probe && !priorLedger && rule.rotationStartMs != null && billDayOf(window)) {
+        const previous = [...ownerRegistry.accountingRules.values()].filter((item) => item.rotationEndMs != null && item.rotationEndMs <= rule.rotationStartMs
+          && item.ownStationId === rule.ownStationId && item.ownSource?.namespaceKey === rule.ownSource?.namespaceKey
+          && item.channels.some((channel) => rule.channels.some((selected) => selected.channelId === channel.channelId)));
+        if (previous.length) {
+          const day = billDayOf(window), ends = new Map(previous.map((item) => [item.id, item.rotationEndMs]));
+          const facts = await repository.listLedgerDayFacts([...ends.keys()], day, day);
+          const last = Math.max(...facts.map((fact) => ends.get(fact.ruleId)));
+          const rates = [...new Set(facts.filter((fact) => ends.get(fact.ruleId) === last).map((fact) => fact.revenueRate))];
+          if (rates.length === 1) financialSnapshot.income = ratesFor({ own, upstream, saved: { rates: { income: rates[0] } } }).income;
+        }
+      }
+      let correctedPurchaseRevision = null;
+      let includedInProfit = profitInclusionOn(upstream, dayKeyInTz(window.startMs, rule.timezone), rule.timezone, dayKeyInTz(Date.now(), rule.timezone));
+      if (upstream && settle && !probe && billDayOf(window) && (resettle || !priorLedger)) {
+        const prior = priorLedger && ledgerPurchaseEvidence(priorLedger);
+        const identity = ownerRegistry.resources.get(upstream.id)?.identity;
+        const belongs = (item) => {
+          const savedStation = item.purchaseStationId ?? item.stationId;
+          if (savedStation != null) return savedStation === upstream.id;
+          const key = item.tokenId == null ? null : canonicalBillingKey(upstream, identity, item.tokenId);
+          return item.canonicalKey && key ? key === item.canonicalKey : null;
+        };
+        let target = prior && (prior.purchaseStationId != null || prior.revision === 1) && belongs(prior) ? prior : null;
+        if (!target) {
+          // 老版重结沿用了首版采购快照。后来的扣费来源可能已变化，不能当作当时的采购来源。
+          const key = `${window.startMs}|${window.endMs}`;
+          if (!ownerRegistry.purchaseEvidenceByWindow.has(key)) {
+            ownerRegistry.purchaseEvidenceByWindow.set(key, repository.listDayPurchaseEvidence(ownerRegistry.ledgerRuleIds, window));
+          }
+          const evidence = await ownerRegistry.purchaseEvidenceByWindow.get(key);
+          const original = evidence.find((item) => item.ruleId === rule.id && item.revision === 1);
+          if (prior && !prior.purchaseStationId && prior.revision > 1 && belongs(prior) && original && belongs(original) === false) {
+            correctedPurchaseRevision = prior.revision;
+          }
+          target = evidence.find((item) => item.ruleId === rule.id && belongs(item)) ?? evidence.find(belongs);
+        }
+        if (target) {
+          financialSnapshot.cost = target.rate == null ? { cnyPerUsd: 1, source: "default" } : { cnyPerUsd: target.rate, source: "configured" };
+          financialSnapshot.costBasis = target.basis ?? costBasisOf(upstream);
+          // 同一绑定原有的未核实日保留待核；借用其他绑定的采购价格不能抹去目标账号的有效开关。
+          const originalAccount = prior && target.ruleId === rule.id && belongs(prior);
+          includedInProfit = target.included ?? (originalAccount ? null : includedInProfit);
+        } else {
+          const [day] = await repository.listFixedCostDays([upstream.id], billDayOf(window), billDayOf(window));
+          // 固定采购日保存了当时的系数，历史空值按 1。旧 usage 日记录只保存计法，cost_rate 始终为空。
+          financialSnapshot.cost = day?.costRate != null ? { cnyPerUsd: day.costRate, source: "configured" }
+            : day?.basis === "fixed" ? { cnyPerUsd: 1, source: "default" } : rateSnapshotOf(upstream);
+          financialSnapshot.costBasis = ["fixed", "usage"].includes(day?.basis) ? day.basis : costBasisOf(upstream);
+        }
       }
       let sourceCredential = observationCredential(rule, upstream, own);
       request.sourceCredential = sourceCredential;
       if (!probe && settlementPrecheck({ window, now: Date.now(), resettle }).readSettled) {
-        const settled = await settledResult(rule, window);
+        const settled = settle ? (priorLedger ? settledFrom(rule, ledgerSettlement(priorLedger)) : null) : await settledResult(rule, window);
         if (settled) return settled;
       }
       const ownAvailable = !!own && own.isOwn && own.type === "newapi";
       const downstreamEvidence = async () => {
         if (!own || !own.isOwn || own.type !== "newapi") return null;
         const persistedSegments = await repository.listSegments(rule.id).catch(() => []);
-        const scopedWindow = isScopedBillingPolicy(rule.billingPolicy) ? accountingWindow(rule, window) : null;
-        const applicable = isScopedBillingPolicy(rule.billingPolicy)
-          ? persistedSegments.length && scopedWindow ? [{ segment: persistedSegments[persistedSegments.length - 1], window: scopedWindow }] : []
-          : persistedSegments
-          .map((segment) => ({ segment, window: intersectSegment(window, segment) }))
-          .filter((item) => item.window);
+        const scopedWindow = accountingWindow(rule, window);
+        const applicable = persistedSegments.length && scopedWindow ? [{ segment: persistedSegments.at(-1), window: scopedWindow }] : [];
         if (!applicable.length) return null;
         try {
           const [catalogue, results] = await Promise.all([
             ownChannelsFor(own, { force: force && !settle, registry: ownerRegistry }).catch(() => null),
             // 多天的范围也按天拼、带「其中管理员自用」，和别处同一条路（审核 R1 低-3）
-            mapWithConcurrency(applicable, 6, ({ window: segmentWindow }) => ownRevenue(own, rule, segmentWindow, { loadStatus: () => ownStatusFor(ownerRegistry, own, { cache: !settle }), registry: ownerRegistry, reuse: false, settle, viaBuckets: !force && !liveRevenue })
+            mapWithConcurrency(applicable, 6, ({ window: segmentWindow }) => ownRevenue(own, financialRule, segmentWindow, { loadStatus: () => ownStatusFor(ownerRegistry, own, { cache: !settle }), registry: ownerRegistry, reuse: false, settle, viaBuckets: !force && !liveRevenue })
               .catch(() => null)),
           ]);
           const channelById = new Map((catalogue || []).map((channel) => [Number(channel.id), channel]));
@@ -2894,13 +2757,25 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const upstreamResource = ownerRegistry.resources.get(rule.upstreamStationId);
       const metadata = upstreamResource?.metadata;
       const metadataError = upstreamResource?.error;
+      const catalogToken = metadata?.tokens.find((item) => item.id === rule.tokenId);
+      const historicalToken = !!(rule.rotationEndMs != null && rule.canonicalKey && metadata && upstreamResource.identity
+        && canonicalBillingKey(upstream, metadata, rule.tokenId) === rule.canonicalKey
+        && canonicalBillingKey(upstream, upstreamResource.identity, rule.tokenId) === rule.canonicalKey);
+      // 已结束的轮换期间，目录状态描述今天。已删的 Key 只能按原账号和不可变 ID 读取历史扣费。
+      const token = historicalToken && catalogToken && !tokenNameIsUnique(metadata, catalogToken)
+        ? { ...catalogToken, historicalById: true }
+        : catalogToken ?? (historicalToken ? { id: rule.tokenId, name: rule.tokenName, group: rule.fixedGroup, status: null, historicalMissing: true } : null);
       if (metadata) {
-        const key = metadata.tokens.find((item) => item.id === rule.tokenId);
+        const key = token;
         // 目录里找不到绑定的 Key：下一轮把这个上游的目录和身份全部重读（P1b 的异常之一）
-        if (!key) staleMetadata.add(rule.upstreamStationId);
-        const detail = !key ? "上游里找不到这把 Key" : key.status !== 1 ? KEY_DISABLED_TEXT
-          : key.name !== rule.tokenName ? "上游里这把 Key 改名了，去确认"
-            : !tokenNameIsUnique(metadata, key) ? KEY_NAME_AMBIGUOUS_TEXT
+        if (!catalogToken) staleMetadata.add(rule.upstreamStationId);
+        const sameKey = !!key && !!rule.canonicalKey && !!upstreamResource.identity
+          && canonicalBillingKey(upstream, metadata, key.id) === rule.canonicalKey
+          && canonicalBillingKey(upstream, upstreamResource.identity, key.id) === rule.canonicalKey;
+        const renamed = sameKey && (key.name !== rule.tokenName || !!rule.keyNameHistory?.[rule.canonicalKey]);
+        const detail = !key ? "上游里找不到这把 Key" : key.status !== 1 && !historicalToken ? KEY_DISABLED_TEXT
+          : key.name !== rule.tokenName && !sameKey ? "上游里这把 Key 改名了，去确认"
+            : !historicalToken && !tokenNameIsUnique(metadata, key) && !renamed ? KEY_NAME_AMBIGUOUS_TEXT
               : key.group === "auto" || key.crossGroupRetry ? KEY_GROUP_TEXT : null;
         // 找不到这把 Key：另写一句、按钮去换 Key（variant: missing）；别的（停用、改名、重名、分组）原因就是 detail 这句，放进详细原因里
         const keyHealth = () => health("KEY_INVALID_OR_DENIED", detail, !key ? { variant: "missing" } : { diagnostic: detail });
@@ -2955,18 +2830,26 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
 
       if (metadataError && (identityIssue || !upstreamOptional)) return unavailable(identityIssue || upstreamErrorHealth(metadataError, upstreamResource), {}, !identityIssue);
       if (metadataError) upstreamProblem ||= upstreamErrorHealth(metadataError, upstreamResource);
-      const token = metadata?.tokens.find((item) => item.id === rule.tokenId);
       // 上游一侧读不到（只有固定成本、锚定过的会走到这里）：读到的目录和 Key 不当证据、也不拿来显示，也不拿它去读上游用量——上游账号可能已经换了人，
       // id 相同的 Key 是别人的。Key 名用绑定上存的；面板类型按绑定存的，旧绑定没存就按上游站点的类型
       const evidenceMetadata = upstreamProblem ? null : metadata, evidenceToken = upstreamProblem ? null : token;
       if (identityIssue) {
         const upstreamEvidence = !probe && evidenceToken && (!rule.canonicalKey || rule.canonicalKey === actualKey)
-          ? await upstreamWindowFor(upstream, evidenceMetadata, evidenceToken, window, { readOnly: !observe || settle, statTimeoutMs }).catch(() => null) : null;
+          ? await upstreamWindowFor(upstream, evidenceMetadata, evidenceToken, window, { readOnly: !observe || settle, statTimeoutMs, rule }).catch(() => null) : null;
         return unavailable(identityIssue, { metadata: evidenceMetadata, token: evidenceToken, upstream: upstreamEvidence }, false);
       }
       const canonicalKey = upstreamProblem ? rule.canonicalKey : canonicalBillingKey(upstream, metadata, token.id);
       if (!upstreamProblem && (canonicalKey !== actualKey || canonicalKey !== rule.canonicalKey)) {
         return unavailable(health("SOURCE_BINDING_UNCONFIRMED", issueText("SOURCE_BINDING_UNCONFIRMED")), { metadata, token }, false);
+      }
+      const renamedHistory = !upstreamProblem && observedKeyName(rule, token, canonicalKey);
+      if (renamedHistory && observe && !settle) {
+        const wrote = await withObservationSourceLock(rule, sourceCredential, () => repository.observeKeyName(rule.id, {
+          canonicalKey, tokenId: token.id, previousName: rule.tokenName, tokenName: token.name, keyNameHistory: renamedHistory,
+        }), billingSource);
+        if (wrote && wrote !== STALE_SCOPE) clearRuleResults(rule.id);
+        // 重新载入规则后按新范围取数，旧查询不能把改名前的结果写回缓存或快照。
+        return STALE_SCOPE;
       }
       // K2b：这条绑定分组了或合组了（keyAgentRoundFor，k-plan §3.3），交给 K2c 重新分组；换成不在已加上游里的 Key（CHANNEL_KEY_UNMATCHED）、读不了完整 Key（KEY_REVEAL_DENIED）也走这里；从第一次认出冲突的那一刻
       // （b）起不结账、不开新段——宁可先不算，也不把钱算给错的那一条。只挡 b 及以后的窗口：b 以前已经结过、或者还没
@@ -2974,34 +2857,25 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 只读查询（页面 evaluate）不判断，用库里持久化的事项（rule.keyIssue）：页面和需处理清单看到的是同一件事，
       // 不会在观测之前显示「实时」而这几天其实不会固定；观测的轮次用这一轮重新判断的结果（解开了就是没有）
       const keyIssue = ownerRegistry.keyIssues?.get(rule.id) ?? (ownerRegistry.keyAgentObserved === false ? rule.keyIssue : null);
-      if (keyIssue && window.endMs >= keyIssue.sinceMs) {
+      if (keyIssue && window.endMs > keyIssue.sinceMs) {
         return unavailable(health(keyIssue.code, issueText(keyIssue.code), { sinceMs: keyIssue.sinceMs, ...(keyIssue.channelId != null ? { channelId: keyIssue.channelId } : {}), ...(keyIssue.upstreamStationId != null ? { upstreamStationId: keyIssue.upstreamStationId } : {}) }), { metadata, token }, false);
       }
       // K2b 例外三（binding-flow.md §2）：读取服务读不到新结果时，从最后一次读到的时刻起，这个站点下各渠道的数先不算
       // （实时·还在读取，过了零点也不固定）；连续 3 次才升成需处理 KEY_READER_UNREACHABLE（keyAgentExceptionIssueOf）。
-      // 最后一次读到以前的日子不受影响；读到了、Key 没变就照常算，换了就是 [a, b) 过渡段（上面 keyAgentRoundFor）
+      // 最后一次读到以前的日子不受影响；恢复读取后按当前 Key 重新核算整天
       const readerDown = ownerRegistry.keyAgentDown?.get(rule.id);
       if (readerDown && window.endMs > readerDown.sinceMs) {
         return unavailable(health(readerDown.code, issueText(readerDown.code), { sinceMs: readerDown.sinceMs }), { metadata, token }, false);
       }
       const platform = evidenceMetadata?.platform ?? rule.provider ?? billingProviderOf(upstream);
       const persistedSegments = await repository.listSegments(rule.id);
-      if (!persistedSegments.length) return unavailable(health("UPSTREAM_DATA_UNAVAILABLE", INCOMPLETE_DAY_TEXT), { metadata: evidenceMetadata, token: evidenceToken });
+      const storedSegment = persistedSegments.at(-1);
+      if (!storedSegment) return unavailable(health("UPSTREAM_DATA_UNAVAILABLE", INCOMPLETE_DAY_TEXT), { metadata: evidenceMetadata, token: evidenceToken });
       const catalogueObserved = !upstreamProblem && metadata.groupsAvailable && metadata.groups[token.group]?.ratio != null;
       const currentRatio = catalogueObserved ? metadata.groups[token.group].ratio : null;
-      const ratioObservedAt = Date.now();
-      // 只读计算沿用已记录的分段；分组或倍率的切换由下一次观测记录。上游读不到时也沿用，不按读不到的目录改分段。
-      const reconciliation = !observe || settle || upstreamProblem ? { segments: persistedSegments, currentSegment: persistedSegments[persistedSegments.length - 1], transitioned: false }
-        : await withObservationSourceLock(rule, sourceCredential, () => repository.observeSource(rule.id, {
-          groups: metadata.groupsAvailable ? metadata.groups : {},
-          group: token.group,
-          ratio: currentRatio,
-          tokenName: token.name,
-          detectedAt: ratioObservedAt,
-        }), billingSource);
-      if (reconciliation === STALE_SCOPE) return STALE_SCOPE;
-      let segments = reconciliation.segments;
-      let currentSegment = reconciliation.currentSegment;
+      const currentSegment = { ...storedSegment, group: evidenceToken?.group ?? rule.fixedGroup, ratio: currentRatio,
+        effectiveFrom: reconciliationAccountingStart(rule) ?? 0, effectiveTo: rule.rotationEndMs ?? null, timingSource: hasRotation(rule) ? "key_rotation" : "current_binding" };
+      const segments = [currentSegment];
       // 固定采购的上游用量不计成本（采购费作为固定成本），毛利 = 收入：上游 Key 账单取不全、成本归属未核验、
       // Key 还有没有其他用途、上游分组目录取不到，都只作参考，不挡结账。
       const upstreamSide = (issue) => ({ ...issue, side: "upstream", ...(costBasis === "fixed" ? { reference: true } : {}) });
@@ -3034,34 +2908,45 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           detail: `分组「${token.group}」的倍率暂时读不到`,
         }));
       }
-      if (reconciliation.transitioned) {
-        issues.push({ code: "ROUTE_TRANSITION_DETECTED", scope: "rule", detail: issueText("ROUTE_TRANSITION_DETECTED"), observedAt: Date.now() });
+      const clipped = accountingWindow(rule, window);
+      let costWindow = clipped, uncertainDayCost = false;
+      const dayCostOwners = [];
+      if (clipped && platform === "sub2api" && hasRotation(rule)) {
+        // 日期账单只能整日归给独占的 Key。相同 Key 当天另有归属时，不能把同一份实扣重复记给两个时段。
+        const first = dayStartInTz(dayKeyInTz(clipped.startMs, rule.timezone), rule.timezone);
+        const lastEnd = shiftedDayStartInTz(clipped.endMs - 1, 1, rule.timezone);
+        const expandsStart = clipped.startMs === rule.rotationStartMs && first < clipped.startMs;
+        const expandsEnd = clipped.endMs === rule.rotationEndMs && clipped.endMs < lastEnd;
+        if (expandsStart || expandsEnd) {
+          const whole = { ...clipped, startMs: expandsStart ? first : clipped.startMs, endMs: expandsEnd ? Math.min(lastEnd, window.endMs) : clipped.endMs };
+          const boundaries = new Set([...(expandsStart ? [first] : []), ...(expandsEnd ? [shiftedDayStartInTz(clipped.endMs - 1, 0, rule.timezone)] : [])]);
+          const keyRules = [...ownerRegistry.accountingRules.values()].filter((item) => item.canonicalKey === rule.canonicalKey);
+          for (const startMs of boundaries) {
+            const day = { ...window, startMs, endMs: shiftedDayStartInTz(startMs, 1, rule.timezone) };
+            const periods = keyRules.map((item) => ({ rule: item, active: accountingWindow(item, day) })).filter((item) => item.active)
+              .sort((a, b) => a.active.startMs - b.active.startMs);
+            const exclusive = periods.every((item, index) => item.rule.costCoverage === "complete" && item.rule.channels.length === 1
+              && item.rule.ownStationId === rule.ownStationId && item.rule.ownSource?.namespaceKey === rule.ownSource?.namespaceKey
+              && item.rule.channels[0].channelId === rule.channels[0].channelId && (!index || periods[index - 1].active.endMs <= item.active.startMs));
+            if (!exclusive) {
+              uncertainDayCost = true;
+              issues.push(upstreamSide({ code: "SUB2_KEY_DAY_UNATTRIBUTED", scope: "rule", observedAt: Date.now(),
+                ruleIds: periods.map((item) => item.rule.id), detail: issueText("SUB2_KEY_DAY_UNATTRIBUTED") }));
+            } else if (periods.length > 1) {
+              // 同渠道同日换回原 Key：实扣只能确认到整日，首段记一次，其他段仅展示上游实读。
+              const ownerId = periods[0].rule.id;
+              dayCostOwners.push({ day: dayKeyInTz(startMs, rule.timezone), ruleId: ownerId });
+              if (ownerId !== rule.id) {
+                if (whole.endMs <= day.endMs) chargeKey = false;
+                else whole.startMs = day.endMs;
+              }
+            }
+          }
+          // 自选半日不能因为当日轮换而读入窗口以外的扣费。
+          if (window.startMs <= whole.startMs) costWindow = whole;
+        }
       }
-      // 换 Key 那天的一句提示（§5.4）：这个窗口里有换 Key 开的段（timing_source key_change）就有；
-      // 换 Key 开的段不是估的倍率变化，下面「倍率变化的时间是系统估的」只看 detected 的段，不会带上它
-      if (segments.some((segment) => segment.timingSource === "key_change" && segment.effectiveFrom >= window.startMs && segment.effectiveFrom < window.endMs)) {
-        issues.push({ code: "KEY_CHANGED", scope: "rule", detail: issueText("KEY_CHANGED"), observedAt: Date.now() });
-      }
-      const unconfirmedSegments = segments.filter((segment) => segment.timingSource === "detected");
-      if (unconfirmedSegments.length) {
-        issues.push({
-          code: "SEGMENT_TIMING_UNCONFIRMED",
-          scope: "segment",
-          detail: issueText("SEGMENT_TIMING_UNCONFIRMED"),
-          observedAt: Date.now(),
-        });
-      }
-      // today / 近 7 天结束于当前时刻：刚建规则、刚切段或刚过零点时，最新一段还不满一个完整秒，秒级统计无法无重叠地核算。
-      // 这段尾巴会随时间变长，本轮整条规则待获取，不能只核算旧分段却把整窗标为已确认；切段通知若因此没发出，下一轮会以分段切换时间待确认补报。
-      // 窗口与规则任何分段都不相交（如查规则创建之前的时段）时照常核算为 0，不算待获取：那种情况不会随时间自行恢复。
-      const intersecting = segments
-        .map((segment) => ({ segment, segmentWindow: intersectSegment(window, segment) }))
-        .filter(({ segmentWindow }) => segmentWindow);
-      // 按 Key 整体取数的关联确认即生效：窗口裁到核算起点（Sub2API 起点当天按全天），整个窗口都在起点之前时金额为 0。
-      // 修改关联后的过渡期，修改之前的未结账时段也按当前配置计算，结果带 scope.recalculated 标记。
-      const clipped = isScopedBillingPolicy(rule.billingPolicy) ? accountingWindow(rule, window, platform) : window;
-      const clippedUpstream = isScopedBillingPolicy(rule.billingPolicy) ? accountingUpstreamWindow(rule, window, platform) : window;
-      let applicable = isScopedBillingPolicy(rule.billingPolicy) ? (clipped ? [{ segment: currentSegment, segmentWindow: clipped, upstreamWindow: clippedUpstream }] : []) : intersecting;
+      let applicable = clipped ? [{ segment: currentSegment, segmentWindow: clipped, upstreamWindow: costWindow }] : [];
       if (partialGapCandidate) {
         // 把每段窗口按天切开，去掉碰到关着那一段（或换 Key 冲突期）的天，剩下连着的天并成一段（同一段的几个部分用「段号~序号」区分，快照键不撞）
         const stationPeriods = upstreamStation(own.id)?.consumeLogOffPeriods ?? own.consumeLogOffPeriods;
@@ -3103,7 +2988,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           : { code: "SALES_CHANNEL_STATE_UNKNOWN", scope: "channels", detail: "渠道状态暂时读不到", observedAt: Date.now() });
       }
       const channelById = new Map((catalogue || []).map((channel) => [Number(channel.id), channel]));
-      const states = rule.channels.map((channel) => {
+      const states = financialRule.channels.map((channel) => {
         const found = channelById.get(channel.channelId);
         const state = catalogue ? (found ? channelState(found.status) : "missing") : "unknown";
         return { ...channel, state, stateObservedAt: Date.now() };
@@ -3131,24 +3016,25 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // （downstreamResult.staleFromIdleSkip 在 foldSplitSegments/下面的对象展开里会丢，这里单独记一份）
       const staleFromIdleSkip = [];
       const keyParts = []; // 每段上游取到的每把 Key 的扣费（每把 Key 分开记账用，下面 upstreamKeys）
+      // 结账须使用当天结束满等待期后的读取；重结须使用登记请求之后的读取。
+      // 这个下限跨轮不变，预算用完后可以接着读，不会每一轮把已完成的窗口作废。
+      const keyLogFreshAfterMs = Math.max(resettleRequestedAt || 0, settle ? window.endMs + RECONCILIATION_SETTLE_DELAY_MS : 0);
       const segmentResults = foldSplitSegments(await mapWithConcurrency(applicable, 6, async ({ segment, segmentWindow, upstreamWindow: upstreamOwnWindow }) => {
-        // 上游一侧自己的窗口（Sub2API 当天换绑的那天比本站一侧长，见 accountingUpstreamWindow）
+        // 收入和成本采用同一个自然日窗口。
         const upstreamWindow = upstreamOwnWindow || segmentWindow;
         const [upstreamResult, downstreamResult] = await Promise.all([
           // 上游读不到（只有固定成本会走到这里）：不取上游，问题已经在上面记了一次
-          upstreamProblem ? Promise.resolve({ error: upstreamProblem, skipped: true })
+          (upstreamProblem || uncertainDayCost) ? Promise.resolve({ error: upstreamProblem || true, skipped: true })
             // 结账照样可以记下上游的账单能力（Sub2API 用已结束那天的正消费核验，能力按上游账号记，不是按天写的东西）
-            : (isScopedBillingPolicy(rule.billingPolicy)
-              ? upstreamWindowForDayKeys(rule, upstream, metadata, token, upstreamWindow, { readOnly: !observe, statTimeoutMs })
-              : upstreamWindowForLegacyBinding(rule, upstream, metadata, token, segment, upstreamWindow, { readOnly: !observe, statTimeoutMs })).catch((error) => ({ error })),
+            : upstreamWindowFor(upstream, metadata, token, upstreamWindow, { readOnly: !observe, statTimeoutMs, freshAfterMs: keyLogFreshAfterMs, rule, registry: ownerRegistry }).catch((error) => ({ error })),
           (ownAvailable && consumeLogIssue ? Promise.resolve({ error: codedError(consumeLogIssue.code, consumeLogIssue.detail), consumeLog: true })
             : ownAvailable
-            ? ownRevenue(own, rule, segmentWindow, { loadStatus: loadOwnStatus, registry: ownerRegistry, reuse: reuseOwnRevenue, settle, viaBuckets: !force && !liveRevenue })
+            ? ownRevenue(own, financialRule, segmentWindow, { loadStatus: loadOwnStatus, registry: ownerRegistry, reuse: reuseOwnRevenue, settle, viaBuckets: !force && !liveRevenue })
             : Promise.resolve({ error: codedError("OWN_BILLING_UNAVAILABLE", issueText("OWN_BILLING_UNAVAILABLE")) }))
             .catch((error) => ({ error })),
         ]);
         if (downstreamResult.staleFromIdleSkip) staleFromIdleSkip.push(true);
-        if (!upstreamResult.error) keyParts.push({ stats: upstreamResult.keyStats ?? null, standardUsd: upstreamResult.standardCostUsd ?? null, state: upstreamResult.state, amountUsd: upstreamResult.amountUsd, keysLost: upstreamResult.keysLost === true });
+        if (!upstreamResult.error) keyParts.push({ standardUsd: upstreamResult.standardCostUsd ?? null, state: upstreamResult.state, amountUsd: upstreamResult.amountUsd });
         const segmentIssues = issues.filter((issue) => CALCULATION_BLOCKERS.has(issue.code));
         const sides = [upstreamResult, downstreamResult].filter((side) => !side.error);
         // 只有上游一侧的窗口或时区对不上时算上游侧问题；本站一侧对不上始终阻断。
@@ -3173,7 +3059,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           // Key 账单报错：可能换了 Key 或身份变了，下一轮全部重读（P1b 的异常之一）
           staleMetadata.add(rule.upstreamStationId);
         }
-        if (upstreamResult.emptySecondWindow || downstreamResult.emptySecondWindow) {
+        if (upstreamResult.emptySecondWindow || upstreamResult.state === "pending" || downstreamResult.emptySecondWindow) {
           const issue = { code: "PENDING", scope: "segment", detail: issueText("PENDING"), observedAt: Date.now() };
           segmentIssues.push(downstreamResult.emptySecondWindow ? issue : upstreamSide(issue));
         }
@@ -3188,20 +3074,18 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const upstreamUnavailable = upstreamResult.error || upstreamResult.emptySecondWindow || upstreamResult.state !== "complete";
         const downstreamUnavailable = downstreamResult.error || downstreamResult.emptySecondWindow || downstreamResult.state !== "complete";
         const upstreamUsd = upstreamUnavailable ? null : upstreamResult.amountUsd;
-        if (!upstreamResult.error && upstreamResult.state !== "complete" && !upstreamResult.emptySecondWindow) {
+        if (!upstreamResult.error && upstreamResult.state !== "complete" && upstreamResult.state !== "pending" && !upstreamResult.emptySecondWindow) {
           segmentIssues.push(upstreamSide({ code: "UPSTREAM_CAPABILITY_UNVERIFIED", scope: "upstream", detail: issueText("UPSTREAM_CAPABILITY_UNVERIFIED"), observedAt: Date.now() }));
         }
         const downstreamUsd = downstreamUnavailable ? null : downstreamResult.quotaUnits / downstreamResult.quotaPerUnit;
-        // 这把 Key 这天全算在后绑的别的渠道上（一把 Key 一天只算在一个渠道上）：成本是 0 不是账单没到，也不是换了 Key
-        const keyLost = upstreamResult.keysLost === true;
-        if (!upstreamUnavailable && !downstreamUnavailable && upstreamUsd <= 0 && downstreamUsd > 0 && !keyLost) {
+        if (!upstreamUnavailable && !downstreamUnavailable && upstreamUsd <= 0 && downstreamUsd > 0) {
           // 今天（实时）照读到的数算、不加提醒（上游账单晚到几分钟很常见；满 1 小时才提示「可能换了 Key」，见下面 CHANNEL_KEY_IDLE_TODAY）；
           // 过去的天、别的窗口照旧：这是「用量还没到」的读取类问题，不算毛利
           if (window.preset !== "today") segmentIssues.push(upstreamSide({ code: "UPSTREAM_EMPTY_WITH_SALES", scope: "segment", detail: issueText("UPSTREAM_EMPTY_WITH_SALES"), observedAt: Date.now() }));
           // 渠道有收入而 Key 用量为 0：多半是换了 Key，下一轮全部重读（P1b 的异常之一）
           staleMetadata.add(rule.upstreamStationId);
         }
-        if (isCompletedBillingWindow(window) && !downstreamUnavailable && downstreamUsd > 0 && (upstreamUnavailable || upstreamUsd === 0) && !keyLost) {
+        if (isCompletedBillingWindow(window) && !downstreamUnavailable && downstreamUsd > 0 && (upstreamUnavailable || upstreamUsd === 0)) {
           segmentIssues.push(upstreamSide({ code: "WAITING_FOR_BILL", scope: "upstream", detail: issueText("WAITING_FOR_BILL"), observedAt: Date.now() }));
         }
         const segmentHealth = healthWithIssues(segmentIssues);
@@ -3216,7 +3100,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           } : {
             state: "complete", quotaUnits: upstreamResult.quotaUnits, quotaPerUnit: upstreamResult.quotaPerUnit,
             amountUsd: upstreamUsd, knownAmountUsd: upstreamUsd, successfulCount: 1, expectedCount: 1,
-            observedAt: upstreamResult.latestLogAtMs || Date.now(), window: upstreamResult.window || upstreamWindow,
+            observedAt: upstreamResult.observedAt ?? null, window: upstreamResult.window || upstreamWindow,
             requestedWindow: upstreamWindow, billingTimezone: upstreamResult.billingTimezone,
           },
           downstream: downstreamResult.error ? {
@@ -3240,7 +3124,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
             expectedCount: downstreamResult.expectedCount,
             billingSource: downstreamResult.billingSource,
             calculationVersion: downstreamResult.calculationVersion,
-            observedAt: Date.now(), window: downstreamResult.window || segmentWindow, requestedWindow: segmentWindow, billingTimezone: downstreamResult.billingTimezone,
+            observedAt: downstreamResult.dataThroughMs ?? downstreamResult.observedAt ?? null, window: downstreamResult.window || segmentWindow, requestedWindow: segmentWindow, billingTimezone: downstreamResult.billingTimezone,
             channels: downstreamResult.channels,
           },
           calculation: calculationFromAmounts(costBasis === "fixed" ? 0 : upstreamUsd, downstreamUsd, segmentIssues),
@@ -3250,7 +3134,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       for (const segment of segmentResults) issues.push(...segment.health.issues);
       const countedCost = costOwner.state !== "unknown" && costOwner.ownerId === rule.id;
       for (const segment of segmentResults) {
-        segment.upstream.countedAmountUsd = countedCost ? segment.upstream.knownAmountUsd : null;
+        segment.upstream.countedAmountUsd = countedCost ? (chargeKey ? segment.upstream.knownAmountUsd : 0) : null;
+        segment.calculation = calculationFromAmounts(costBasis === "fixed" || !chargeKey ? 0 : segment.upstream.amountUsd, segment.downstream.amountUsd, segment.health.issues);
         segment.upstream.ownershipState = costOwner.state;
         segment.upstream.duplicateOfRuleId = costOwner.state === "duplicate" && costOwner.ownerId !== rule.id ? costOwner.ownerId : null;
       }
@@ -3282,12 +3167,10 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 只看今天、用今天已经读到的收入和 Key 用量，不另读：没装读取服务、不是固定成本、今天渠道有收入、绑的 Key 今天上游成本是 0。
       // 上游账单可能晚到几分钟，所以要这个情况连着满 1 小时才提示（计时存库，重启不清零；跨天、换了 Key 重新计时）；Key 有了用量、收入没了、
       // 解绑再绑（规则换了），下一次实时读自己消失
-      // 这把 Key 这天全算在后绑的别的渠道上（一把 Key 一天只算在一个渠道上）：成本是 0 不是没用量，不判 CHANNEL_KEY_NO_USAGE / IDLE_TODAY
-      const keysLost = keyParts.some((part) => part.keysLost);
       if (window.preset === "today" && !settle && !probe) {
         // 「最近 1 小时有收入」：记下今天的收入什么时候变多（每日利润页分组用），用的是这次本来就读到的数
         if (completeDownstream) noteTodayIncome((rt._saleSeen ||= new Map()), rule.id, dayKeyInTz(Date.now(), rule.timezone), downstreamUsd);
-        const idleNow = costBasis !== "fixed" && completeDownstream && downstreamUsd > 0 && completeUpstream && upstreamUsd === 0 && !keyAgentConfigOf(own) && !keysLost;
+        const idleNow = costBasis !== "fixed" && completeDownstream && downstreamUsd > 0 && completeUpstream && upstreamUsd === 0 && !keyAgentConfigOf(own);
         const dayKey = dayKeyInTz(Date.now(), rule.timezone);
         // 计时存库（rule.keyIdle，重启不清零），内存里的 rt._keyIdleSince 是读库之后的第一手：同一轮几次读、库里的旧值（规则列表有短缓存）不能把刚清掉的又带回来。
         // 只在开始（含跨天、换了 Key 重新计时）和清除时写库，平时每轮只比较
@@ -3313,7 +3196,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const sideWindow = (side) => {
         if (segmentResults.length !== 1) return window;
         const [segment] = segmentResults;
-        return isScopedBillingPolicy(rule.billingPolicy) && sameReconciliationWindow(segment[side].window, segment.window, { timezone: false }) ? window : segment[side].window;
+        return isScopedBillingPolicy(rule.billingPolicy) && sameReconciliationWindow(segment[side].window, segment[side].requestedWindow ?? segment.window, { timezone: false }) ? window : segment[side].window;
       };
       const result = {
         rule: { ...rule, tokenName: evidenceToken?.name ?? rule.tokenName, fixedGroup: currentSegment.group }, window,
@@ -3322,7 +3205,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           // 解除当天只算到解除那一刻（New API）；C④ 在计算明细写「统计到」
           accountedToMs: clipped && clipped.endMs < window.endMs ? clipped.endMs : null,
           // 上游一侧比本站一侧长（Sub2API 当天换绑）：明细写「这个上游只能按整天读账单，上游成本是这把 Key 全天的」
-          upstreamWholeDay: !!(clipped && clippedUpstream && clippedUpstream.startMs < clipped.startMs), notEffective: !applicable.length && isScopedBillingPolicy(rule.billingPolicy) },
+          upstreamWholeDay: !!clipped && !!costWindow && (clipped.startMs !== costWindow.startMs || clipped.endMs !== costWindow.endMs), notEffective: !applicable.length && isScopedBillingPolicy(rule.billingPolicy) },
         amountBasis: { id: "channel-billing-usd-v3", currency: "USD", billingSource: RECONCILIATION_BILLING_SOURCE,
           calculationVersion: RECONCILIATION_CALCULATION_VERSION, conversion: platform === "sub2api" ? "provider_cost_usd" : "quota_per_unit" },
         // 固定采购的成本不取自上游账单，只要本站一侧证明了时区和日界线。
@@ -3342,7 +3225,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           quotaPerUnit: segmentResults[0]?.upstream?.quotaPerUnit ?? null,
           amountUsd: upstreamUsd,
           knownAmountUsd: knownUpstreamUsd,
-          countedAmountUsd: countedCost ? knownUpstreamUsd : null,
+          countedAmountUsd: countedCost ? (chargeKey ? knownUpstreamUsd : 0) : null,
           successfulCount: successfulUpstream.length,
           expectedCount: segmentResults.length,
           observedAt: Date.now(), window: sideWindow("upstream"),
@@ -3368,19 +3251,43 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           billingTimezone: commonBillingTimezone(window, segmentResults.map((segment) => segment.downstream)),
           channels: allChannels,
         },
-        calculation: calculationFromAmounts(costBasis === "fixed" ? 0 : upstreamUsd, downstreamUsd, issues),
+        calculation: calculationFromAmounts(costBasis === "fixed" || !chargeKey ? 0 : upstreamUsd, downstreamUsd, issues),
         costBasis,
+        accounting: {
+          policy: ACCOUNTING_POLICY, basis: accountingBasis(rule, window), ruleId: rule.id, scopeVersion: rule.scopeVersion,
+          keyVerification: rule.keyVerification ?? null,
+          includedInProfit, purchaseStationId: rule.upstreamStationId,
+          ...(correctedPurchaseRevision == null ? {} : { correctedPurchaseRevision }),
+          binding: reconciliationRuleEvidence(rule, evidenceMetadata ? {
+            provider: platform, baseUrl: onboardingBaseUrl(upstream.baseUrl), accountId: String(evidenceMetadata.accountId ?? evidenceMetadata.userId),
+          } : null),
+          window: { startMs: window.startMs, endMs: window.endMs, timezone: window.timezone },
+          income: { source: "own_channel_billing", stationId: rule.ownStationId,
+            ...(clipped && hasRotation(rule) ? { window: { startMs: clipped.startMs, endMs: clipped.endMs } } : {}),
+            channelIds: financialRule.channels.map((channel) => channel.channelId), amountUsd: downstreamUsd,
+            channels: allChannels.map((channel) => ({ channelId: channel.channelId, amountUsd: channel.amountUsd, quotaUnits: channel.quotaUnits })),
+            grossAmountUsd: downstreamUsd == null ? null : downstreamUsd + segmentResults.reduce((sum, item) => sum + (item.downstream.adminUsageAmountUsd ?? 0), 0),
+            adminUsageAmountUsd: segmentResults.reduce((sum, item) => sum + (item.downstream.adminUsageAmountUsd ?? 0), 0),
+            observedAt: segmentResults.length ? Math.min(...segmentResults.map((item) => item.downstream.observedAt ?? 0)) || null : null, complete: completeDownstream },
+          cost: { source: costBasis === "fixed" ? "fixed_cost_separate" : platform === "sub2api" ? "sub2api_key_billing" : "newapi_key_billing",
+            stationId: rule.upstreamStationId, canonicalKey: rule.canonicalKey, tokenId: rule.tokenId,
+            ...(dayCostOwners.length ? { dayCostOwners } : {}),
+            ...(costWindow && hasRotation(rule) ? { window: { startMs: costWindow.startMs, endMs: costWindow.endMs } } : {}),
+            lookup: platform === "sub2api" ? "api_key_id_stats" : needsKeyIdBilling(rule, evidenceToken, rule.canonicalKey) ? "token_id_logs" : "token_name_stat",
+            quotaUnits: platform === "newapi" ? upstreamUnits : null, quotaPerUnit: evidenceMetadata?.quotaPerUnit ?? null,
+            amountUsd: costBasis === "fixed" ? 0 : upstreamUsd, chargedAmountUsd: costBasis === "fixed" || !chargeKey ? 0 : upstreamUsd, costRuleId: !chargeKey && dayCostOwners.length ? dayCostOwners[0].ruleId : scope?.costRuleId ?? rule.id, observedAt: segmentResults.length ? Math.min(...segmentResults.map((item) => item.upstream.observedAt ?? 0)) || null : null, complete: completeUpstream },
+        },
         health: resultHealth, generatedAt: new Date().toISOString(),
       };
       // 减压 PR：这一轮有分段的渠道收入是沿用的（没人看、放慢）——记在 result 上（不可枚举，不进序列化、不进快照、不进账本），
       // 调用方据此不把这份结果放进 resultCache；页面来看时才会照旧现读，不会拿到沿用的数（总指挥 10-26 定）
       if (staleFromIdleSkip.length) Object.defineProperty(result, "staleFromIdleSkip", { value: true, enumerable: false, configurable: true });
       // 这个窗口里每把 Key 的扣费、倍率、原价用量（不可枚举：不进序列化、不进快照；结账写进 reconciliation_ledger_keys，今天的页面现读用）
-      Object.defineProperty(result, "upstreamKeys", { value: completeUpstream ? upstreamKeysOf({ rule, keyParts, metadata, platform, costBasis, currentRatio, ownTokenName: evidenceToken?.name ?? rule.tokenName, totalUsd: upstreamUsd }) : [], enumerable: false, configurable: true });
+      Object.defineProperty(result, "upstreamKeys", { value: completeUpstream ? upstreamKeysOf({ rule, keyParts, platform, costBasis, currentRatio, ownTokenName: evidenceToken?.name ?? rule.tokenName, totalUsd: upstreamUsd }).map((key) => chargeKey ? key : { ...key, costUsd: 0, ...(dayCostOwners.length ? { rawUsd: 0 } : {}) }) : [], enumerable: false, configurable: true });
       // 兜底（手动选 Key 的站点，没装读取服务）：这天有收入，可选的 Key 这一天一点用量都没有——多半是在 New API 里换了 Key、控制台还没改。
       // 这天先不固定，记成要人处理的 CHANNEL_KEY_NO_USAGE（按钮「选 Key」打开那一行的下拉框）；用户改了 Key，被挡住的几天按新 Key 重新算（changeRuleKeyManual）。
       // 只在结账（要固定的整天）时判；今天、固定成本的上游、收入是 0 的天不判
-      if (settle && billDayOf(window) && !probe && costBasis !== "fixed" && completeDownstream && downstreamUsd > 0 && completeUpstream && upstreamUsd === 0 && !keyAgentConfigOf(own) && !keysLost) {
+      if (settle && billDayOf(window) && !probe && costBasis !== "fixed" && completeDownstream && downstreamUsd > 0 && completeUpstream && upstreamUsd === 0 && !keyAgentConfigOf(own)) {
         return unavailable(health("CHANNEL_KEY_NO_USAGE", issueText("CHANNEL_KEY_NO_USAGE"), { channelId: rule.channels?.[0]?.channelId ?? null }), { metadata, token }, false);
       }
       const scopeFingerprint = reconciliationScopeFingerprint(rule, segments);
@@ -3398,7 +3305,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       }
       if (!observe) return result;
       return (await persistResult(rule, result, origin, evidenceMetadata, evidenceToken, {
-        scopeFingerprint, billingFingerprint, sourceCredential, generation, billingSource, financialSnapshot, resettle, resettleRequestedAt, confirmShrink, confirmedAfter, autoConfirm, settle, trigger,
+        scopeFingerprint, billingFingerprint, sourceCredential, generation, billingSource, financialSnapshot, resettle, resettleRequestedAt, confirmShrink, confirmedAfter, settle, trigger,
       })) ? (settle ? withResettleBlocker(await bookedResult(rule, result), result) : result) : STALE_SCOPE;
     };
     // 口径在查询期间变化时，在共享的 in-flight 任务内重跑，加入等待的调用方也只会拿到最新口径的结果。
@@ -3530,7 +3437,6 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 补以前的日子：那天有账本行，计法和汇率取账本里结账那天记的（页面上线前读的就是它，数不跳；一个上游一天只记一次，任一绑定那天是按用量的就记 usage，#126 M3）；
   // 没有账本行的，用补数那一刻上游现在的计法和汇率，写了就不再变。
   let fixedCostFilledThrough = null;
-  const dayBasisOfStation = (station) => (station.includeInProfit === false || station.monitorEnabled === false ? "excluded" : costBasisOf(station));
   async function settleFixedCostDays(now) {
     const tz = businessTimeZone();
     const lastDay = shiftDayLabel(dayKeyInTz(now, tz), -1);
@@ -3540,7 +3446,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (!stations.length) { fixedCostFilledThrough = lastDay; return; }
     let deferred = false; // 昨天的账还没结的上游这一轮先不写昨天，下一轮再写（零点写昨天时账还没结，不能一律走「没有账本行」）
     let earliest = null; // 没写过的上游才要：账本最早的一天（用到才读，每天最多一次）
-    const allRules = await repository.listRules({ includeArchived: true });
+    const allRules = (await repository.listRules({ includeArchived: true }));
     for (const station of stations) {
       const last = await repository.latestFixedCostDay(station.id);
       let from;
@@ -3562,7 +3468,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 没有账本行的日子沿用这个上游在这天以前离它最近的那条账本行的计法；这天以前一条都没有的才用现在的计法（和上线前页面显示的一样）
       let carry = null;
       if (last) { const [row] = await repository.listFixedCostDays([station.id], last, last); carry = row && ["fixed", "usage"].includes(row.basis) ? row.basis : null; }
-      const nowBasis = dayBasisOfStation(station), rate = rateSnapshotOf(station), purchases = purchasesOf(station), rows = [];
+      const nowBasis = costBasisOf(station), rate = rateSnapshotOf(station), purchases = purchasesOf(station), rows = [];
       const hasLiveRule = allRules.some((rule) => String(rule.upstreamStationId) === String(station.id) && rule.enabled && !rule.archivedAt);
       // 那一天这个上游有没有在跑的绑定：那一天落在某条绑定的 [核算起点, 归档时刻) 里（没归档的要还开着）
       const mineRules = allRules.filter((rule) => String(rule.upstreamStationId) === String(station.id));
@@ -3570,14 +3476,15 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const dayStart = dayStartInTz(day, tz), dayEnd = shiftedDayStartInTz(dayStart, 1, tz);
         return mineRules.some((rule) => {
           const start = reconciliationAccountingStart(rule) ?? Date.parse(rule.createdAt);
-          const end = rule.archivedAtMs ?? (rule.enabled ? Infinity : null);
+          const end = rule.rotationEndMs ?? rule.archivedAtMs ?? (rule.enabled ? Infinity : null);
           return Number.isFinite(start) && start < dayEnd && end != null && end > dayStart;
         });
       };
       for (let day = from; day <= lastDay; day = shiftDayLabel(day, 1)) {
         const fact = dayFact.get(day);
         // 上游现在不算进利润（关了「算进利润」、没在监控）：每一天都记 excluded、0 元
-        if (nowBasis === "excluded") { rows.push({ stationId: station.id, billDate: day, basis: "excluded", costCny: 0, costRate: null, note: null }); continue; }
+        const included = fact?.includedInProfit ?? profitInclusionOn(station, day, tz, dayKeyInTz(now, tz));
+        if (included === false || station.monitorEnabled === false) { rows.push({ stationId: station.id, billDate: day, basis: "excluded", costCny: 0, costRate: null, note: null }); continue; }
         if (createdDay && day < createdDay && !fact) { rows.push({ stationId: station.id, billDate: day, basis: "excluded", costCny: 0, costRate: null, note: null }); continue; }
         if (fact?.costBasis) carry = fact.costBasis === "fixed" ? "fixed" : "usage";
         // 昨天：有账本行按账本；没有账本行但还有在跑的绑定（账多半还没结）这一轮先不写，往后的日子也先不写；没有绑定的按现在的设置
@@ -3598,53 +3505,23 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 一条绑定一天的应付成本（V1-b）：桶（整站日志，只读、不发请求）、这一天各段的上游分组倍率、价目表（每小时一次的缓存）、
   // 上游的额度换算；算不出的情况给原因码（lib/expected-cost-day.js）。顺手把桶里的「管理员自用」和 R1 扣的数比一比打一行 debug（V1 只对账，不替换 R1）。
   // 出任何错都不挡结账：那一天应付成本写「—」加 MODEL_PRICE_UNREADABLE / EXPECTED_COST_LAGGING 这类原因
-  // 应付成本按段算（K 和 V1-b 碰在一起的那一处）：按 Key 整体取数的绑定，结账结果里只有一段（最新那段），但换 Key（或倍率变化）会把这一天切成几段，
-  // 每段有自己的分组和倍率；渠道的小时桶是整条绑定的，所以不能整天套最新那段的倍率。这里把这一天按库里存的段切开，每段用自己的倍率；
-  // 相邻两段分组、倍率都一样的合成一段（只是换了一把同分组的 Key，不挡）；段的边界不在整点而两边倍率又不一样，expectedCostForDay 记 PARTIAL_HOUR_UNSUPPORTED，
-  // 和 C3 当天换绑 / 停止算利润那天同一条规矩（收费记录按整点记，切不开）。切的范围就是结账结果的窗口（C3 那天只有一部分时间在算）。读不到库里的段就沿用结账结果里的
-  async function keyAwareExpectedSegments(rule, resultSegments) {
-    if (!isScopedBillingPolicy(rule.billingPolicy) || !resultSegments.length) return resultSegments;
-    const persisted = await repository.listSegments(rule.id).catch(() => null);
-    if (!persisted || persisted.length < 2) return resultSegments;
-    const from = Math.min(...resultSegments.map((segment) => segment.startMs)), to = Math.max(...resultSegments.map((segment) => segment.endMs));
-    const fallback = resultSegments.at(-1);
-    const sorted = [...persisted].sort((a, b) => a.effectiveFrom - b.effectiveFrom);
-    const pieces = [];
-    sorted.forEach((segment, index) => {
-      const startMs = index === 0 ? from : Math.max(from, segment.effectiveFrom);
-      const endMs = Math.min(to, segment.effectiveTo ?? Infinity);
-      if (!(startMs < endMs)) return;
-      const piece = { startMs, endMs, ratio: segment.ratio ?? fallback.ratio, group: segment.group ?? fallback.group };
-      // 换 Key 的过渡段 [a, b)：渠道那段时间到底在用旧 Key 还是新 Key 分不清，里面按旧 Key 的倍率切。新旧倍率不一样就算不准（会出一个假的「对不上」），
-      // 这一天应付成本给 KEY_CHANGE_RATIO_DIFFERS 不比差额；倍率一样（最常见）照常算（审核 #133 第 4 轮 M1，总指挥 10-27 定）
-      const next = sorted[index + 1];
-      if (segment.timingSource === "key_change_window" && next && (next.ratio ?? fallback.ratio) !== piece.ratio) {
-        pieces.push({ ...piece, keyChangeAmbiguous: true, keyChangeAtMs: segment.effectiveTo ?? segment.effectiveFrom, keyChangeBetween: [segment.effectiveFrom, segment.effectiveTo ?? segment.effectiveFrom] });
-        return;
-      }
-      const last = pieces.at(-1);
-      // 相邻两段倍率一样就合成一段（同倍率不同分组在半点也不挡：数是能算的；分组是 auto 的，expectedCostForDay 按分组另挡）
-      if (last && !last.keyChangeAmbiguous && last.endMs === startMs && last.ratio === piece.ratio && last.group !== "auto" && piece.group !== "auto") last.endMs = endMs; else pieces.push(piece);
-    });
-    return pieces.length ? pieces : resultSegments;
-  }
-
+  // 应付成本只使用本次核心核算的渠道集合、分组和倍率，不重读旧操作分段。
   async function expectedCostForSettlement(rule, result, token) {
     const window = result.window;
-    // 这天这个渠道的收入记在后绑的那条上：这条不算应付成本（不然同一个渠道同一天算两遍）
-    const dayPieces = splitWindowByDays(window);
-    if (dayPieces.length && (await revenueLostDays(rule, dayPieces)).size >= dayPieces.length) {
-      return { usd: null, reason: "REVENUE_ON_LATER_BINDING", tokens: null, detail: { usd: null, reason: "REVENUE_ON_LATER_BINDING", tokens: null, byModel: [], missingPriceModels: [] } };
-    }
     // 「算应付成本」关着：不读桶、不读价目表，直接记原因（关着那几天固定的，以后打开也不补算，用语规范 §8.3）
     if (rt.store?.settings?.expectedCost === false) return { usd: null, reason: "EXPECTED_COST_DISABLED", tokens: null, detail: { usd: null, reason: "EXPECTED_COST_DISABLED", tokens: null, byModel: [], missingPriceModels: [], segments: [], byChannel: [], pricingReadAt: null, quotaPerUnit: null } };
     const upstream = upstreamStation(rule.upstreamStationId), own = upstreamStation(rule.ownStationId);
     const store = ownLogStore || rt._ownLogStore;
-    const channelIds = (rule.channels || []).map((channel) => channel.channelId);
+    const scope = rule.accountingScope;
+    if (scope && scope.costRuleId !== rule.id) return { usd: 0, reason: null, tokens: 0,
+      detail: { usd: 0, reason: null, tokens: 0, byModel: [], byChannel: [], costRuleId: scope.costRuleId } };
+    const channelIds = scope ? scope.costChannels.filter((channel) => channel.archivedAtMs == null
+      || dayKeyInTz(channel.archivedAtMs, rule.timezone) >= billDayOf(window)).map((channel) => channel.channelId)
+      : rule.channels.map((channel) => channel.channelId);
     const keyShared = rule.costCoverage !== "complete"; // 这把 Key 别处也在用（或者没答）：上游扣的钱分不出来
     const groupAuto = !!token && (token.group === "auto" || !!token.crossGroupRetry);
-    const segments = await keyAwareExpectedSegments(rule, (result.segments || []).map((segment) => ({ startMs: segment.window?.startMs ?? window.startMs, endMs: segment.window?.endMs ?? window.endMs,
-      ratio: segment.upstream?.ratio ?? segment.ratio ?? result.upstream?.ratio ?? null, group: segment.upstream?.group ?? segment.group ?? result.upstream?.group ?? null })));
+    const segments = (result.segments || []).map((segment) => ({ startMs: segment.window?.startMs ?? window.startMs, endMs: segment.window?.endMs ?? window.endMs,
+      ratio: segment.upstream?.ratio ?? segment.ratio ?? null, group: segment.upstream?.group ?? segment.group ?? result.upstream?.group ?? null }));
     const quotaPerUnit = result.upstream?.quotaPerUnit ?? null;
     let buckets = [], coveredFromMs = null, coveredToMs = null, disabledFromMs = null, disabledToMs = null, pricing = null, pricingError = null;
     try {
@@ -3658,14 +3535,15 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     const expected = expectedCostForDay({ window, buckets, channelIds, segments: segments.length ? segments : [{ startMs: window.startMs, endMs: window.endMs, ratio: result.upstream?.ratio ?? null, group: result.upstream?.group ?? null }],
       pricing, pricingError, quotaPerUnit, flags: { off: rt.store?.settings?.expectedCost === false, platform: upstream?.type ?? null, keyShared, groupAuto, coveredFromMs, coveredToMs, disabledFromMs, disabledToMs } });
     // 对账：桶里这些渠道这一天的管理员自用额度（R1 的规矩）和 R1 实际扣的比一比（只打日志，不改数；跑一两周一致了再让 R1 用桶）
-    if (coveredToMs != null && coveredToMs >= window.endMs && result.downstream?.adminUsageQuotaUnits != null) {
+    if (coveredToMs != null && coveredToMs >= window.endMs && result.downstream?.adminUsageQuotaUnits != null
+      && channelIds.every((id) => result.downstream.channels?.some((channel) => channel.channelId === id))) {
       const wanted = new Set(channelIds.map(Number));
       const bucketAdmin = buckets.filter((bucket) => wanted.has(Number(bucket.channelId)) && bucket.slotMs >= window.startMs && bucket.slotMs < window.endMs)
         .reduce((sum, bucket) => sum + Number(bucket.adminQuota || 0) + Number(bucket.testQuota || 0), 0);
       if (bucketAdmin !== Number(result.downstream.adminUsageQuotaUnits)) console.debug(`应付成本对账：绑定 ${rule.id} ${billDayOf(window)} 桶里管理员自用 ${bucketAdmin} 额度，R1 扣了 ${result.downstream.adminUsageQuotaUnits}`);
     }
     return { usd: expected.usd, reason: expected.reason, tokens: expected.tokens,
-      detail: { usd: expected.usd, reason: expected.reason, tokens: expected.tokens, ...(expected.keyChange ? { keyChange: expected.keyChange } : {}), byModel: expected.byModel, missingPriceModels: expected.missingPriceModels, segments: expected.segments, byChannel: expected.byChannel,
+      detail: { usd: expected.usd, reason: expected.reason, tokens: expected.tokens, modelBaseCostVersion: 2, ...(expected.keyChange ? { keyChange: expected.keyChange } : {}), byModel: expected.byModel, missingPriceModels: expected.missingPriceModels, segments: expected.segments, byChannel: expected.byChannel,
         pricingReadAt: pricing?.readAt ?? null, quotaPerUnit } };
   }
 
@@ -3677,7 +3555,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     const cursor = await store?.getCursor(own.id);
     if (!cursor) return 0;
     // 解除以后才固定的那天（低-1，审核 R2 #125）：listRules 默认不带已解除的绑定，补不到；带上 includeArchived 才找得到
-    const rules = (await repository.listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === own.id);
+    const rules = currentAccountingRules(await repository.listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === own.id);
     const since = dayKeyInTz(now - INGEST.KEEP_DAYS * DAY_MS, businessTimeZone());
     const lagging = await repository.listLedgerDaysByReason(rules.map((rule) => rule.id), since, "EXPECTED_COST_LAGGING");
     let filled = 0;
@@ -3690,7 +3568,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const window = { preset: "custom", startMs, endMs, timezone: rule.timezone };
       const entry = await repository.latestLedgerEntry(ruleId, window);
       const saved = entry?.detail?.result;
-      if (!saved || entry.expectedCostUsd != null || entry.gapReason !== "EXPECTED_COST_LAGGING") continue;
+      if (!saved || !matchesAccountingBasis(rule, entry.accountingBasis, window) || entry.expectedCostUsd != null || entry.gapReason !== "EXPECTED_COST_LAGGING") continue;
       const expected = await expectedCostForSettlement(rule, { window, segments: saved.segments || [], upstream: saved.upstream, downstream: saved.downstream }, null);
       if (expected.reason === "EXPECTED_COST_LAGGING") continue;
       // 带上读到的这一版（低-2，审核 R2 #125）：读、算、写之间要是插进来一次重结写出新版，不能把这份按旧分段算的数填到新版上
@@ -3704,7 +3582,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     return filled;
   }
 
-  async function persistResult(rule, result, origin, metadata = null, token = null, { saveSnapshots = true, scopeFingerprint = null, billingFingerprint = null, sourceCredential = null, generation = 0, billingSource = null, financialSnapshot = null, resettle = false, resettleRequestedAt = null, confirmShrink = false, confirmedAfter = null, autoConfirm = false, settle = false, trigger = null } = {}) {
+  async function persistResult(rule, result, origin, metadata = null, token = null, { saveSnapshots = true, scopeFingerprint = null, billingFingerprint = null, sourceCredential = null, generation = 0, billingSource = null, financialSnapshot = null, resettle = false, resettleRequestedAt = null, confirmShrink = false, confirmedAfter = null, settle = false, trigger = null } = {}) {
     const wholeWindow = { id: result.currentSegment?.id || null, window: result.window, upstream: result.upstream, downstream: result.downstream, calculation: result.calculation, health: result.health };
     const segmentSnapshots = result.segments?.length ? result.segments : [wholeWindow];
     // 只有结束满 15 分钟的自然日窗口才结账：今天、近 7 天和刚结束的昨天还在变化，只记观测。
@@ -3758,7 +3636,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         resultGeneratedAt: result.generatedAt,
         result: {
           ownSource: result.ownSource, billingTimezone: result.billingTimezone, amountBasis: result.amountBasis, scope: result.scope,
-          costBasis: result.costBasis,
+          costBasis: result.costBasis, accounting: result.accounting,
           window: result.window,
           requestedWindow: result.requestedWindow,
           lastSuccessfulWindow: result.lastSuccessfulWindow,
@@ -3790,10 +3668,14 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     // 记 RESETTLE_SHRUNK 的状态行由 settleDay 写；页面上这天还是已固定的旧数
     // 确认了（confirmShrink）：确认框里写的「重算」数（confirmedAfter）和这次再读到的不一样、或者根本没带，照旧挡下、把新的数记下来再让人看一眼（直接调接口也绕不过），
     // 不让人没看到的数把已固定的钱换掉（审核 C3 要总指挥定 2）
-    if (settle && resettle && !autoConfirm && (!confirmShrink || !confirmedAfter || !sameShrunkAfter(confirmedAfter, ledgerEntry)) && ledgerEntry) {
+    if (settle && resettle && (!confirmShrink || !confirmedAfter || !sameShrunkAfter(confirmedAfter, ledgerEntry)) && ledgerEntry) {
       let prior;
       try { prior = await repository.latestLedgerEntry(rule.id, result.window); } catch { throw codedError("PERSISTENCE_FAILED", issueText("PERSISTENCE_FAILED")); }
-      const shrunk = prior ? resettleShrunkInfo(prior, ledgerEntry, { always: confirmShrink }) : null;
+      // 已确认的轮换把旧整日账裁成旧 Key 的有效时段，两次金额的统计范围不同。
+      const cut = rule.rotationEndMs;
+      const confirmedCut = prior && cut > result.window.startMs && cut < result.window.endMs
+        && matchesAccountingBasis({ ...rule, accountingScope: rule.accountingScope, rotationEndMs: null }, prior.accountingBasis, result.window);
+      const shrunk = prior && !confirmedCut ? resettleShrunkInfo(prior, ledgerEntry, { always: confirmShrink }) : null;
       if (shrunk) { result.resettleBlocked = "RESETTLE_SHRUNK"; result.resettleShrunk = shrunk; return true; }
     }
     // 记账的结论（ledgerOption.booked）由仓库在提交以后填上
@@ -3927,7 +3809,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 界面状态只在这里算一次（实时 / 已固定 / 需处理），按钮从它推出来。
       enriched.displayStatus = reconciliationDisplayStatus(enriched, { now });
       enriched.actions = reconciliationResultActions(enriched, { now, displayStatus: enriched.displayStatus });
-      return enriched;
+      const { accounting, ...publicResult } = enriched;
+      const scope = registry.accountingRules.get(enriched.rule.id)?.accountingScope;
+      if (scope) publicResult.rule = Object.defineProperty({ ...enriched.rule, channels: scope.channels }, "accountingScope", { value: scope });
+      Object.defineProperty(publicResult, "upstreamKeys", { value: enriched.upstreamKeys, enumerable: false });
+      return publicResult;
     };
     const selected = results.map(factsFor), coverageFacts = [...selected];
     knownRules = knownRules.map((rule) => selected.find((row) => row.rule.id === rule.id)?.rule || rule);
@@ -3975,43 +3861,6 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 昨天不占预算；回看最多 K 天、最多 T 毫秒，同一个上游同时最多 1 天，某个上游这一轮回看没成就不再给它取别的日子。
   // upstreams 是这一轮会结账的上游，refreshDue 在读 Key 目录和身份之前把它们记进 staleMetadata 全部重读（计划 P1b）；
   // 回看只给这些上游结：昨天要结的上游，加上按顺序排在预算以内的那几天的上游，没重读过的上游留到下一轮
-  // 以前同一天换绑时，新绑定从旧绑定解除那一刻起算（accounting_floor_ms），解除那天的账本是两个半天；现在整天算、收入记在后绑的那条上。
-  // 上线后程序自己把 31 天内被切开的那几天重算（新旧两条绑定各写一条重结请求，少一半以上不挡），只做一次（meta 里记完成标记），结果写日志。
-  // 只写请求，真正重算由轮询结账；不读上游。写失败就不记标记，下一轮再来
-  const FLOOR_RESETTLE_MARK = "reconciliation_floor_resettle_v1";
-  async function floorResettleRound(now) {
-    if (rt._reconciliationFloorResettleDone) return;
-    try {
-      if (await repository.getMigrationMark(FLOOR_RESETTLE_MARK)) { rt._reconciliationFloorResettleDone = true; return; }
-      const all = await repository.listRules({ includeArchived: true });
-      const wanted = new Map(); // ruleId -> Set(day)
-      const want = (rule, day) => { if (!wanted.has(rule.id)) wanted.set(rule.id, new Set()); wanted.get(rule.id).add(day); };
-      let skipped = 0;
-      for (const rule of all.filter((item) => Number.isFinite(item.accountingFloorMs))) {
-        const day = dayKeyInTz(rule.accountingFloorMs, rule.timezone), endMs = dayStartInTz(shiftDayLabel(day, 1), rule.timezone);
-        if (endMs > now || now - endMs > RESETTLE_MAX_AGE_MS) continue;
-        const mine = new Set((rule.channels || []).map((channel) => Number(channel.channelId)));
-        const olds = all.filter((other) => other.id !== rule.id && other.ownStationId === rule.ownStationId && other.archivedAtMs != null && other.archivedAtMs <= rule.accountingFloorMs + 1000
-          && dayKeyInTz(other.archivedAtMs, other.timezone) === day
-          // 以前切时刻是按「同一个渠道」或「同一把 Key」配对的：同一天一把 Key 从一个渠道挪到另一个渠道的也要配上
-          && ((other.channels || []).some((channel) => mine.has(Number(channel.channelId))) || (rule.canonicalKey != null && other.canonicalKey === rule.canonicalKey)));
-        for (const item of [rule, ...olds]) { if (item.archivedAt && !archivedSettleable(item)) skipped += 1; else want(item, day); }
-      }
-      let requested = 0;
-      if (wanted.size) {
-        const days = [...wanted.values()].flatMap((set) => [...set]).sort();
-        const settled = new Set((await repository.listLedgerDayFacts([...wanted.keys()], days[0], days.at(-1))).map((fact) => `${fact.ruleId}|${fact.billDate}`));
-        for (const [ruleId, set] of wanted) {
-          const dates = [...set].filter((day) => settled.has(`${ruleId}|${day}`)).sort();
-          if (dates.length) { await repository.requestResettle(ruleId, dates, { reason: RESETTLE_REASON_FLOOR, now }); requested += dates.length; }
-        }
-      }
-      await repository.setMigrationMark(FLOOR_RESETTLE_MARK, { completedAt: new Date(now).toISOString(), rules: wanted.size, days: requested, skipped });
-      rt._reconciliationFloorResettleDone = true;
-      console.log(`  整天结账迁移：为 ${wanted.size} 条绑定的 ${requested} 天写了重结请求（${skipped} 条没锚定的旧绑定跳过）`);
-    } catch (err) { console.error("整天结账迁移失败，下一轮重试:", err?.message || String(err)); }
-  }
-
   async function planSettlement(rules, now) {
     const plan = { yesterday: [], older: [], recheck: [], upstreams: new Set() };
     if (!rules.length) return plan;
@@ -4021,16 +3870,20 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       [states, ledgerDays] = await Promise.all([repository.listSettlementStates(ruleIds),
         repository.listLedgerDays(ruleIds, dayKeyInTz(now - (SETTLE_LOOKBACK_DAYS + 2) * DAY_MS, "UTC"))]);
     } catch (err) { console.error("读结账状态失败:", err?.message || String(err)); return plan; }
-    const stateOf = new Map(states.map((state) => [`${state.ruleId}|${state.billDate}`, state]));
-    const booked = new Set(ledgerDays.map((day) => `${day.ruleId}|${day.billDate}`));
+    const stateOf = new Map(states.filter((state) => state.manualReason !== "KEY_IN_OTHER_UPSTREAM").map((state) => [`${state.ruleId}|${state.billDate}`, state]));
+    const rulesById = new Map(rules.map((rule) => [rule.id, rule]));
+    const booked = new Set(ledgerDays.filter((day) => matchesAccountingBasis(rulesById.get(day.ruleId), day.accountingBasis, day.billDate)).map((day) => `${day.ruleId}|${day.billDate}`));
     const sourceVersion = billingSourceState().version;
     for (const [key, at] of recheckAt) if (at <= now) recheckAt.delete(key);
+    const invalidRequests = [];
     const visit = (rule, window, back) => {
       const billDate = billDayOf(window), key = `${rule.id}|${billDate}`, state = stateOf.get(key) || null;
       const scopeEditedAt = Number.isFinite(rule.billingEffectiveFrom) ? rule.billingEffectiveFrom : null;
       // 重结请求就在状态行里（state.resettleRequestedAt），precheck 自己看
       const { action } = settlementPrecheck({ rule, window, now, state, ledgerHasDay: booked.has(key), sourceVersion, scopeEditedAt, recheckNotBefore: recheckAt.get(key) ?? null });
       if (action === "settled" && state) repository.deleteSettlementState(rule.id, billDate).catch(() => {});
+      if (rule.archivedAt && state?.resettleReason === RESETTLE_REASON_SELECTED_HISTORY && !state.manualReason
+        && (action === "after_archive" || action === "not_effective")) invalidRequests.push({ ruleId: rule.id, billDate });
       // 要人处理、到了重判的时刻：不进 upstreams（不为它强制重读），settleDue 拿这一轮的目录和身份在本地重判
       if (action === "recheck") plan.recheck.push({ rule, window, state });
       if (action !== "due") return;
@@ -4057,6 +3910,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       try { window = { preset: "custom", startMs: dayStartInTz(state.billDate, rule.timezone), endMs: dayStartInTz(shiftDayLabel(state.billDate, 1), rule.timezone), timezone: rule.timezone }; } catch { continue; }
       visit(rule, window, null);
     }
+    for (const { ruleId, billDate } of invalidRequests) await repository.deleteSettlementState(ruleId, billDate);
     for (const { rule } of plan.yesterday) plan.upstreams.add(rule.upstreamStationId);
     if (Date.now() < lookbackFrom) plan.older = plan.older.filter((item) => item.state?.resettleReason === RESETTLE_REASON_SELECTED_HISTORY);
     // 有重结请求的日子排在更早的日子前面；同样先结离今天近的
@@ -4157,38 +4011,37 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const input = await sinceInput(rawInput);
       const now = Date.now();
       if (input.preset === "custom" && Number(input.endMs) > now && Number(input.endMs) - now <= CLOCK_SKEW_MS) input.endMs = now;
-      const known = await repository.listRules({ includeArchived: true });
-      const rules = known.filter((rule) => rule.enabled && !rule.archivedAt);
-      const wanted = rules.map((rule) => {
-        const channels = new Set(rule.channels.map((channel) => Number(channel.channelId)));
-        // 渠道以前属于别的绑定时，那段历史仍归原绑定；新关联不能追溯抢走已记过的收入。
-        const previous = known.filter((other) => other.id !== rule.id && other.ownStationId === rule.ownStationId
-          && other.archivedAtMs != null && boundAtOf(other) < boundAtOf(rule)
-          && other.channels.some((channel) => channels.has(Number(channel.channelId))));
-        const oldEnd = Math.max(-Infinity, ...previous.map((other) => shiftedDayStartInTz(other.archivedAtMs, 1, rule.timezone)));
-        const floor = Math.min(oldEnd, reconciliationAccountingStart({ ...rule, historyFromMs: undefined }) ?? Infinity);
-        return { rule, days: splitWindowByDays(resolveReconciliationWindow({ ...input, timezone: rule.timezone }, now))
-          .filter((day) => day.startMs >= floor && isSettleableWindow(day, now)) };
-      });
+      const known = currentAccountingRules(await repository.listRules({ includeArchived: true }));
+      const rules = known.filter((rule) => rule.enabled || archivedSettleable(rule));
+      const wanted = rules.map((rule) => ({ rule,
+        days: splitWindowByDays(resolveReconciliationWindow({ ...input, timezone: rule.timezone }, now))
+          .filter((day) => isSettleableWindow(day, now) && !afterArchive(rule, day)
+            && (!(rule.archivedAt || rule.rotationStartMs != null) || day.endMs > (reconciliationAccountingStart(rule) ?? -Infinity))),
+      }));
       const labels = wanted.flatMap(({ days }) => days.map(billDayOf)).sort();
       if (!labels.length) return { queued: 0, pending: 0 };
       const ids = rules.map((rule) => rule.id);
-      const [facts, states] = await Promise.all([repository.listLedgerDayFacts(ids, labels[0], labels.at(-1)), repository.listSettlementStates(ids)]);
+      const [facts, states] = await Promise.all([readAccountingFacts(rules, labels[0], labels.at(-1)), repository.listSettlementStates(ids)]);
       const booked = new Set(facts.map((fact) => `${fact.ruleId}|${fact.billDate}`));
-      const pending = new Set(states.map((state) => `${state.ruleId}|${state.billDate}`));
+      // 过期或非显式的旧请求不能占住一个用户刚选择的有效日期。
+      const pending = new Set(states.filter((state) => state.manualReason != null
+        || (state.resettleReason === RESETTLE_REASON_SELECTED_HISTORY && state.resettleRequestedAt > now - SETTLE_LOOKBACK_MS))
+        .map((state) => `${state.ruleId}|${state.billDate}`));
       let queued = 0, missing = 0;
       for (const { rule, days } of wanted) {
         if (!days.length) continue;
         const fromMs = days[0].startMs;
         const start = reconciliationAccountingStart(rule);
-        if (start != null && fromMs < start) {
+        if (rule.rotationStartMs == null && start != null && fromMs < start) {
           await repository.extendHistory(rule.id, fromMs);
           clearBillingResults(rule.id);
         }
         const absent = days.map(billDayOf).filter((day) => !booked.has(`${rule.id}|${day}`));
         missing += absent.length;
         const fresh = absent.filter((day) => !pending.has(`${rule.id}|${day}`));
-        if (fresh.length) queued += await repository.requestResettle(rule.id, fresh, { reason: RESETTLE_REASON_SELECTED_HISTORY, now });
+        for (let offset = 0; offset < fresh.length; offset += 200) {
+          queued += await repository.requestResettle(rule.id, fresh.slice(offset, offset + 200), { reason: RESETTLE_REASON_SELECTED_HISTORY, now });
+        }
       }
       return { queued, pending: missing };
     },
@@ -4279,6 +4132,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
 
     createRule: saveRule,
     changeRuleKeyManual,
+    rebindCurrentKey,
     checkKeyUsage,
     updateRule,
     appendChannels,
@@ -4294,10 +4148,10 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     },
     // 自营业务和日报复用每日已保存的系数；只读本地账本，不请求上游、不重结。
     async financialFacts({ ownStationId, startMs, endMs, tz }) {
-      const rules = (await repository.listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === ownStationId);
+      const rules = currentAccountingRules(await repository.listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === ownStationId);
       const byId = new Map(rules.map((rule) => [rule.id, rule]));
-      const facts = await repository.listLedgerDayFacts(rules.map((rule) => rule.id), dayKeyInTz(startMs, tz), dayKeyInTz(endMs - 1, tz));
-      return facts.map((fact) => ({ ...fact, upstreamStationId: byId.get(fact.ruleId).upstreamStationId }));
+      const facts = await readAccountingFacts(rules, dayKeyInTz(startMs, tz), dayKeyInTz(endMs - 1, tz));
+      return facts.map(({ adminUsageUsd, ...fact }) => ({ ...fact, upstreamStationId: byId.get(fact.ruleId).upstreamStationId }));
     },
     // ---- 每日利润页 A（设计稿 #118 §9）：整页一次读；一行一天的计算明细点开才读 ----
     // 整页：现有的 queryRules（evaluate，不写库）给整段的收入 / 实付 / 毛利，账本按天的几列给应付成本和差额（lib/profit-page.js 拼）
@@ -4308,11 +4162,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 多天范围逐天相加（dailyProfitResults）；一天的范围（今天、昨天、选一天）照旧整窗读一次
       // 在绑的绑定 + 范围里解绑的（解绑那天在范围的第一天或以后）：解绑后以前的数留在页面里、算进合计（用户 10-30 定）
       const nowMs = Date.now();
-      const allRules = await repository.listRules({ includeArchived: true });
+      const allRules = currentAccountingRules(await repository.listRules({ includeArchived: true }));
       const archivedInRange = allRules.filter((rule) => {
         if (!rule.archivedAt || rule.archivedAtMs == null || !archivedSettleable(rule)) return false;
         const w = resolveReconciliationWindow({ ...input, timezone: rule.timezone }, nowMs);
-        return dayKeyInTz(Number(rule.archivedAtMs), rule.timezone) >= dayKeyInTz(w.startMs, rule.timezone) && (reconciliationAccountingStart(rule) ?? 0) < w.endMs;
+        return !!accountingWindow(rule, w);
       });
       const archivedRuleIds = archivedInRange.map((rule) => rule.id);
       // 页面现读只更新所选范围里的今天，历史仍取逐日账本。多个页面共用在读任务和一分钟结果，首屏缓存读取不等这里。
@@ -4321,7 +4175,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           const w = resolveReconciliationWindow({ ...input, timezone: rule.timezone }, nowMs);
           const today = dayStartInTz(dayKeyInTz(nowMs, rule.timezone), rule.timezone);
           return w.startMs <= today && w.endMs >= nowMs - LIVE_END_SLACK_MS
-            && (rule.archivedAtMs == null || dayKeyInTz(Number(rule.archivedAtMs), rule.timezone) === dayKeyInTz(nowMs, rule.timezone));
+            && !!accountingWindow(rule, { startMs: today, endMs: nowMs, timezone: rule.timezone });
         });
         if (liveRules.length) {
           markPageViewing();
@@ -4338,40 +4192,69 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const now = Date.parse(response.generatedAt), tz = response.tz;
       const window = resolveReconciliationWindow({ ...input, timezone: tz }, now);
       const labels = dayLabelsOf(window, tz, now);
-      const results = daily ? daily.results : response.results;
+      const candidates = daily ? daily.results : response.results;
+      const allDayFacts = daily?.dayFacts ?? (labels.length && candidates.length ? await readAccountingFacts(candidates.map((row) => row.rule), labels[0], labels.at(-1)) : []);
+      const excludedDays = daily?.excludedDays ?? new Map();
+      const excludedStationIds = new Set();
+      const results = candidates.filter(({ rule }) => {
+        const today = dayKeyInTz(now, rule.timezone);
+        if (!daily && labels.length === 1) {
+          const fact = allDayFacts.find((item) => item.ruleId === rule.id);
+          const included = fact ? fact.includedInProfit : profitInclusionOn(upstreamStation(rule.upstreamStationId), labels[0], rule.timezone, today);
+          if (included === false) excludedDays.set(rule.id, new Set(labels));
+        }
+        const excluded = excludedDays.get(rule.id);
+        if (!excluded?.size) return true;
+        excludedStationIds.add(rule.upstreamStationId);
+        const start = reconciliationAccountingStart(rule);
+        const first = start == null ? labels[0] : dayKeyInTz(start, rule.timezone);
+        const last = rule.rotationEndMs != null ? dayKeyInTz(rule.rotationEndMs - 1, rule.timezone) : rule.archivedAtMs == null ? labels.at(-1) : dayKeyInTz(rule.archivedAtMs, rule.timezone);
+        return labels.some((day) => first <= day && day <= last && !excluded.has(day));
+      });
       // 有没读到的行：让后台轮询早点轮到它们（轮询没在跑、离上一轮开始满 30 秒才踢；读取本身还是只在后台轮询那一路）
       if (cacheOnly && !passive && results.some((row) => row.todayReading)) rt._reconciliationPollKick?.();
       // 多天范围里没算进来的天（没固定、今天现读失败、半天）：页面写一句，不悄悄算少
       const notCountedDays = { count: daily ? new Set(daily.notCounted.map((item) => item.day)).size : 0 };
-      const dayFacts = labels.length && results.length ? await repository.listLedgerDayFacts(results.map((row) => row.rule.id), labels[0], labels.at(-1)) : [];
+      const dayFacts = allDayFacts.filter((fact) => !excludedDays.get(fact.ruleId)?.has(fact.billDate));
       // 永远不固定的日子（KEY_CONFLICT_GAP、OWN_CONSUME_LOG_GAP 这类 sticky 原因，状态行记着）：整页按天、行的合计里「只去掉那几天」，不当成还在读取（审核 #133 第 4 轮 M3，和 R2「关过的日子」同口径）
-      let stickyDays = new Map(), heldDays = new Map(), stuckDays = new Map();
-      if (labels.length && results.length) {
+      let stickyDays = daily?.stickyDays ?? new Map(), heldDays = daily?.heldDays ?? new Map();
+      if (!daily && labels.length && results.length) {
         const classified = classifyDayStates(await repository.listSettlementStates(results.map((row) => row.rule.id), { billDates: labels }).catch(() => []));
-        stickyDays = classified.sticky; heldDays = classified.held; stuckDays = dayPairsOf(classified.stuck);
+        stickyDays = classified.sticky; heldDays = classified.held;
       }
       // 每把 Key 分开算：已固定的日子读账本的 Key 行（reconciliation_ledger_keys，一条语句），每天记下的 Key（取 Key 名、没有 Key 行的老日子用）；今天用现读的
       let keyData = null;
       if (labels.length && results.length) {
         const ids = results.map((row) => row.rule.id), todayLabel = dayKeyInTz(now, tz);
-        const [fixedKeys, recorded] = await Promise.all([repository.listLedgerKeys(ids, labels[0], labels.at(-1)).catch(() => []), repository.listDayKeys(ids, labels[0], labels.at(-1)).catch(() => ({}))]);
+        const fixedKeys = await repository.listLedgerKeys(ids, labels[0], labels.at(-1));
         const fixed = new Map();
         for (const key of fixedKeys) { const id = `${key.ruleId}|${key.billDate}`; fixed.set(id, [...(fixed.get(id) || []), { tokenId: key.tokenId, costUsd: key.costUsd, ratio: key.ratio, rawUsd: key.rawUsd }]); }
         const live = daily ? daily.liveKeys : new Map(labels.length === 1 && labels[0] === todayLabel ? results.filter((row) => row.upstreamKeys?.length).map((row) => [row.rule.id, row.upstreamKeys]) : []);
-        keyData = { fixed, live, dayKeys: recorded };
+        keyData = { fixed, live };
       }
-      const page = buildProfitPage({ results, dayFacts, window, now, tz, stationOf: upstreamStation, stickyDays, keyData,
-        unreadDays: daily ? new Map([...daily.unreadDays].map(([ruleId, days]) => [ruleId, new Set(days)])) : new Map(), stuckDays, heldDays, partialDays: daily ? daily.partialDays : new Map(),
+      const page = buildProfitPage({ results, dayFacts, window, now, tz, excludedDays, liveResults: daily?.liveResults, stationOf: upstreamStation, stickyDays, keyData,
+        heldDays, partialDays: daily ? daily.partialDays : new Map(),
         lastSaleOf: window.preset === "today" ? (ruleIds) => lastSaleAtOf(rt._saleSeen || new Map(), ruleIds, dayKeyInTz(now, tz)) : null });
       if (rawInput.preset === "since") page.range = { ...page.range, preset: "since" };
       // 固定成本（lib/profit-page.js fixedCostOfRange，运营总览、自营业务以后也用它）：已固定的日子读 reconciliation_fixed_cost_days 里那天记下的金额和汇率，
       // 今天和还没固定的日子按现在的购买记录算；自营站点关着收费记录碰到的日子不扣（决定记录 58）；那天是按用量算的不另扣（审核 #126 M3）。
-      const fixedStations = usageUpstreams()?.fixed || [];
+      const stationGroups = usageUpstreams();
+      const fixedStations = stationGroups ? [...stationGroups.fixed, ...stationGroups.excluded.filter((station) => costBasisOf(station) === "fixed")] : [];
+      const supplierOfRule = new Map(candidates.map(({ rule }) => [rule.id, rule.upstreamStationId]));
+      const includedByDay = new Map();
+      for (const fact of allDayFacts) {
+        const key = `${supplierOfRule.get(fact.ruleId)}:${fact.billDate}`;
+        if (!includedByDay.has(key) || fact.includedInProfit != null) includedByDay.set(key, fact.includedInProfit ?? null);
+      }
+      const includedOn = (id, day) => {
+        const key = `${id}:${day}`;
+        return includedByDay.has(key) ? includedByDay.get(key) : profitInclusionOn(upstreamStation(id), day, tz, todayLabel);
+      };
       // 已固定的日子读表里所有上游的行（不看上游现在是什么计法、归档没有、算不算进利润）；一条语句
       const fixedDays = labels.length ? await repository.listFixedCostDays(null, labels[0], labels.at(-1)) : [];
       const todayLabel = dayKeyInTz(now, tz);
       const incomeRateOfDay = (day) => day < todayLabel ? dayFacts.find((fact) => fact.billDate === day)?.revenueRate ?? 1 : rateSnapshotOf(ownStation()).cnyPerUsd;
-      const { usd: fixedCostUsd, cny: fixedCostCny, main: fixedCostMain } = fixedCostOfRange({ stations: fixedStations, nameOf: (id) => upstreamStation(id)?.name, results, labels, window, now, tz, dayFacts, fixedDays, stickyDays,
+      const { usd: fixedCostUsd, cny: fixedCostCny, main: fixedCostMain, items: fixedCosts } = fixedCostOfRange({ stations: fixedStations, includedOn, nameOf: (id) => upstreamStation(id)?.name, results, labels, window, now, tz, dayFacts, fixedDays, stickyDays,
         incomeRateOfDay, offPeriodsOf: (ownStationId) => upstreamStation(ownStationId)?.consumeLogOffPeriods });
       // 整站收入读不到：从各绑定的 health.issues 扫（不另发请求，运营总览走的是现读一次 computeProfit，这里只有结果里带着的问题可查，
       // 审核 #126 M5 要的「同一份」做不到不额外读站点；改法：自营站点侧的令牌类问题（ACCESS_TOKEN_*）也算进来，不只挑第一条、按最新一个）
@@ -4379,11 +4262,15 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         (/^OWN_/.test(issue?.code || "") && reconciliationIssue(issue.code).kind === "reading") || (issue?.side === "own" && isAccessTokenError(issue?.code)));
       const ownIssue = ownIssues.at(-1);
       const counted = page.rows.filter((row) => row.counted);
-      const income = counted.length ? counted.reduce((total, row) => total + row.incomeUsd, 0) : null;
-      const actual = counted.length ? counted.reduce((total, row) => total + row.actualCostMain, 0) : null;
-      const gross = income != null && actual != null ? income - actual : null;
-      const accountingTotals = { income, actual, gross, fixedCost: fixedCostMain, net: gross == null ? null : gross - fixedCostMain };
+      const r2 = (amount) => amount == null ? null : Math.round(amount * 100) / 100;
+      const income = counted.length ? r2(counted.reduce((total, row) => total + row.incomeUsd, 0)) : null;
+      const actual = counted.length ? r2(counted.reduce((total, row) => total + row.actualCostMain, 0)) : null;
+      const gross = income != null && actual != null ? r2(income - actual) : null;
+      const accountingTotals = { income, actual, gross, fixedCost: r2(fixedCostMain), net: gross == null ? null : r2(gross - r2(fixedCostMain)) };
       // 旧账只做影响预览，不改账本、不触发重结；旧快照中没记系数的部分固定按 1。
+      const legacyInclusionReview = dayFacts.filter((fact) => fact.includedInProfit == null)
+        .map((fact) => ({ ruleId: fact.ruleId, stationId: supplierOfRule.get(fact.ruleId), day: fact.billDate }));
+      const legacyInclusionDays = [...new Set(legacyInclusionReview.map((item) => item.day))].sort();
       const legacy = dayFacts.filter((fact) => fact.revenueRate == null || (fact.costBasis !== "fixed" && fact.costRate == null));
       const historicalRatePreview = { entries: legacy.length, days: [...new Set(legacy.map((fact) => fact.billDate))].sort(), costBefore: 0, costAfter: 0 };
       for (const fact of legacy) {
@@ -4392,7 +4279,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         historicalRatePreview.costBefore += costInMainUnit(cost, fact.costRate ?? rateSnapshotOf(upstreamStation(rule?.upstreamStationId)).cnyPerUsd, fact.revenueRate ?? rateSnapshotOf(upstreamStation(rule?.ownStationId)).cnyPerUsd);
         historicalRatePreview.costAfter += costInMainUnit(cost, fact.costRate ?? 1, fact.revenueRate ?? 1);
       }
-      const current = labels.includes(todayLabel) ? results.filter((row) => !row.todayReading && (!cacheOnly || row.todayReadAtMs != null)) : [];
+      const current = labels.includes(todayLabel) ? results.filter((row) => (row.rule.rotationEndMs == null || row.rule.rotationEndMs > now) && !row.todayReading && (!cacheOnly || row.todayReadAtMs != null)) : [];
       const incomeThroughMs = current.length && current.every((row) => row.downstream?.state === "complete" && row.downstream.amountUsd != null)
         ? Math.min(...current.map((row) => row.downstream.dataThroughMs ?? row.todayReadAtMs ?? row.window.endMs)) : null;
       const costThroughMs = current.length && current.every((row) => row.rates?.costBasis === "fixed" || row.upstream?.state === "complete" && row.upstream.amountUsd != null)
@@ -4414,7 +4301,51 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         state: response.coverage.catalogueState !== "verified" ? "unknown" : accountedChannelCount === channels.length ? "complete_known" : "partial" };
       // 今日任一侧未读到时，不把查询时刻写成数据时刻；已结束且没有今日数据的范围保持固定结果。
       const asOf = todayRequired ? incomeThroughMs != null && costThroughMs != null ? new Date(Math.min(now, incomeThroughMs, costThroughMs)).toISOString() : null : response.generatedAt;
-      return { ...page, asOf, tz, displayCurrency: response.displayCurrency, fixedCostUsd, fixedCostCny, fixedCostMain, accountingTotals, coverage, timing, historicalRatePreview,
+      // 自营业务、日报和利润页共用这份金额及成本明细，不再另外查询账号用量或余额。
+      const incomeCny = counted.length && counted.every((row) => row.incomeCny != null) ? r2(counted.reduce((sum, row) => sum + row.incomeCny, 0)) : null;
+      const upstreamCostCny = counted.length && counted.every((row) => row.actualCostCny != null) ? r2(counted.reduce((sum, row) => sum + row.actualCostCny, 0)) : null;
+      const summary = incomeCny != null && upstreamCostCny != null ? summarizeProfit({ incomeCny, upstreamCostCny, fixedCostCny: r2(fixedCostCny) })
+        : { grossProfitCny: null, netProfitCny: null, grossMarginPct: null, netMarginPct: null };
+      const costs = new Map();
+      for (const row of counted) {
+        const parts = row.keys.length ? row.keys.map((key) => ({ upstream: key.upstream, cny: key.costCny })) : [{ upstream: row.upstream, cny: row.actualCostCny }];
+        for (const { upstream, cny } of parts) {
+          const id = upstream.stationId, item = costs.get(id) || { stationId: id, name: upstream.name, mode: "usage", channels: [], cny: 0 };
+          for (const channel of row.channels) if (!item.channels.includes(channel.name)) item.channels.push(channel.name);
+          item.cny = item.cny != null && cny != null ? item.cny + cny : null;
+          costs.set(id, item);
+        }
+      }
+      let cumulativeIncome = 0, previousCents = 0;
+      const incomeDaily = page.dailyIncome.map(({ day, incomeCny: amount }) => {
+        if (incomeCny == null || amount == null) return { date: day, incomeCny: null };
+        cumulativeIncome += amount;
+        const cents = Math.round(cumulativeIncome * 100), dailyCny = (cents - previousCents) / 100;
+        previousCents = cents;
+        return { date: day, incomeCny: dailyCny };
+      });
+      const adminParts = dayFacts.filter((fact) => counted.some((row) => row.ruleIds.includes(fact.ruleId)))
+        .map((fact) => fact.adminUsageUsd == null ? null : fact.adminUsageUsd * (fact.revenueRate ?? 1));
+      if (labels.includes(todayLabel)) for (const result of daily ? daily.liveResults.values() : includedResults) {
+        if (!countsInSummary(result)) continue;
+        const amount = result.downstream?.adminUsageAmountUsd;
+        adminParts.push(amount == null ? null : amount * (result.rates?.income?.cnyPerUsd ?? 1));
+      }
+      const adminUsageCny = adminParts.length && adminParts.every((amount) => amount != null) ? r2(adminParts.reduce((sum, amount) => sum + amount, 0)) : null;
+      const complete = incomeCny != null && notCountedDays.count === 0 && page.rows.every((row) => row.billingComplete);
+      const financialSummary = { incomeCny, upstreamCostCny, fixedCostCny: r2(fixedCostCny), ...summary,
+        totalCostCny: upstreamCostCny == null ? null : r2(upstreamCostCny + fixedCostCny), profitCny: summary.netProfitCny, marginPct: summary.netMarginPct,
+        incomeDaily, adminUsageCny, resoldCny: null, resoldKeys: resoldAdminKeysOf(ownStation()).map((key) => ({ ...key, usd: null, cny: null })),
+        costs: [...costs.values(), ...fixedCosts].map((item) => ({ ...item, cny: r2(item.cny) })).sort((a, b) => b.cny - a.cny),
+        unmatched: [], excludedStationIds: [...excludedStationIds], rateUnsetStations: [],
+        ...(legacyInclusionDays.length ? { legacyInclusionDays } : {}),
+        warnings: !complete && incomeCny != null ? ["部分渠道账单未读全，金额仅含已确认部分"] : [],
+        warningCodes: !complete && incomeCny != null ? ["partial_billing"] : [], estimated: false, complete,
+        windowDays: Math.round((window.endMs - window.startMs) / DAY_MS * 10) / 10,
+        ...(incomeCny == null ? { incomeUnconfirmed: !results.length && excludedStationIds.size
+          ? { errorCode: "NO_INCLUDED_GROUPS", error: "所选日期没有算进利润的上游绑定" }
+          : { errorCode: ownIssue?.code || "WAITING_FOR_BILL", error: issueText(ownIssue?.code || "WAITING_FOR_BILL") } } : {}) };
+      return { ...page, financialSummary, asOf, tz, displayCurrency: response.displayCurrency, fixedCostUsd, fixedCostCny, fixedCostMain, accountingTotals, coverage, timing, historicalRatePreview, legacyInclusionDays, legacyInclusionReview,
         netProfitUsd: page.pageTotals.grossProfitUsd != null && fixedCostUsd != null ? page.pageTotals.grossProfitUsd - fixedCostUsd : null,
         ownIncomeUnavailable: ownIssue ? { code: ownIssue.code } : null,
         unlinkedChannelCount: coverage.channels.filter((channel) => channel.status === "unlinked").length,
@@ -4425,25 +4356,26 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     async profitDetail({ ruleIds = [], day } = {}) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day || ""))) throw codedError("TIME_RANGE_INVALID", "日期不对");
       const ids = [...new Set((Array.isArray(ruleIds) ? ruleIds : [ruleIds]).map(String).filter(Boolean))];
-      const rules = (await Promise.all(ids.map((id) => repository.getRule(id, { includeArchived: true })))).filter(Boolean);
+      const rules = currentAccountingRules(await repository.listRules({ includeArchived: true })).filter((rule) => ids.includes(rule.id));
       if (!rules.length) throw ruleNotFound();
       const pieces = [];
       for (const rule of rules) {
         const startMs = dayStartInTz(day, rule.timezone), endMs = shiftedDayStartInTz(startMs, 1, rule.timezone);
-        const entry = await repository.latestLedgerEntry(rule.id, { preset: "custom", startMs, endMs, timezone: rule.timezone });
-        const dayKeys = (await repository.listDayKeys([rule.id], day, day).catch(() => ({})))[rule.id]?.[day] || [];
+        if (hasRotation(rule) && !accountingWindow(rule, { startMs, endMs, timezone: rule.timezone })) continue;
+        const saved = await repository.latestLedgerEntry(rule.id, { preset: "custom", startMs, endMs, timezone: rule.timezone });
+        const entry = saved && matchesAccountingBasis(rule, saved.accountingBasis, day) ? saved : null;
         if (entry) {
           // 这天每把 Key 的数：账本的 Key 行；这个功能以前固定的日子没有，这天只记了一把 Key（或没记）就都算在它上面，记了几把的拆不开（null：这天不分）
           const rows = (await repository.listLedgerKeys([rule.id], day, day).catch(() => [])).map((key) => ({ tokenId: key.tokenId, costUsd: key.costUsd, ratio: key.ratio, rawUsd: key.rawUsd }));
-          const keys = rows.length ? rows : dayKeys.length > 1 ? null : [{ tokenId: Number(dayKeys[0]?.tokenId ?? rule.tokenId), costUsd: entry.costBasis === "fixed" ? 0 : entry.costUsd ?? null, ratio: null, rawUsd: null }];
-          pieces.push({ rule, result: entry.detail?.result || null, expected: entry.detail?.expected || null, entry, keys, dayKeys, costBasis: entry.costBasis ?? null });
+          const keys = rows.length ? rows : [{ tokenId: Number(entry.detail?.ruleEvidence?.tokenId ?? rule.tokenId), costUsd: entry.costBasis === "fixed" ? 0 : entry.costUsd ?? null, ratio: null, rawUsd: null }];
+          pieces.push({ rule, result: entry.detail?.result || null, expected: entry.detail?.expected || null, entry, keys, costBasis: entry.costBasis ?? null });
           continue;
         }
         const now = Date.now();
         if (startMs > now) throw codedError("TIME_RANGE_FUTURE", "不能选以后的时间");
         const today = dayKeyInTz(now, rule.timezone) === day;
         const live = await api.queryRules({ ruleIds: [rule.id], ...(today ? { preset: "today" } : { preset: "custom", startMs, endMs: Math.min(endMs, now) }) }, { mode: "evaluate", force: true, origin: "manual", noLivePast: true, archivedRuleIds: [rule.id] }); // 只有今天现读，过去没固定的天给「还在读取」和原因
-        pieces.push({ rule, result: live.results[0] || null, expected: null, entry: null, keys: live.results[0]?.upstreamKeys?.length ? live.results[0].upstreamKeys : null, dayKeys });
+        pieces.push({ rule, result: live.results[0] || null, expected: null, entry: null, keys: live.results[0]?.upstreamKeys?.length ? live.results[0].upstreamKeys : null });
       }
       return buildProfitDetail(pieces, { day, stationOf: upstreamStation });
     },
@@ -4459,7 +4391,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     },
     // 「用户停了」的渠道（k-plan 第七节）：停止算利润 = 归档这条绑定 + 同一个事务把它的渠道记成用户停的（optout: true）
     listChannelOptouts: (ownStationId = null) => repository.listChannelOptouts(ownStationId),
-    // 最近解除的绑定（解除时刻 ≥ sinceMs，只有锚定过的）：「渠道今天早些时候属于一条停掉的绑定」要看（server/channel-profit.js）
+    // 最近解除的绑定：重新绑定时复用原有记录，账单仍按当前关系重算。
     listRecentlyArchivedRules: (sinceMs, options) => repository.listRecentlyArchivedRules(sinceMs, options),
     addChannelOptouts: (ownStationId, channelIds, atMs) => repository.addChannelOptouts(ownStationId, channelIds, atMs),
     removeChannelOptouts: (ownStationId, channelIds) => repository.removeChannelOptouts(ownStationId, channelIds),
@@ -4475,40 +4407,21 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         }, billingSource);
         if (ok === STALE_SCOPE) throw staleScope();
         if (!ok) throw ruleNotFound();
+        await recalculateBinding(id, rule);
         return { ruleId: rule.id, tokenName: rule.tokenName, fixedGroup: rule.fixedGroup, releasedChannelCount: rule.channels.length };
       });
     },
     // 重新打开昨天或今天解绑的绑定（撤销解绑，k 规格 §二.1）：取消归档、重新占 Key 和渠道的唯一键、清「用户停的」记号，一个仓库事务；
     // 被别的在算的绑定占了就拒绝。Key 要换成别的由调用的人接着走 changeRuleKeyManual
     async reopenRule(id) {
-      return serializeWrite(async () => {
-        const result = await repository.reopenRule(id);
-        if (result.conflict) throw codedError("KEY_ALREADY_BOUND", "这把 Key 或这个渠道已经在别的绑定里算利润了");
-        clearBillingResults(id);
-        return result.rule;
-      });
+      const rule = await repository.getRule(id, { includeArchived: true });
+      if (!rule || !rule.archivedAt) throw ruleNotFound();
+      return rebindCurrentKey({ ownStationId: rule.ownStationId, channelId: rule.channels[0].channelId });
     },
     async listSegments(id) {
       const rule = await repository.getRule(id, { includeArchived: true });
       if (!rule) throw ruleNotFound();
       return repository.listSegments(id);
-    },
-    async correctTransition(ruleId, segmentId, effectiveAt) {
-      return serializeWrite(async () => {
-        const rule = await repository.getRule(ruleId, { includeArchived: true });
-        if (!rule) throw ruleNotFound();
-        const billingSource = billingSourceState();
-        let plan = null;
-        const segments = await withObservationSourceLock(rule, currentSourceCredential(rule), async () => {
-          // 分段和重结请求（改到的每个已结束的业务日各一条）在仓库的同一个事务里写
-          const corrected = await repository.correctTransition(ruleId, segmentId, effectiveAt, { now: Date.now(), onPlan: (value) => { plan = value; } });
-          clearBillingResults(ruleId);
-          return corrected;
-        }, billingSource);
-        if (segments === STALE_SCOPE) throw staleScope();
-        // resettle：改到的已结束的日子里，会自动重算的有几天（recent），太早没自动重算的是哪几天（tooOld，日期从早到晚）
-        return { segments, resettle: { recent: plan?.recent.length ?? 0, tooOld: plan?.tooOld ?? [] } };
-      });
     },
     async queryRules({ ruleIds = null, ...rawInput } = {}, options = {}) {
       const input = await sinceInput(rawInput);
@@ -4520,14 +4433,18 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       }
       for (let attempt = 1; ; attempt += 1) {
         const knownRules = await repository.listRules({ includeArchived: true });
+        const accountingRules = currentAccountingRules(knownRules);
         const rules = knownRules.filter((rule) => !rule.archivedAt);
+        const overlaps = (rule) => !hasRotation(rule) || !!accountingWindow(rule, resolveReconciliationWindow({ ...input, timezone: rule.timezone }, Date.now()));
+        const current = accountingRules.filter((rule) => !rule.archivedAt && overlaps(rule));
         // 每日利润页带上已解绑的绑定（解绑后以前的数留在页面里、算进合计）：只读计算，不观测、不写库
-        const archivedPick = Array.isArray(options.archivedRuleIds) && options.archivedRuleIds.length
-          ? knownRules.filter((rule) => rule.archivedAt && options.archivedRuleIds.includes(rule.id) && archivedSettleable(rule) && (!Array.isArray(ruleIds) || !ruleIds.length || ruleIds.includes(rule.id))) : [];
+        const archivedPick = accountingRules.filter((rule) => rule.archivedAt && archivedSettleable(rule) && overlaps(rule)
+          && (!ruleIds?.length || ruleIds.includes(rule.id))
+          && (options.archivedRuleIds?.includes(rule.id) || rule.rotationEndMs != null));
         const selected = [...((Array.isArray(ruleIds) && ruleIds.length)
-          ? rules.filter((rule) => rule.enabled && ruleIds.includes(rule.id))
-          : rules.filter((rule) => rule.enabled)), ...archivedPick];
-        const ownerRegistry = await ownerRegistryFor(rules, selected, { observe: options.mode !== "evaluate", poll: options.origin === "page-live", cacheOnly: options.cacheOnly === true });
+          ? current.filter((rule) => rule.enabled && ruleIds.includes(rule.id))
+          : current.filter((rule) => rule.enabled)), ...archivedPick];
+        const ownerRegistry = await ownerRegistryFor(rules, selected, { knownRules, observe: options.mode !== "evaluate", poll: options.origin === "page-live", cacheOnly: options.cacheOnly === true, accountingRules });
         const billingSource = ownerRegistry.billingSource;
         const now = Date.now();
         const respond = async (rows) => {
@@ -4567,7 +4484,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
             if (!options.passive) markPageViewing();
             return Promise.resolve(todayFromPoll(rule, todayWindow) || readingResult(rule, window));
           }
-          return inspectRule(rule.id, window, { ...(attempt === 1 ? options : { ...options, force: false }), ownerRegistry }).catch((err) => {
+          return inspectRule(rule.id, window, { ...(attempt === 1 ? options : { ...options, force: false }), ...(rule.archivedAt ? { mode: "evaluate" } : {}), ownerRegistry }).catch((err) => {
             // 列出规则后才被停止的规则从本轮结果中去掉，不能让整个多规则查询失败。
             if (err?.code === "RULE_NOT_FOUND") return null;
             if (["PERSISTENCE_FAILED", "HISTORY_UNAVAILABLE"].includes(err?.code)) return storageFailedResult(rule, window, err.code);
@@ -4583,19 +4500,23 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     // background：轮询用——今天的读和结账都放到后台各走各的，这一轮不等最慢的那条（测试和脚本不带，照旧等全部读完）
     async refreshDue(now = Date.now(), { background = false } = {}) {
       const startedAt = Date.now();
-      const allRules = await repository.listRules();
-      const rules = allRules.filter((rule) => rule.enabled);
+      const knownRules = await repository.listRules({ includeArchived: true });
+      const allRules = knownRules.filter((rule) => !rule.archivedAt);
+      const accountingRules = currentAccountingRules(knownRules);
+      const rules = accountingRules.filter((rule) => rule.enabled && !rule.archivedAt);
       // 停用、删除了的绑定不会再写「今天」快照，它们的指纹不留
       const live = new Set(rules.map((rule) => rule.id));
       for (const key of observationWrites.keys()) if (!live.has(key.slice(0, key.indexOf(":")))) observationWrites.delete(key);
       // 先定这一轮要结哪些天（只读状态表和账本），要结的上游先全部重读一遍：写进账本的数一固定就不再变，quota_per_unit 这些不能用 30 分钟前的旧值
       // 最近解除的绑定也要结解除前的日子（回看 7 天内；解除得更早的没有可结的了）。只结账，不观测今天
-      await floorResettleRound(now);
       // 解除得更早的（32 天内）只在还有没办完的重结请求时带进来（以前被切开的日子重算），别的不多读
-      const archivedSince = (await repository.listRecentlyArchivedRules(now - (RESETTLE_MAX_AGE_MS + DAY_MS)).catch(() => [])).filter(archivedSettleable);
+      const archivedSince = accountingRules.filter(archivedSettleable);
       const archivedCut = now - (SETTLE_LOOKBACK_DAYS + 2) * DAY_MS;
       const archivedOlder = archivedSince.filter((rule) => rule.archivedAtMs < archivedCut);
-      const pendingOlder = archivedOlder.length ? new Set((await repository.listSettlementStates(archivedOlder.map((rule) => rule.id)).catch(() => [])).filter((state) => state.resettleRequestedAt != null).map((state) => state.ruleId)) : new Set();
+      const recentArchiveIds = new Set(archivedOlder.filter((rule) => rule.archivedAtMs >= now - (RESETTLE_MAX_AGE_MS + DAY_MS)).map((rule) => rule.id));
+      const oldRequests = archivedOlder.length ? await repository.listSettlementStates(archivedOlder.map((rule) => rule.id)) : [];
+      const pendingOlder = new Set(oldRequests.filter((state) => state.resettleRequestedAt != null
+        && (state.resettleReason === RESETTLE_REASON_SELECTED_HISTORY || recentArchiveIds.has(state.ruleId))).map((state) => state.ruleId));
       const archivedRules = [...archivedSince.filter((rule) => rule.archivedAtMs >= archivedCut), ...archivedOlder.filter((rule) => pendingOlder.has(rule.id))];
       const plan = await planSettlement([...rules, ...archivedRules], now);
       for (const id of plan.upstreams) staleMetadata.add(id);
@@ -4603,9 +4524,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const archivedIds = new Set(archivedRules.map((rule) => rule.id));
       const archivedUsed = [...plan.yesterday, ...plan.older, ...plan.recheck].some((item) => archivedIds.has(item.rule.id));
       // 今天解绑的绑定：每日利润页把它今天的数留在页面里（只读缓存），所以轮询顺带只读计算它今天一次（不写库），和页面以前现读的是同一次读取
-      const archivedToday = archivedSince.filter((rule) => rule.archivedAtMs != null && dayKeyInTz(Number(rule.archivedAtMs), rule.timezone) === dayKeyInTz(now, rule.timezone));
+      const archivedToday = archivedSince.filter((rule) => accountingWindow(rule, resolveReconciliationWindow({ preset: "today", timezone: rule.timezone }, now)));
       const registryRules = new Map([...rules, ...(archivedUsed ? archivedRules : []), ...archivedToday].map((rule) => [rule.id, rule]));
-      const ownerRegistry = await ownerRegistryFor(allRules, [...registryRules.values()], { observe: true, poll: true });
+      const ownerRegistry = await ownerRegistryFor(allRules, [...registryRules.values()], { knownRules, observe: true, poll: true, accountingRules });
       await markQuietOwnStations(rules, ownerRegistry);
       // 每条绑定的今天各读各的（上一次还没读完就不再起第二份）；规则排队轮到时才定今天的截止点：实时窗口截至取数时刻，不能用整轮开始时的旧时刻
       const todayReads = [

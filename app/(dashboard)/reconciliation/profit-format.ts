@@ -51,23 +51,17 @@ export function rowMoney(row: ProfitRow, currency: ReconciliationCurrency) {
   };
 }
 
-// 整页的数在显示币种下：按美元直接用接口的 pageTotals；按人民币时各行按各自的汇率换算再加（接口只给美元）
+// 页顶及合计只显示核心给出的金额，不在浏览器重新相减或按行换算。
 export function pageMoney(page: ProfitPageResponse, currency: ReconciliationCurrency) {
-  const counted = page.rows.filter((row) => row.counted);
-  if (currency !== "CNY") {
-    if (page.accountingTotals) return { ...page.accountingTotals, fixedExact: true, approx: false };
-    return { income: page.pageTotals.incomeUsd, actual: page.pageTotals.actualCostUsd, gross: page.pageTotals.grossProfitUsd,
-      fixedCost: page.fixedCostUsd, fixedExact: true, net: page.netProfitUsd, approx: false };
+  if (currency === "CNY") {
+    const summary = page.financialSummary;
+    return { income: summary?.incomeCny ?? null, actual: summary?.upstreamCostCny ?? null,
+      gross: summary?.grossProfitCny ?? null, fixedCost: summary?.fixedCostCny ?? null,
+      net: summary?.netProfitCny ?? null, fixedExact: true, approx: false };
   }
-  const moneys = counted.map((row) => rowMoney(row, currency));
-  const income = counted.length ? sum(moneys.map((item) => item.income ?? 0)) : null, actual = counted.length ? sum(moneys.map((item) => item.actual ?? 0)) : null;
-  const gross = income != null && actual != null ? income - actual : null;
-  // 固定成本接口只给美元（各上游按自己的汇率换过来的），这里按自营站点的汇率换回去只能是近似；没有汇率时不写
-  const ownRate = page.rows.find((row) => finite(row.rates?.income))?.rates.income ?? null;
-  // 显示人民币：直接用接口给的人民币原值；显示美元：用各上游自己的汇率折好的美元数（不经自营站点的汇率）
-  const fixedCost = page.fixedCostCny !== undefined ? page.fixedCostCny : toDisplay(page.fixedCostUsd, ownRate, currency);
-  // 固定成本是按自营站点的汇率换回来的，写的时候带「≈」（用语规范 §7）
-  return { income, actual, gross, fixedCost, fixedExact: page.fixedCostCny !== undefined, net: gross != null && fixedCost != null ? gross - fixedCost : null, approx: true };
+  if (page.accountingTotals) return { ...page.accountingTotals, fixedExact: true, approx: false };
+  return { income: page.pageTotals.incomeUsd, actual: page.pageTotals.actualCostUsd, gross: page.pageTotals.grossProfitUsd,
+    fixedCost: page.fixedCostUsd, fixedExact: true, net: page.netProfitUsd, approx: false };
 }
 
 // ---- 范围 ----

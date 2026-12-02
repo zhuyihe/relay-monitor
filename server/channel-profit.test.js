@@ -270,10 +270,13 @@ test("options：渠道带自己的地址；绑了的带上游、Key（名、分�
   const rule = (id, channelId, tokenId) => ({ id, enabled: true, archivedAt: null, ownStationId: "own", upstreamStationId: "up1", tokenId, tokenName: `k${tokenId}`, timezone: "Asia/Shanghai", billingPolicy: "immediate",
     billingEffectiveFrom: Date.parse("2026-10-20T04:00:00Z"), createdAt: "2026-10-20T04:00:00Z", channels: [{ channelId }] });
   f.state.rules = [rule("r1", 1, 11), rule("r2", 2, 12)];
+  f.state.rules[0].keyIssue = { code: "KEY_ROTATION_TIME_REQUIRED", sinceMs: 100, observedByMs: 200, channelId: 1, upstreamStationId: "up2", tokenId: 11 };
   const reads = [];
   f.rt.reconciliation.upstreamTokens = async (id, { force }) => { reads.push({ id, force }); return [{ id: 11, status: 1, group: "default", currentRatio: force ? 1.1 : 0.9, ratioReadAt: 1700000000000 }]; };
   const out = await f.module.options("own");
   const by = Object.fromEntries(out.channels.map((channel) => [channel.channelId, channel]));
+  assert.deepEqual(by[1].rotation, { lastConfirmedAtMs: null, observedByMs: 200, upstreamStationId: "up2", tokenId: 11 });
+  assert.equal(by[2].rotation, undefined);
   assert.deepEqual([by[1].address, by[1].upstreamStationId, by[1].tokenName, by[1].tokenGroup, by[1].sinceDay], ["x.test", "up1", "k11", "default", "2026-10-20"]);
   assert.deepEqual([by[2].tokenGroup], [null], "Key 不在列表里：分组空");
   assert.deepEqual([by[1].tokenRatio, by[1].tokenRatioReadAt, by[2].tokenRatio, by[3].tokenRatio], [0.9, 1700000000000, null, null]);

@@ -1,13 +1,12 @@
 // 每日日报：自营站点前一天（业务时区的一整天）的经营汇总，字按 design/ui-copy-spec.md §10 写。
 // buildReport/sendReport 供 /api/report/preview、/api/report/send 端点调用；
 // startReportScheduler 由 lib/runtime.js 在初始化时启动，定时器挂在 rt 字段上。
-import { consumeLogIncomeState } from "../lib/consume-log.js";
 import { queryOwnData } from "../lib/providers.js";
 import { forecastDaily } from "../lib/forecast.js";
 import { BRAND } from "../lib/brand.js";
 import { FONT_STACK, palette } from "../lib/design-tokens.js";
 import { broadcast } from "../lib/notify.js";
-import { readOwnIncomeOrUnconfirmed, unconfirmedIncomeProfit, computeProfit } from "./own-helpers.js";
+import { readOwnAnalysisDirectory, computeProfit } from "./own-helpers.js";
 import { businessTimeZone, dayKeyInTz, dayStartInTz, shiftDayLabel, zonedParts } from "../lib/business-time.js";
 import { errorText } from "../lib/error-copy.js";
 import {
@@ -95,14 +94,7 @@ export async function buildReport(rt) {
     queryOwnData(own, wideStart, dayEnd, "model"),
     queryOwnData(own, dayStart, dayEnd, "user"),
   ]);
-  // 收入确认不了时日报照发、利润不写（design/ui-copy-spec.md §10）：收入那几项写「没读到（原因）」，别的照常
-  const income = await readOwnIncomeOrUnconfirmed(rt, own, userRows, { startMs: dayStart, endMs: dayEnd, tz });
-  // 自营站点现在关着、或昨天碰到过关着的那一段：消费日志不全，按用户消费算出来的收入是少的，日报不当真报，写原因（用语规范 §8.1「自营站点不记收费记录了」）
-  const logState = consumeLogIncomeState(own.consumeLogOffPeriods, { startMs: dayStart, endMs: dayEnd });
-  const { users: ownUsers, adminSet } = income;
-  const { incomeUsd, adminUsageUsd: adminUsd, resold, unconfirmed } = logState
-    ? { incomeUsd: null, adminUsageUsd: null, resold: null, unconfirmed: Object.assign(new Error("自营站点不记收费记录了"), { code: logState === "off" ? "OWN_CONSUME_LOG_OFF" : "OWN_CONSUME_LOG_GAP" }) }
-    : income;
+  const { users: ownUsers, adminSet, unconfirmed } = await readOwnAnalysisDirectory(rt, own);
 
   // 这一天的聚合
   const agg = (rows) => {
@@ -120,9 +112,7 @@ export async function buildReport(rt) {
   // 用户只算这天消费金额大于 0 的：只调了免费模型的不算进「活跃用户」，也不进排行
   const byUser = agg(yUserRows).filter((u) => u.cost > 0).map((u) => ({ ...u, isAdmin: adminSet.has(u.key) }));
   // 这一天的利润（成本也只算这一天）
-  const profit = unconfirmed
-    ? await unconfirmedIncomeProfit(rt, own, unconfirmed, { startMs: dayStart, now: dayEnd, tz, range: "7d" })
-    : await computeProfit(rt, own, incomeUsd, adminUsd, { startMs: dayStart, now: dayEnd, tz, range: "7d", resold, incomeDays: income.incomeDays });
+  const profit = await computeProfit(rt, own, { startMs: dayStart, now: dayEnd });
 
   // 日序列（近 34 天，不含今天）→ 环比、前 7 天日均与预测
   // 按日期标签逐日推进（不加 24h），夏令时时区也不会错位
@@ -141,14 +131,15 @@ export async function buildReport(rt) {
   }
 
   const d = reportFigures(rt, {
-    own, tz, dayStart, byModel, byUser, daily, profit, ownUsers, incomeUsd, adminUsd, unconfirmed, fc: forecastDaily(daily, 7),
+    own, tz, dayStart, byModel, byUser, daily, profit, ownUsers, unconfirmed, fc: forecastDaily(daily, 7),
   });
   // degraded：收入或成本没读到，这份是降级的（定时发送先重试，最后一次才发它）
-  return { title: d.title, text: reportText(d), html: reportHtml(d), degraded: !!unconfirmed || !!profit?.error };
+  const noIncludedGroups = profit?.incomeUnconfirmed?.errorCode === "NO_INCLUDED_GROUPS";
+  return { title: d.title, text: reportText(d), html: reportHtml(d), degraded: !!profit?.error || (!noIncludedGroups && (profit?.complete === false || !!profit?.incomeUnconfirmed)) };
 }
 
 // 日报里的每个数按 §10 写好：文字版和邮件版都从这里取，字一样、顺序一样
-function reportFigures(rt, { own, tz, dayStart, byModel, byUser, daily, profit, ownUsers, incomeUsd, adminUsd, unconfirmed, fc }) {
+function reportFigures(rt, { own, tz, dayStart, byModel, byUser, daily, profit, ownUsers, unconfirmed, fc }) {
   const T = REPORT_TEXT;
   const { store, history } = rt;
   // 自营站点的金额按售价折成人民币（没设置按 1 比 1，利润说明里有那句）
@@ -178,7 +169,7 @@ function reportFigures(rt, { own, tz, dayStart, byModel, byUser, daily, profit, 
 
   // 收入、成本、利润：读不到的说原因（§8.2 那一类的话）；估算的数和页面一样加「≈」
   // 收入读不到的原因：关着、关过用自己的说法（关过的那句写「昨天」），别的是收入确认不了
-  const incomeReason = unconfirmed ? (unconfirmed.code === "OWN_CONSUME_LOG_GAP" ? incomeGapText("昨天") : errorText({ code: unconfirmed.code === "OWN_CONSUME_LOG_OFF" ? "OWN_CONSUME_LOG_OFF" : "OWN_INCOME_UNCONFIRMED" })) : null;
+  const incomeReason = profit.incomeUnconfirmed ? (profit.incomeUnconfirmed.errorCode === "OWN_CONSUME_LOG_GAP" ? incomeGapText("昨天") : errorText(profit.incomeUnconfirmed)) : null;
   const costReason = profit?.error ? errorText(profit) : null;
   const approx = profitApproxOf(profit, own);
   const { reasons, notes } = costReason ? { reasons: [], notes: [] } : splitProfitWarnings(profit);
@@ -188,7 +179,7 @@ function reportFigures(rt, { own, tz, dayStart, byModel, byUser, daily, profit, 
     note: isLoss(value) ? { text: T.loss, loss: true }
       : pct != null ? { text: `${rateLabel} ${approx.result ? "≈ " : ""}${formatPct(pct / 100)}`, loss: false } : null,
   });
-  const profitOk = !incomeReason && !costReason;
+  const profitOk = !incomeReason && !costReason && profit.netProfitCny != null;
 
   // 上游余额：和上游列表同一套档位、分档和写法（快用完按提醒规则里的提醒天数，不写死）
   const balances = store.list().filter((s) => !s.isOwn && s.type !== "fixed").map((s) => {
@@ -215,7 +206,7 @@ function reportFigures(rt, { own, tz, dayStart, byModel, byUser, daily, profit, 
   // 预收：不算管理员；用户列表读不到时说原因
   const payers = (ownUsers || []).filter((u) => u.role < 10);
   const prepaid = ownUsers ? `${money(payers.reduce((a, u) => a + u.quotaUsd, 0))}（${T.userCount(payers.length)}）`
-    : incomeReason ? `${T.unread}（${incomeReason}）` : null;
+    : unconfirmed ? `${T.unread}（${errorText({ code: "OWN_INCOME_UNCONFIRMED" })}）` : null;
 
   // 预计花费：写以往起伏范围，不写单个数；和自营业务的预计花费同一套说法
   const F = FORECAST_TEXT;
@@ -230,9 +221,9 @@ function reportFigures(rt, { own, tz, dayStart, byModel, byUser, daily, profit, 
     title: T.title(site, day), site, day, weekday,
     spend: money(totalCost), versusLong: versus(true), versusShort: versus(false),
     incomeReason, costReason,
-    income: incomeReason ? null : formatMoney(profit.incomeCny ?? incomeUsd * ownRate, { approx: approx.income }),
-    admin: incomeReason ? null : formatMoney(profit.adminUsageCny ?? adminUsd * ownRate),
-    adminPositive: !incomeReason && adminUsd > 0,
+    income: incomeReason ? null : formatMoney(profit.incomeCny, { approx: approx.income }),
+    admin: incomeReason ? null : formatMoney(profit.adminUsageCny),
+    adminPositive: !incomeReason && profit.adminUsageCny > 0,
     upstream: costReason ? null : formatMoney(profit.upstreamCostCny, { approx: approx.upstream }),
     fixed: costReason ? null : formatMoney(profit.fixedCostCny),
     gross: profitOk ? result(profit.grossProfitCny, T.grossRate, profit.grossMarginPct) : null,

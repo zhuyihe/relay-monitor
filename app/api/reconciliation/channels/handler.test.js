@@ -15,6 +15,16 @@ function runtime(overrides = {}) {
 }
 const post = (body) => new Request("https://console.test/api/reconciliation/channels/stop", { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
 
+test("显式轮换与历史更正保留原规则 ID，仅轮换附带时间", async () => {
+  const { rt, calls } = runtime();
+  for (const action of [{ changeMode: "rotate", effectiveAtMs: 1700000000000 }, { changeMode: "correct" }]) {
+    const body = { ownStationId: "own", channelId: 2, upstreamStationId: "other", tokenId: 7, expectedRuleId: "old", ...action };
+    const result = await handleChannelProfitRequest(post(body), rt, "select-key");
+    assert.equal(result.status, 200);
+    assert.deepEqual(calls.at(-1), ["select-key", body]);
+  }
+});
+
 test("channels 接口：options 读 ?ownStationId=；select-key / stop 读 body，参数原样交给模块", async () => {
   const { rt, calls } = runtime();
   const options = await handleChannelProfitRequest(new Request("https://console.test/api/reconciliation/channels/options?ownStationId=own"), rt, "options");

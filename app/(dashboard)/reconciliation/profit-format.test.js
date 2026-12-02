@@ -53,11 +53,11 @@ const weekPage = (overrides = {}) => page({ range: { preset: "7d", startMs: dayS
 
 test("按人民币显示：固定成本直接用接口给的人民币原值，不拿美元再按自营站点汇率折回（两边汇率不同也不变）", () => {
   const r = row(); r.rates = { ...r.rates, income: 7.2 };
-  const p = page({ rows: [r], fixedCostUsd: 700 / 6.8, fixedCostCny: 700, displayCurrency: "CNY" });
+  const p = page({ rows: [r], fixedCostUsd: 700 / 6.8, fixedCostCny: 700, displayCurrency: "CNY", financialSummary: { fixedCostCny: 700 } });
   assert.equal(pageMoney(p, "CNY").fixedCost, 700);
   assert.equal(pageMoney(p, "USD").fixedCost, 700 / 6.8);
   assert.equal(pageMoney(p, "CNY").fixedExact, true, "人民币原值：固定成本前面不带「≈」");
-  assert.equal(pageMoney(page({ rows: [r], fixedCostUsd: 100, displayCurrency: "CNY" }), "CNY").fixedExact, false, "接口没给人民币原值时才是折算的");
+  assert.equal(pageMoney(page({ rows: [r], fixedCostUsd: 100, displayCurrency: "CNY" }), "CNY").fixedCost, null, "核心结果缺失时保持未知，不在页面折算");
 });
 
 test("原因码翻字：「算应付成本」关着分固定了没有；一天不从整点开始写时差", () => {
@@ -214,6 +214,7 @@ const KEY = (name, extra = {}) => ({ tokenId: name, name, upstream: { stationId:
 test("名字下面的小字：只有一把 Key 写「上游 · Key ×倍率」（整数写 ×1.0、读不到倍率不写）；两把以上不写、下面挂 Key 行", () => {
   assert.equal(rowUpstream(chan("甲", 1, 1, { keys: [KEY("oai-16")] })), "awsb · oai-16 ×0.5");
   assert.equal(rowUpstream(chan("甲", 1, 1, { keys: [KEY("oai-16", { ratio: 1 })] })), "awsb · oai-16 ×1.0");
+  assert.equal(rowUpstream(chan("甲", 1, 1, { keys: [KEY("oai-16", { ratio: 0 })] })), "awsb · oai-16 ×0.0");
   assert.equal(rowUpstream(chan("甲", 1, 1, { keys: [KEY("oai-16", { ratio: null })] })), "awsb · oai-16");
   const two = chan("甲", 1, 1, { keys: [KEY("a"), KEY("b", { state: "swapped" })] });
   assert.equal(hasKeyRows(two), true); assert.equal(rowUpstream(two), "awsb", "两把以上只写上游名：在用那把 Key 的上游");
@@ -258,9 +259,9 @@ test("四个数：收入、上游成本、毛利、毛利率；按人民币时�
   const r = row({ rates: { income: 7, cost: 6, costBasis: "usage" } });
   const m = rowMoney(r, "CNY");
   assert.deepEqual([m.income, m.actual, m.gross.toFixed(2)], [14.6 * 7, 9.2 * 6, (14.6 * 7 - 9.2 * 6).toFixed(2)]);
-  assert.equal(pageMoney(page({ rows: [r] }), "CNY").income, 14.6 * 7);
+  assert.equal(pageMoney(page({ rows: [r], financialSummary: { incomeCny: 102.2 } }), "CNY").income, 102.2);
   assert.equal(signedMoney(-0.5, "CNY"), "−¥0.50");
-  assert.deepEqual(metrics(page({ rows: [r] }), cny).map((x) => x.value).slice(0, 3), ["¥102.20", "¥55.20", "¥47.00"]);
+  assert.deepEqual(metrics(page({ rows: [r], financialSummary: { incomeCny: 102.2, upstreamCostCny: 55.2, grossProfitCny: 47 } }), cny).map((x) => x.value).slice(0, 3), ["¥102.20", "¥55.20", "¥47.00"]);
   assert.equal(metrics(page({ rows: [], pageTotals: { incomeUsd: null, actualCostUsd: null, grossProfitUsd: null, grossMarginRate: null } }), ctx)[3].value, EMPTY, "没有渠道算进来：毛利率写「—」");
 });
 
@@ -312,7 +313,7 @@ test("运营总览的毛利一格（grossMetric）：今天、已固定、近 7 
   assert.equal(grossMetric(weekPage(), ctx).title, "近 7 天毛利");
   assert.equal(grossMetric(page({ fixedCostUsd: null, netProfitUsd: null }), ctx).lines[2], "固定成本算不出，净利先不算");
   const cny = { currency: "CNY", tz: TZ, now: NOW };
-  assert.equal(grossMetric(page({ rows: [row({ rates: { income: 7, cost: 6, costBasis: "usage" } })] }), cny).lines[2], "扣固定成本 ≈ ¥16.31 后，净利 ≈ ¥" + (14.6 * 7 - 9.2 * 6 - 2.33 * 7).toFixed(2));
+  assert.equal(grossMetric(page({ rows: [row({ rates: { income: 7, cost: 6, costBasis: "usage" } })], financialSummary: { incomeCny: 102.2, upstreamCostCny: 55.2, grossProfitCny: 47, fixedCostCny: 16.31, netProfitCny: 30.69 } }), cny).lines[2], "扣固定成本 ¥16.31 后，净利 ¥30.69");
 });
 
 test("页顶一句：今天上游成本读不到的行整行没算进合计，单独一句「其中 N 个渠道上游成本读不到，没算进来」；不算在「成本可能少算了」那个数里；单天、多天、两种提示同时有、再加需处理都对", () => {
@@ -398,4 +399,17 @@ test("数据截止时间未确认时，页顶说明不回退到当前时间", ()
   const caption = rangeCaption(todayPage({ asOf: null }), ctx);
   assert.match(caption, /数据截止时间未确认/);
   assert.doesNotMatch(caption, /0:00–14:30/);
+});
+
+test("页顶和合计使用核心已舍入结果，不重新相减造成一分钱漂移", () => {
+  const p = page({ rows: [row({ incomeUsd: 40883.893614, actualCostUsd: 35930.38743674,
+    incomeCny: 40883.893614, actualCostCny: 35930.38743674 })],
+    accountingTotals: { income: 40883.89, actual: 35930.39, gross: 4953.5, fixedCost: 0, net: 4953.5 },
+    financialSummary: { incomeCny: 40883.89, upstreamCostCny: 35930.39, grossProfitCny: 4953.5, fixedCostCny: 0, netProfitCny: 4953.5 } });
+  for (const currency of ["USD", "CNY"]) {
+    assert.deepEqual([pageMoney(p, currency).income, pageMoney(p, currency).actual, pageMoney(p, currency).gross], [40883.89, 35930.39, 4953.5]);
+    assert.match(totalsRow(p, { ...ctx, currency }).gross, /4,953\.50/);
+  }
+  const missing = pageMoney(page({ rows: p.rows }), "CNY");
+  assert.deepEqual([missing.income, missing.actual, missing.gross], [null, null, null]);
 });

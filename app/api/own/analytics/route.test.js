@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { financialSummaryFixture } from "../../../../server/test-support/financial-summary-fixture.js";
 import { registerHooks } from "node:module";
 
 const NOW = Date.parse("2026-10-20T04:00:00Z"); // 上海 12:00
@@ -28,6 +29,7 @@ function fixture(t, { failUsers = false, userCount = 2, resold = false, failReso
   const calls = [], controls = { onChannels: null };
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = new URL(input); calls.push(url);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
     let data;
     if (url.pathname === "/api/user/") {
       if (failUsers) return Response.json({ success: false, message: "temporarily unavailable" }, { status: 503 });
@@ -48,7 +50,10 @@ function fixture(t, { failUsers = false, userCount = 2, resold = false, failReso
     } else throw new Error(`unexpected path ${url.pathname}`);
     return Response.json({ success: true, data });
   });
-  return { own, calls, controls, rt: { store: { list: () => [own] }, history: { usedBetween: () => 0 } } };
+  const finance = financialSummaryFixture({ incomeCny: 123, upstreamCostCny: 41, fixedCostCny: 5, incomeDaily: [{ date: "2026-10-20", incomeCny: 123 }] });
+  const financialReads = [], rt = { store: { list: () => [own] }, history: { usedBetween: () => { throw new Error("不能估算财务成本"); } },
+    reconciliation: { profitPage: async (...args) => { financialReads.push(args); await controls.onChannels?.(); return { financialSummary: structuredClone(finance) }; } } };
+  return { own, calls, controls, rt, finance, financialReads };
 }
 
 test("自营业务手动刷新穿透结果和原始行缓存，只重读今天的动态部分", async (t) => {
@@ -67,118 +72,52 @@ test("自营业务手动刷新穿透结果和原始行缓存，只重读今天�
   assert.ok(reads.every((url) => Number(url.searchParams.get("start_timestamp")) === Date.parse("2026-10-20T00:00:00+08:00") / 1000));
 });
 
-test("自营站点现在关着收费记录：收入、毛利、净利不说数，原因写「自营站点不记收费记录了」（页面按钮「重新检查」靠这个码认），成本和用户照常", async (t) => {
+test("分析消费和统一核算金额不同时，收入、分日金额和净利只用统一结果", async (t) => {
   const f = fixture(t);
-  f.own.consumeLogOffPeriods = [{ fromMs: NOW - 3600000, toMs: null }];
   const { GET } = await ownAnalyticsRoute();
   const body = await (await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt)).json();
-  assert.equal(body.profit.incomeCny, null);
-  assert.equal(body.profit.profitCny, null);
-  assert.equal(body.profit.incomeUnconfirmed.errorCode, "OWN_CONSUME_LOG_OFF");
-  assert.ok(body.byUser.length > 0, "用户照常");
-  // 开回来以后（段关上了）：照常算
-  f.own.consumeLogOffPeriods = [{ fromMs: NOW - 3600000, toMs: NOW - 1800000 }];
-  const again = await (await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt)).json();
-  assert.equal(again.profit.incomeCny, 70);
+  assert.deepEqual(body.profit, f.finance);
+  assert.deepEqual(body.incomeDaily, f.finance.incomeDaily);
+  assert.equal(body.profit.profitCny, 77);
+  assert.equal(f.financialReads.length, 1);
+  assert.equal(f.calls.some((u) => u.pathname === "/api/data/self"), false);
 });
 
-test("自营站点以前有一段没记收费记录、现在已经开回来，所选范围碰到那一段：profit.consumeLogGap，收入照常显示；没碰到不带（总指挥 10-25）", async (t) => {
-  const f = fixture(t);
-  f.own.consumeLogOffPeriods = [{ fromMs: NOW - 3 * 86400000, toMs: NOW - 3 * 86400000 + 3600000 }];
-  const { GET } = await ownAnalyticsRoute();
-  const body = await (await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt)).json();
-  assert.equal(body.profit.consumeLogGap, true);
-  assert.equal(body.profit.incomeCny, 70, "收入照常显示");
-  f.rt._ownCache?.clear(); // 自营分析缓存 120 秒，换了站点配置要清
-  f.own.consumeLogOffPeriods = [{ fromMs: NOW - 20 * 86400000, toMs: NOW - 20 * 86400000 + 3600000 }];
-  const other = await (await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt)).json();
-  assert.equal(other.profit.consumeLogGap, undefined, "没碰到那一段不带");
-});
-
-for (const userCount of [2, 1101]) {
-  test(`真实自营分析：${userCount} 个用户时管理员自用日不产生收入`, async (t) => {
-    const f = fixture(t, { userCount });
-    const { GET } = await ownAnalyticsRoute();
-    const res = await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt);
-    const body = await res.json();
-    assert.equal(res.status, 200);
-    assert.equal(body.profit.incomeCny, 70);
-    assert.equal(body.profit.adminUsageCny, 700);
-    assert.equal(body.profit.profitCny, 70);
-    assert.equal(body.byUser.find((u) => u.user === "root").isAdmin, true);
-    assert.equal(body.incomeDailyApprox, false);
-    assert.deepEqual(body.incomeDaily.map((r) => r.incomeCny), [0, 0, 0, 0, 0, 0, 70]);
-    if (userCount === 1101) assert.equal(f.calls.filter((u) => u.pathname === "/api/user/").length, 12);
-  });
-}
-
-test("真实自营分析：角色目录 503 时页面照常打开——收入、毛利、净利是 null、说原因，成本照常；没有预收，说用户列表读不到；不缓存", async (t) => {
+test("用户目录读不到时，已核实的财务账不被用户分析改写", async (t) => {
   const f = fixture(t, { failUsers: true });
   const { GET } = await ownAnalyticsRoute();
-  const res = await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt);
-  const body = await res.json();
-  assert.equal(res.status, 200);
-  assert.equal(body.profit.incomeUnconfirmed.errorCode, "OWN_INCOME_UNCONFIRMED");
-  assert.equal(body.profit.error, undefined, "成本照常算，不是整块报错");
-  for (const key of ["incomeCny", "adminUsageCny", "grossProfitCny", "netProfitCny", "profitCny"]) assert.equal(body.profit[key], null, key);
-  assert.equal(typeof body.profit.upstreamCostCny, "number");
-  assert.equal(body.incomeDaily, null);
-  assert.equal(body.userBalances, null, "用户列表读不到时没有预收");
-  assert.ok(body.usersUnavailable.error, "说清楚用户列表为什么没有");
-  assert.ok(body.byModel.length > 0, "消费照常");
-  assert.deepEqual(body.byUser.map((u) => u.isAdmin), body.byUser.map(() => false));
-  assert.equal(f.rt._ownCache.size, 0, "刷新时要重新读");
-  assert.equal(f.rt._ownUsersCache, undefined);
+  const body = await (await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt)).json();
+  assert.deepEqual(body.profit, f.finance);
+  assert.equal(body.userBalances, null);
+  assert.ok(body.usersUnavailable.error);
+  assert.ok(body.byModel.length > 0);
 });
 
-test("真实自营分析：转售记录没读全、用户列表读得到时，预收和管理员标记照常，收入那几项是 null，不缓存", async (t) => {
-  const f = fixture(t, { resold: true, failResold: true });
+test("统一核算等待账单时保持未知，不用客户消费或转售消费补金额，也不缓存", async (t) => {
+  const f = fixture(t, { resold: true });
+  Object.assign(f.finance, { incomeCny: null, upstreamCostCny: null, profitCny: null, incomeDaily: [], incomeUnconfirmed: { errorCode: "WAITING_FOR_BILL" } });
   const { GET } = await ownAnalyticsRoute();
-  const res = await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt);
-  const body = await res.json();
-  assert.equal(res.status, 200);
-  assert.equal(body.profit.incomeUnconfirmed.errorCode, "OWN_INCOME_UNCONFIRMED");
-  assert.match(body.profit.incomeUnconfirmed.error, /stat unavailable|503/, "详细原因带上底层原文");
-  assert.equal(body.profit.incomeCny, null);
-  assert.deepEqual(body.profit.resoldKeys.map((k) => [k.username, k.tokenName, k.cny]), [["root", "sale", null]]);
-  assert.ok(Array.isArray(body.userBalances));
-  assert.equal(body.usersUnavailable, undefined);
-  assert.equal(body.byUser.find((u) => u.user === "root").isAdmin, true);
+  const body = await (await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt)).json();
+  assert.deepEqual(body.profit, f.finance);
+  assert.deepEqual(body.incomeDaily, []);
   assert.equal(f.rt._ownCache.size, 0);
 });
 
-test("真实自营分析：收入确认得了时照常缓存", async (t) => {
-  const f = fixture(t, { resold: true });
-  const { GET } = await ownAnalyticsRoute();
-  const res = await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt);
-  assert.equal(res.status, 200);
-  assert.equal(f.rt._ownCache.size, 1);
-});
-
-test("真实自营分析：转售 Key 的收入留在转售发生日，不挪到销售日", async (t) => {
-  const f = fixture(t, { resold: true });
-  const { GET } = await ownAnalyticsRoute();
-  const body = await (await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt)).json();
-  assert.equal(body.profit.incomeCny, 210);
-  assert.equal(body.profit.adminUsageCny, 560);
-  assert.equal(body.profit.resoldCny, 140);
-  assert.deepEqual(body.incomeDaily.map((r) => r.incomeCny), [0, 0, 0, 0, 0, 140, 70]);
-  assert.equal(body.incomeDaily.reduce((sum, d) => sum + d.incomeCny, 0), body.profit.incomeCny);
-});
-
-test("真实自营分析：读取渠道期间修改售价，分日收入和利润仍使用同一份售价快照", async (t) => {
-  const f = fixture(t);
-  f.controls.onChannels = () => { f.own.cnyPerUsd = 8; f.rt._ownCache.clear(); };
-  const { GET } = await ownAnalyticsRoute();
+test("重绑清缓存或核算代次变化后，自营分析重新读取同一核心结果", async (t) => {
+  const f = fixture(t), { GET } = await ownAnalyticsRoute();
   const request = () => new Request("https://local.test/api/own/analytics?range=7d");
+  await GET(request(), f.rt); await GET(request(), f.rt);
+  assert.equal(f.financialReads.length, 1);
+  f.rt._reconciliationBillingGeneration = 1;
+  f.finance.incomeCny = 234;
   const body = await (await GET(request(), f.rt)).json();
-  assert.equal(f.own.cnyPerUsd, 8, "实际配置已在等待点更新");
-  assert.equal(body.profit.incomeCny, 70);
-  assert.equal(body.station.cnyPerUsd, 7);
-  assert.equal(body.incomeDaily.reduce((sum, d) => sum + d.incomeCny, 0), body.profit.incomeCny);
-  assert.equal(f.rt._ownCache.size, 0, "旧口径完成后不重新填充已失效的缓存");
-  f.controls.onChannels = null;
-  const next = await (await GET(request(), f.rt)).json();
-  assert.equal(next.profit.incomeCny, 80, "下一次请求使用新售价");
-  assert.equal(next.incomeDaily.reduce((sum, d) => sum + d.incomeCny, 0), 80);
+  assert.equal(body.profit.incomeCny, 234);
+  assert.equal(f.financialReads.length, 2);
+});
+
+test("核算期间再次重绑，旧请求不能把失效的财务结果写回缓存", async (t) => {
+  const f = fixture(t), { GET } = await ownAnalyticsRoute();
+  f.controls.onChannels = () => { f.rt._reconciliationBillingGeneration = 2; f.rt._ownCache.clear(); };
+  await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt);
+  assert.equal(f.rt._ownCache.size, 0);
 });

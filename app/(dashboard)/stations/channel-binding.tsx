@@ -7,8 +7,7 @@ import { App, Button, Drawer, Grid, Input, Modal, Radio, Select } from "antd";
 import { api } from "../../../lib/client";
 import { describeError } from "../../../lib/error-copy";
 import { formatDayKey, formatZonedDateTime } from "../../../lib/format";
-import { DEFAULT_BUSINESS_TIME_ZONE, dayKeyInTz } from "../../../lib/business-time";
-import { channelChoices, defaultChannelId, keyChoices } from "../../../lib/channel-binding.js";
+import { channelChoices, defaultChannelId, keyChoices, rotationInstants, rotationWallTime } from "../../../lib/channel-binding.js";
 import { CHANNEL_BINDING } from "../../../lib/channel-binding-text";
 import { Icon, Sym } from "../../components/icons";
 import { useDrawerEscape } from "../../components/drawer-escape";
@@ -17,6 +16,7 @@ export type ChannelOption = {
   channelId: number; name: string; address: string; enabled: boolean; ruleId: string | null; upstreamStationId: string | null; tokenId: number | null; tokenName: string | null;
   tokenGroup: string | null; sinceDay: string | null; suggestedUpstreamId: string | null;
   tokenRatio?: number | null; tokenRatioReadAt?: number | null;
+  rotation?: { upstreamStationId: string; tokenId: number; lastConfirmedAtMs: number | null; observedByMs: number | null; multipleChanges?: boolean };
 };
 export type ChannelOptions = { ok: true; channels: ChannelOption[]; upstreams: { id: string; name: string }[] } | { ok: false; code: string };
 
@@ -94,26 +94,23 @@ export function ChannelsDrawer({ upstream, channels, purchaseRate, tz, onClose, 
 }
 
 // 挑 Key 的下拉（绑定渠道、换 Key 两个小窗口共用）：打开小窗口时现读一次这个上游的 Key 列表（force=true，不吃 5 分钟缓存；平时不读），
-// 能选的在前，不能选的也列出来、灰着点不了、后面一句原因（名字重复 / 已绑在哪个渠道 / 已停用、已过期、额度用完了）
+// 能选的在前，不能选的也列出来、灰着点不了、后面一句原因（名字重复 / 已停用、已过期、额度用完了）
 export type KeyOption = { value: number; label: string; disabled?: boolean; reason?: string };
 export type KeyOptions = { options: KeyOption[]; usable: number };
 const keyReasonText = (reason: { code: string; channel?: string; count?: number; name?: string }) => {
   const R = CHANNEL_BINDING.keyReason;
-  return reason.code === "USED" ? R.used(reason.channel ?? "") : reason.code === "DUPLICATE" ? R.duplicate(reason.count ?? 0, reason.name ?? "") : reason.code === "EXPIRED" ? R.expired : reason.code === "EXHAUSTED" ? R.exhausted : R.disabled;
+  if (reason.code === "KEY_GROUP_UNSUPPORTED") return describeError({ code: reason.code }).text;
+  return reason.code === "DUPLICATE" ? R.duplicate(reason.count ?? 0, reason.name ?? "") : reason.code === "EXPIRED" ? R.expired : reason.code === "EXHAUSTED" ? R.exhausted : R.disabled;
 };
-async function loadKeyOptions(upstreamId: string, channels: ChannelOption[], exceptTokenId: number | null = null): Promise<KeyOptions> {
+async function loadKeyOptions(upstreamId: string, exceptTokenId: number | null = null): Promise<KeyOptions> {
   const metadata: any = await api(`/api/reconciliation/upstreams/${encodeURIComponent(upstreamId)}/keys?force=true`);
   // 强制读时读不到 Key 目录，后台不报错、给空列表加这个原因：当成读失败
   if (!metadata?.tokens?.length && metadata?.capability?.reason === "KEY_METADATA_UNAVAILABLE") throw new Error("KEY_METADATA_UNAVAILABLE");
-  const usedBy = new Map<number, string>();
-  for (const item of channels) if (item.upstreamStationId === upstreamId && item.tokenId != null) usedBy.set(Number(item.tokenId), item.name);
-  const { usable, blocked } = keyChoices(metadata?.tokens, usedBy, { platform: metadata?.platform, exceptTokenId });
+  const { usable, blocked } = keyChoices(metadata?.tokens, { platform: metadata?.platform, exceptTokenId });
   const label = (token: any) => CHANNEL_BINDING.keyOf(token.name, token.group);
   return { usable: usable.length, options: [...usable.map((token: any) => ({ value: token.id as number, label: label(token) })),
     ...blocked.map(({ token, reason }: any) => ({ value: token.id as number, label: label(token), disabled: true, reason: keyReasonText(reason) }))] };
 }
-// 选中一把 Key 时核一下用量（GET /api/reconciliation/channels/key-usage，只读上游一个请求，渠道收入读已经存着的小时桶；后台 1 分钟内同一把 Key 不重复读）：
-// 渠道最近 24 小时有收入、这把 Key 最近 24 小时没有用量时返回 true，在下拉框下面提醒一句，不拦；查不到（没有桶、上游读失败）不提醒、不报错
 function useKeyIdleHint(ownStationId: string, channelId: number | null | undefined, upstreamId: string | null | undefined, tokenId: number | null) {
   const [idle, setIdle] = useState(false);
   useEffect(() => {
@@ -139,7 +136,7 @@ function KeySelect({ aria, placeholder, value, keys, failed, disabled, onChange 
   />;
 }
 
-// 「绑定渠道」：搜索框 + 固定高的渠道列表（你站上还没绑的；地址对得上这个上游的一组在前；已禁用的默认不列）+ Key 下拉（这个上游里还能绑的；只剩一把时替用户选好）
+// 「绑定渠道」：搜索框 + 固定高的渠道列表（你站上还没绑的；地址对得上这个上游的一组在前；已禁用的默认不列）+ Key 下拉（这个上游里可用的）
 export function BindChannelModal({ upstream, ownStationId, options, onClose, onDone }: {
   upstream: Upstream | null; ownStationId: string; options: ChannelOptions | null; onClose: () => void; onDone: () => void | Promise<void>;
 }) {
@@ -151,34 +148,33 @@ export function BindChannelModal({ upstream, ownStationId, options, onClose, onD
   const [tokenId, setTokenId] = useState<number | null>(null);
   const [keys, setKeys] = useState<KeyOptions | null>(null);
   const [failed, setFailed] = useState(false);
-  const [hint, setHint] = useState(false);
   const [saving, setSaving] = useState(false);
   const M = CHANNEL_BINDING.bindModal;
   const choices = useMemo(() => (upstream ? channelChoices(channels, upstream.id, { query, showDisabled }) : null), [channels, upstream, query, showDisabled]);
-  const idleHint = useKeyIdleHint(ownStationId, channelId, upstream?.id, tokenId);
 
   useEffect(() => { // 每次打开：只有一个启用的渠道对得上才替用户选好
     if (!upstream) return;
-    setChannelId(defaultChannelId(channels, upstream.id)); setQuery(""); setShowDisabled(false); setTokenId(null); setKeys(null); setFailed(false); setHint(false); setSaving(false);
+    setChannelId(defaultChannelId(channels, upstream.id)); setQuery(""); setShowDisabled(false); setTokenId(null); setKeys(null); setFailed(false); setSaving(false);
   }, [upstream?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!upstream) return;
     let alive = true;
-    loadKeyOptions(upstream.id, channels).then((loaded) => {
+    loadKeyOptions(upstream.id).then((loaded) => {
       if (!alive) return;
       setKeys(loaded);
-      if (loaded.usable === 1) { setTokenId(loaded.options.find((item) => !item.disabled)!.value); setHint(true); } else { setTokenId(null); setHint(false); }
+      if (loaded.usable === 1) setTokenId(loaded.options[0].value);
     }).catch(() => { if (alive) { setKeys(null); setFailed(true); } });
     return () => { alive = false; };
   }, [upstream?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!upstream) return null;
   // 选中的渠道被搜索挡住、或被收起的已禁用挡住时，不算选着
   const channel = choices?.visible.find((item) => item.channelId === channelId) ?? null;
+  const idleHint = useKeyIdleHint(ownStationId, channel?.channelId, upstream?.id, tokenId);
+  if (!upstream) return null;
   const submit = async () => {
     setSaving(true);
     try {
-      const result: any = await api("/api/reconciliation/channels/select-key", { body: { ownStationId, channelId: channel?.channelId, upstreamStationId: upstream.id, tokenId } });
-      message.success(CHANNEL_BINDING.done.bound(channel?.name ?? "", upstream.name) + boundNote(result));
+      await api("/api/reconciliation/channels/select-key", { body: { ownStationId, channelId: channel?.channelId, upstreamStationId: upstream.id, tokenId } });
+      message.success(CHANNEL_BINDING.done.bound(channel?.name ?? "", upstream.name));
       onClose();
       await onDone();
     } catch (error: any) {
@@ -214,86 +210,93 @@ export function BindChannelModal({ upstream, ownStationId, options, onClose, onD
     </Radio.Group>
     {choices?.disabledCount ? <button type="button" className="jy-link-btn jy-bind-toggle" aria-expanded={showDisabled} onClick={() => setShowDisabled((on) => !on)}>{showDisabled ? M.hideDisabled : M.showDisabled(choices.disabledCount)}</button> : null}
     <label className="jy-bind-label">{M.key}</label>
-    <KeySelect aria={M.key} placeholder={M.keyPlaceholder} value={tokenId} keys={keys} failed={failed} disabled={saving} onChange={(value) => { setTokenId(value); setHint(false); }} />
-    {hint ? <p className="jy-caption jy-bind-hint">{M.onlyOne}</p> : null}
+    <KeySelect aria={M.key} placeholder={M.keyPlaceholder} value={tokenId} keys={keys} failed={failed} disabled={saving} onChange={setTokenId} />
+    {keys?.usable === 1 ? <p className="jy-caption jy-bind-hint">{CHANNEL_BINDING.bindModal.onlyOne}</p> : null}
     {idleHint && channel ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{CHANNEL_BINDING.keyIdleHint(channel.name)}</p> : null}
     {failed ? <p className="jy-caption jy-bind-hint">{M.keysFailed}</p> : null}
   </Modal>;
 }
 
-// 「换 Key」：渠道已经绑着，选新的一把就换，不用先解绑。系统自己查新 Key 从哪天开始有用量（后台 select-key 返回 fromDay、recomputedDays、tooOld、noRecentUsage）；
-// 新 Key 下拉和绑定小窗口同一套（还能用、没绑别的渠道、不含现在这把）
-export function SwapKeyModal({ channel, upstream, ownStationId, options, onClose, onDone }: {
-  channel: ChannelOption | null; upstream: Upstream | null; ownStationId: string; options: ChannelOptions | null; onClose: () => void; onDone: () => void | Promise<void>;
+export function SwapKeyModal({ channel, upstream, ownStationId, options, tz, onClose, onDone }: {
+  channel: ChannelOption | null; upstream: Upstream | null; ownStationId: string; options: ChannelOptions | null; tz: string; onClose: () => void; onDone: () => void | Promise<void>;
 }) {
-  const { message, notification } = App.useApp();
-  const channels = options?.ok ? options.channels : [];
+  const { message } = App.useApp();
+  const rotation = channel?.rotation;
+  const [targetId, setTargetId] = useState(rotation?.upstreamStationId || channel?.upstreamStationId || upstream?.id);
+  const [changeMode, setChangeMode] = useState<"rotate" | "correct">("rotate");
+  const [openedAt] = useState(() => Math.floor(Date.now() / 1000) * 1000);
+  const [wall, setWall] = useState(() => rotation ? "" : rotationWallTime(openedAt, tz));
+  const [fold, setFold] = useState<number | null>(openedAt);
+  const instants = useMemo(() => rotationInstants(wall, tz), [wall, tz]);
+  const effectiveAtMs = instants.length === 1 ? instants[0] : instants.find((at) => at === fold);
   const [tokenId, setTokenId] = useState<number | null>(null);
   const [keys, setKeys] = useState<KeyOptions | null>(null);
   const [failed, setFailed] = useState(false);
-  const [hint, setHint] = useState(false);
   const [saving, setSaving] = useState(false);
   const M = CHANNEL_BINDING.swapModal;
-  const idleHint = useKeyIdleHint(ownStationId, channel?.channelId, upstream?.id, tokenId);
+  const timeError = changeMode === "correct" ? null : rotation?.multipleChanges ? "待确认期间换过多次 Key，无法用一个时间分清费用。受影响的账单暂不计入利润。" : !wall ? M.required : !instants.length ? M.invalid
+    : effectiveAtMs == null ? "这个钟点出现两次，请选择实际使用的时区偏移。" : effectiveAtMs > Date.now() ? M.future
+    : (rotation?.lastConfirmedAtMs != null && effectiveAtMs < rotation.lastConfirmedAtMs) || (rotation?.observedByMs != null && effectiveAtMs > rotation.observedByMs) ? M.outOfRange : null;
   useEffect(() => {
-    if (!channel || !upstream) return;
+    if (!channel || !targetId) return;
     let alive = true;
-    setTokenId(null); setKeys(null); setFailed(false); setHint(false); setSaving(false);
-    loadKeyOptions(upstream.id, channels, channel.tokenId).then((loaded) => {
+    setTokenId(null); setKeys(null); setFailed(false);
+    loadKeyOptions(targetId, targetId === channel.upstreamStationId && !rotation?.multipleChanges ? channel.tokenId : null).then((loaded) => {
       if (!alive) return;
       setKeys(loaded);
-      if (loaded.usable === 1) { setTokenId(loaded.options.find((item) => !item.disabled)!.value); setHint(true); }
+      if (targetId === rotation?.upstreamStationId) {
+        if (loaded.options.some((item) => !item.disabled && item.value === rotation.tokenId)) setTokenId(rotation.tokenId);
+      } else if (loaded.usable === 1) setTokenId(loaded.options[0].value);
     }).catch(() => { if (alive) { setKeys(null); setFailed(true); } });
     return () => { alive = false; };
-  }, [channel?.channelId, upstream?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [channel, targetId, rotation]);
+  const idleHint = useKeyIdleHint(ownStationId, channel?.channelId, targetId, tokenId);
   if (!channel || !upstream) return null;
+  const upstreams = options?.ok ? options.upstreams : [upstream];
   const submit = async () => {
+    if (!targetId || !tokenId || !channel.ruleId || timeError) return;
     setSaving(true);
     try {
-      const result: any = await api("/api/reconciliation/channels/select-key", { body: { ownStationId, channelId: channel.channelId, upstreamStationId: upstream.id, tokenId } });
+      await api("/api/reconciliation/channels/select-key", { body: { ownStationId, channelId: channel.channelId, upstreamStationId: targetId, tokenId,
+        changeMode, expectedRuleId: channel.ruleId, ...(changeMode === "rotate" && { effectiveAtMs }) } });
       const next = keys?.options.find((item) => item.value === tokenId)?.label.split(" · ")[0] ?? "";
-      const note = swapNote(next, result);
-      if (note.persistent) notification.success({ message: note.text, duration: 0, placement: "top" }); else message.success(note.text);
+      message.success(CHANNEL_BINDING.swapDone.plain(next));
       onClose();
       await onDone();
     } catch (error: any) {
-      message.error(describeError({ code: error?.code, message: error?.message }).text);
+      message.error(["KEY_ROTATION_TIME_INVALID", "KEY_ROTATION_PLAN_CHANGED"].includes(error?.code) ? error.message : describeError({ code: error?.code, message: error?.message }).text);
+      if (error?.code === "KEY_ROTATION_PLAN_CHANGED") { onClose(); await onDone(); }
     } finally { setSaving(false); }
   };
-  return <Modal open centered title={M.title} okText={M.ok} cancelText={M.cancel} okButtonProps={{ disabled: tokenId == null }} confirmLoading={saving} cancelButtonProps={{ disabled: saving }} onCancel={() => { if (!saving) onClose(); }} onOk={() => void submit()} width="min(520px, calc(100vw - 24px))" className="jy-swap-modal" destroyOnHidden>
-    <p className="jy-caption">{M.sub(channel.name, upstream.name)}</p>
+  return <Modal open centered title={M.title} okText={changeMode === "correct" ? M.correctOk : M.ok} cancelText={M.cancel} okButtonProps={{ disabled: tokenId == null || !!timeError, danger: changeMode === "correct" }} confirmLoading={saving} cancelButtonProps={{ disabled: saving }} onCancel={() => { if (!saving) onClose(); }} onOk={() => void submit()} width="min(520px, calc(100vw - 24px))" className="jy-swap-modal" destroyOnHidden>
+    <p className="jy-caption">{M.sub(channel.name, upstreams.find((item) => item.id === channel.upstreamStationId)?.name || upstream.name)}</p>
     <label className="jy-bind-label">{M.current}</label>
     <div className="jy-swap-current">{channel.tokenName ? CHANNEL_BINDING.keyOf(channel.tokenName, channel.tokenGroup) : ""}</div>
+    <label className="jy-bind-label">{M.upstream}</label>
+    <Select aria-label={M.upstream} className="jy-bind-select" disabled={saving} value={targetId} onChange={(id) => { setTokenId(null); setKeys(null); setTargetId(id); }}
+      options={upstreams.map((item) => ({ value: item.id, label: item.name }))} />
     <label className="jy-bind-label">{M.next}</label>
-    <KeySelect aria={M.next} placeholder={M.nextPlaceholder} value={tokenId} keys={keys} failed={failed} disabled={saving} onChange={(value) => { setTokenId(value); setHint(false); }} />
-    {hint ? <p className="jy-caption jy-bind-hint">{CHANNEL_BINDING.bindModal.onlyOne}</p> : null}
+    <KeySelect aria={M.next} placeholder={M.nextPlaceholder} value={tokenId} keys={keys} failed={failed} disabled={saving} onChange={setTokenId} />
+    {keys?.usable === 1 && tokenId != null ? <p className="jy-caption jy-bind-hint">{CHANNEL_BINDING.bindModal.onlyOne}</p> : null}
     {idleHint && channel ? <p className="jy-caption jy-bind-hint jy-bind-hint-warn" role="status">{CHANNEL_BINDING.keyIdleHint(channel.name)}</p> : null}
-    <p className="jy-swap-note"><Sym kind="info" /><span>{M.note}</span></p>
+    <label className="jy-bind-label">{M.mode}</label>
+    <Radio.Group aria-label={M.mode} value={changeMode} disabled={saving} onChange={(event) => setChangeMode(event.target.value)}>
+      <Radio value="rotate">{M.rotate}</Radio><Radio value="correct">{M.correct}</Radio>
+    </Radio.Group>
+    <p className="jy-caption jy-bind-hint">{changeMode === "rotate" ? M.rotationHelp : M.correctionHelp}</p>
+    {changeMode === "rotate" && <>
+      <label className="jy-bind-label" htmlFor="jy-rotation-time">{M.effective}（{tz}）</label>
+      <Input id="jy-rotation-time" type="datetime-local" step="0.001" value={wall} disabled={saving} onChange={(event) => { setWall(event.target.value); setFold(null); }}
+        aria-invalid={!!wall && !!timeError} aria-describedby={timeError ? "jy-rotation-error" : undefined} />
+      {instants.length > 1 && <Radio.Group aria-label="选择时区偏移" value={fold} disabled={saving} onChange={(event) => setFold(event.target.value)}>
+        {instants.map((at) => <Radio key={at} value={at}>{new Intl.DateTimeFormat("zh-CN", { timeZone: tz, timeZoneName: "shortOffset", hour: "2-digit", minute: "2-digit" }).format(at)}</Radio>)}
+      </Radio.Group>}
+      {rotation?.lastConfirmedAtMs != null && <p className="jy-caption jy-bind-hint">{M.lastOld}　{rotationWallTime(rotation.lastConfirmedAtMs, tz).replace("T", " ")}</p>}
+      {rotation?.observedByMs != null && <p className="jy-caption jy-bind-hint">{M.firstNew}　{rotationWallTime(rotation.observedByMs, tz).replace("T", " ")}</p>}
+      {timeError && <p id="jy-rotation-error" className="jy-caption jy-bind-hint" role="status">{timeError}</p>}
+    </>}
     {saving ? <p className="jy-caption jy-swap-working" role="status">{M.working}</p> : null}
   </Modal>;
-}
-
-// 绑定好以后，往前查到了新 Key 从哪天开始有用量（重新绑回最近解绑的渠道，后台返回 fromDay、recomputedDays）：后面接「，从 10月27日起按这把 Key 算，补算了 2 天」；
-// 没有 fromDay、从今天起、最近都没有用量时什么也不接
-export function boundNote(result: any): string {
-  const D = CHANNEL_BINDING.done;
-  if (!result?.fromDay || result.noRecentUsage || String(result.fromDay) === dayKeyInTz(Date.now(), DEFAULT_BUSINESS_TIME_ZONE)) return "";
-  const days = Array.isArray(result.recomputedDays) ? result.recomputedDays.length : Number(result.recomputedDays) || 0;
-  return D.boundFrom(formatDayKey(String(result.fromDay), DEFAULT_BUSINESS_TIME_ZONE)) + (days > 0 ? D.boundRecomputed(days) : "");
-}
-
-// 换好以后顶上的提示：后台返回 fromDay（新 Key 第一天有用量的那天，YYYY-MM-DD）、recomputedDays（补算的天，数或日期列表）、tooOld（31 天以前没自动重算的 { from, to }）、noRecentUsage；
-// 字段没有（后台还没带）时只写「已换成 xxx」。有没自动重算的日子时提示不自动消失
-export function swapNote(key: string, result: any): { text: string; persistent: boolean } {
-  const D = CHANNEL_BINDING.swapDone;
-  if (result?.noRecentUsage) return { text: D.noRecentUsage(key), persistent: false };
-  if (!result?.fromDay) return { text: D.plain(key), persistent: false };
-  const days = Array.isArray(result.recomputedDays) ? result.recomputedDays.length : Number(result.recomputedDays) || 0;
-  const today = dayKeyInTz(Date.now(), DEFAULT_BUSINESS_TIME_ZONE);
-  const tooOld = result.tooOld;
-  let text = days === 0 && !tooOld?.from && String(result.fromDay) === today ? D.fromToday(key) : D.from(key, formatDayKey(String(result.fromDay), DEFAULT_BUSINESS_TIME_ZONE)) + (days > 0 ? D.recomputed(days) : "");
-  if (tooOld?.from) text += `。${D.tooOld(formatDayKey(String(tooOld.from), DEFAULT_BUSINESS_TIME_ZONE), formatDayKey(String(tooOld.to ?? tooOld.from), DEFAULT_BUSINESS_TIME_ZONE))}`;
-  return { text, persistent: !!tooOld?.from };
 }
 
 // 「解绑「高速 A」？」

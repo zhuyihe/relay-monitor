@@ -264,6 +264,7 @@ export class Store {
       s.authVersion = Number.isSafeInteger(s.authVersion) && s.authVersion > 0 ? s.authVersion : 1;
       // 所有监控上游默认计入利润成本；仅显式关闭的观察/重复汇总节点排除。
       s.includeInProfit = s.includeInProfit !== false;
+      if (!s.profitInclusionChanges?.length) s.profitInclusionChanges = [{ effectiveAtMs: Date.now(), included: s.includeInProfit }];
       if (!s.monitorEnabled) s.isOwn = false;
       delete s.costGateway;
       if (!Array.isArray(s.fixedPurchases)) {
@@ -633,6 +634,7 @@ export class Store {
 
   async add(input, { verifiedIdentity = null, onboardingOrigin, guard } = {}) {
     const session = importedSub2Session(input);
+    const included = input.monitorEnabled !== false && input.includeInProfit !== false;
     const station = {
       id: uid("st"),
       name: String(input.name || "未命名上游").trim(),
@@ -652,7 +654,8 @@ export class Store {
       // 自有站渠道可能使用容器域名、内网 IP 等地址；别名参与利润成本归属匹配。
       costAliases: sanitizeCostAliases(input.costAliases),
       // 即使不出现在 New API 渠道列表，也按本站用量/余额下降计入利润成本。
-      includeInProfit: input.monitorEnabled !== false && input.includeInProfit !== false,
+      includeInProfit: included,
+      profitInclusionChanges: [{ effectiveAtMs: Date.now(), included }],
       // 我自己的中转站：启用「我的站点」下游用量分析（需管理员令牌）
       isOwn: input.monitorEnabled !== false && !!input.isOwn,
       // 不再续费：余额低于阈值时仅提醒一次，不再发送耗尽/ETA/持续余额提醒
@@ -721,7 +724,13 @@ export class Store {
       if ("lowBalanceUsd" in patch) s.lowBalanceUsd = numOrNull(patch.lowBalanceUsd);
       if ("cnyPerUsd" in patch) s.cnyPerUsd = numOrNull(patch.cnyPerUsd);
       if ("costAliases" in patch) s.costAliases = sanitizeCostAliases(patch.costAliases);
-      if ("includeInProfit" in patch) s.includeInProfit = patch.includeInProfit !== false;
+      if ("includeInProfit" in patch && (patch.includeInProfit !== false) !== (s.includeInProfit !== false)) {
+        const changes = s.profitInclusionChanges || [];
+        const included = patch.includeInProfit !== false;
+        s.profitInclusionChanges = [...changes, { effectiveAtMs: Date.now(), included,
+          ...(changes.length ? {} : { previousIncluded: s.includeInProfit !== false }) }];
+        s.includeInProfit = included;
+      }
       if ("isOwn" in patch) s.isOwn = !!patch.isOwn;
       if ("monitorEnabled" in patch) s.monitorEnabled = patch.monitorEnabled !== false;
       if (patch.archived === false) s.archivedAt = null;
@@ -736,7 +745,11 @@ export class Store {
       }
       if ("fixedPurchases" in patch) s.fixedPurchases = sanitizePurchases(patch.fixedPurchases) || [];
       if ("resoldAdminKeys" in patch) s.resoldAdminKeys = sanitizeResoldKeys(patch.resoldAdminKeys) || [];
-      if ("keyAgentUrl" in patch) s.keyAgentUrl = assertKeyAgentUrl(patch.keyAgentUrl);
+      if ("keyAgentUrl" in patch) {
+        const url = assertKeyAgentUrl(patch.keyAgentUrl);
+        if (url && s.keyAgentSecret && !sameEndpoint(s.keyAgentUrl, url) && !String(patch.keyAgentSecret ?? "").trim()) throw endpointChangedError();
+        s.keyAgentUrl = url;
+      }
       if ("accountUse" in patch) s.accountUse = normalizeAccountUse(patch.accountUse);
       // 留空代表沿用已保存的令牌（和上游访问令牌、Key 一个规矩）；换了填的要先过强度检查，太弱不让存
       if ("keyAgentSecret" in patch) {

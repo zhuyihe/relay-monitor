@@ -5,7 +5,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { Button } from "antd";
 import { failureSentence } from "../../lib/error-copy";
-import { INCOME_UNREAD, MINUS, OWN_STATION_UNSET_HINT, OWN_STATION_UNSET_TITLE, formatMoney, formatPct, splitTotal } from "../../lib/format";
+import { EMPTY, INCOME_UNREAD, MINUS, OWN_STATION_UNSET_HINT, OWN_STATION_UNSET_TITLE, formatMoney, formatPct, splitTotal } from "../../lib/format";
 import { isLoss } from "../../lib/profit";
 import { workflowAction, workflowActionMeta } from "../../lib/workflow-actions";
 import { ErrorDetail, noteOf } from "./error-detail";
@@ -36,6 +36,7 @@ export const EQ_TEXT = Object.freeze({
 // 下方写「读不到自营站点的收入：原因。这里只算成本。」[刷新] 和「查看详细原因」。运营总览、自营业务、成本估算共用
 export function incomeUnreadProps(error: unknown, onRetry?: () => void) {
   const note = noteOf(error);
+  if ((error as { errorCode?: string })?.errorCode === "NO_INCLUDED_GROUPS") return { unconfigured: true, revenueEmpty: EMPTY, profitNote: "", notice: note.text };
   // 自营站点不记收费记录：按钮是「重新检查」（点了才再读一次站点的设置，转圈、就地提示），读完再刷新
   const recheck = (error as any)?.errorCode === "OWN_CONSUME_LOG_OFF";
   return {

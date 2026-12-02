@@ -140,10 +140,11 @@ type AccountCenterProps = {
   reloadToken: number;
   openEditor: (station: any) => void;
   openTrend: (station: any) => void;
+  openSwapKey: (search: string) => void;
 };
 
 export function useAccountCenter({
-  stations, types, loadingMeta, compact, loaded, loadingList, loadError, reload, reloadToken, openEditor, openTrend,
+  stations, types, loadingMeta, compact, loaded, loadingList, loadError, reload, reloadToken, openEditor, openTrend, openSwapKey,
 }: AccountCenterProps): {
   destination: WorkflowDestination | null;
   // 每次在页面内打开新的处理目标时递增，供依赖目标的区块重新定位
@@ -500,7 +501,7 @@ export function useAccountCenter({
         {active ? (
           <div className="jy-accounts-actions">
             <Button size="small" disabled={purposeLocked} aria-label={`${EDIT_BINDING.label} ${target}`} onClick={() => setEditTarget({ ruleId: association.ruleId, title: keyTitle(key), seq: ++editSeq.current, fixedCost })}>{EDIT_BINDING.label}</Button>
-            <Button size="small" disabled={purposeLocked} aria-label={`${SWAP_KEY.label} ${target}`} onClick={() => openWorkflow(`/stations?action=coverage&ruleId=${encodeURIComponent(association.ruleId)}`)}>{SWAP_KEY.label}</Button>
+            <Button size="small" disabled={purposeLocked || !association.channels.length} aria-label={`${SWAP_KEY.label} ${target}`} onClick={() => openSwapKey(`?action=swap-key&stationId=${encodeURIComponent(association.upstreamStationId)}&channelId=${association.channels[0].channelId}`)}>{SWAP_KEY.label}</Button>
             <Button size="small" danger disabled={purposeLocked} aria-label={`${UNBIND.label} ${target}`} onClick={() => { setPurposeError(null); setPurposeTarget({ keyLabel: keyTitle(key), association }); }}>{UNBIND.label}</Button>
           </div>
         ) : null}

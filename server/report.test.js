@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { financialSummaryFixture } from "./test-support/financial-summary-fixture.js";
 import { Store } from "../db/store.js";
 import { BRAND, NOTIFY_KEYWORD } from "../lib/brand.js";
 import { buildReport, reportDayWindow, sendReport, startReportScheduler } from "./report.js";
@@ -37,13 +38,14 @@ function setup(t, { now = START, own = true, channels = ["a", "b"] } = {}) {
   store.data.settings = { ...store.settings, dailyReport: { enabled: true, time: "09:00", channelIds: [], lastSent: null } };
   store.data.stations = own ? [{ id: "own", type: "newapi", isOwn: true, name: "Own", baseUrl: "https://source.example", accessToken: "test", cnyPerUsd: 1 }] : [];
   store.data.notifications.channels = channels.map((id) => ({ id, type: "webhook", name: id, config: { url: `https://notify.example/${id}` } }));
-  const rt = { store, history: {} };
+  const rt = { store, history: {}, reconciliation: { profitPage: async () => ({ financialSummary: financialSummaryFixture() }) } };
   const deliveries = [];
   const sentBodies = [];
   const failures = new Set();
   const controls = { beforeData: null, afterDelivery: null };
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
     if (url.hostname === "notify.example") {
       const id = url.pathname.slice(1);
       deliveries.push(id);
@@ -198,6 +200,7 @@ for (const [name, periods, expected] of [
   test(`日报：自营站点${name}，收入、利润写原因不当真报（用语规范 §8.1，审核第一轮 中-5）`, async (t) => {
     const h = setup(t, { channels: ["a"] });
     h.rt.store.data.stations[0].consumeLogOffPeriods = periods;
+    h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture(expected ? { incomeCny: null, netProfitCny: null, incomeUnconfirmed: { errorCode: name === "现在还关着" ? "OWN_CONSUME_LOG_OFF" : "OWN_CONSUME_LOG_GAP" } } : {}) });
     await sendReport(h.rt);
     const body = h.sentBodies.at(-1).body;
     if (expected) assert.ok(body.includes(`没读到（${expected}）`), body);
@@ -214,61 +217,41 @@ test("立即发送：返回每个渠道的结果列表", async (t) => {
   assert.deepEqual(h.deliveries, ["a", "b"]);
 });
 
-test("角色目录读不到时日报照发：收入、管理员自用、毛利、净利、预收写「没读到」，不写虚假的收入和利润，别的照常", async (t) => {
+test("日报：账单不完整时保留统一核算金额，说明只含已确认部分，标记为降级", async (t) => {
   const h = setup(t);
-  // 一个包月上游（固定成本 ¥10/天）、一个不算进利润的上游（口径提示）；昨天 root、customer 有消费
-  h.rt.store.data.stations.push(
-    { id: "fixed-up", type: "newapi-key", name: "包月上游", cnyPerUsd: 7, fixedPurchases: [{ amount: 300, days: 30, startDate: "2026-10-01" }] },
-    { id: "skip-up", type: "newapi", name: "不算的上游", includeInProfit: false });
-  const { dayStart } = reportDayWindow();
-  const sent = [];
-  t.mock.method(globalThis, "fetch", async (input, init) => {
-    const url = new URL(input);
-    if (url.host === "notify.example") { sent.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
-    if (url.pathname === "/api/user/") return Response.json({ success: false, message: "unavailable" }, { status: 503 });
-    if (url.pathname === "/api/data/users") return Response.json({ success: true, data: [
-      { username: "root", created_at: (dayStart + 3600000) / 1000, quota: 2 * 500000, token_used: 1, count: 1 },
-      { username: "customer", created_at: (dayStart + 7200000) / 1000, quota: 1 * 500000, token_used: 1, count: 1 },
-    ] });
+  h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture({
+    incomeCny: 123, upstreamCostCny: 41, complete: false,
+    warnings: ["部分渠道账单未读全，金额仅含已确认部分"], warningCodes: ["partial_billing"],
+  }) });
+  const report = await buildReport(h.rt);
+  assert.match(report.text, /收入：¥123\.00/);
+  assert.match(report.text, /净利：¥82\.00/);
+  assert.match(report.text, /部分渠道账单未读全，金额仅含已确认部分/);
+  assert.equal(report.degraded, true);
+});
+
+test("用户分析读不到角色时，日报仍使用统一核算的已确认金额", async (t) => {
+  const h = setup(t);
+  const summary = financialSummaryFixture({ incomeCny: 123, upstreamCostCny: 41, fixedCostCny: 5 });
+  h.rt.reconciliation.profitPage = async () => ({ financialSummary: summary });
+  t.mock.method(globalThis, "fetch", async (input, init) => { const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
+    if (url.host === "notify.example") { h.sentBodies.push(JSON.parse(init.body)); return Response.json({}); }
+    if (url.pathname === "/api/user/") return Response.json({ success: false }, { status: 503 });
     return Response.json({ success: true, data: [] });
   });
-  const result = await sendReport(h.rt);
-  assert.equal(result.ok, true);
-  assert.equal(sent.length, 2);
-  const { body } = sent[0];
-  assert.match(body, /收入、管理员自用、毛利、净利：没读到（用户身份或转售记录没读全）/);
-  // 两项成本、口径提示、成本明细照常
-  assert.match(body, /上游成本：¥0\.00 ｜ 固定成本：¥10\.00/);
-  assert.match(body, /利润怎么算：不算的上游 不算进利润。/);
-  assert.match(body, /■ 成本明细\n- 包月上游  ¥10\.00（固定成本）/);
-  assert.match(body, /■ 预收：没读到（用户身份或转售记录没读全）/);
-  // 用户列表读不到：管理员标不出，排行下面说一句
-  assert.match(body, /1\. root  ¥2\.00[\s\S]*2\. customer  ¥1\.00[\s\S]*（用户身份没读到，管理员没标出）/);
-  assert.doesNotMatch(body, /（管理员）/);
-  // 利润不写：没有收入、毛利、净利的数字
-  assert.doesNotMatch(body, /收入：|毛利：¥|净利：¥/);
-  // 别的照常
-  assert.match(body, /■ 用量/);
-  assert.match(body, /■ 上游余额/);
   const report = await buildReport(h.rt);
-  assert.equal(report.degraded, true);
-  // 邮件：收入、毛利、净利三格写「没读到」，毛利、净利下面照常写两项成本
-  const tile = (label) => report.html.match(new RegExp(`${label}</div>\\s*<div[^>]*>([^<]*)</div>\\s*(?:<div[^>]*>([^<]*)</div>)?`));
-  assert.deepEqual(tile("收入").slice(1), ["没读到", "用户身份或转售记录没读全"]);
-  assert.deepEqual(tile("毛利").slice(1), ["没读到", "上游成本 ¥0.00"]);
-  assert.deepEqual(tile("净利").slice(1), ["没读到", "固定成本 ¥10.00"]);
-  assert.match(report.html, /预收：没读到（用户身份或转售记录没读全）/);
-  assert.match(report.html, /（用户身份没读到，管理员没标出）/);
-  assert.match(report.html, /利润怎么算[\s\S]*不算的上游 不算进利润。/);
-  assert.match(report.html, /成本明细[\s\S]*包月上游/);
-  assert.doesNotMatch(report.html, /NaN|undefined|null/);
+  assert.match(report.text, /收入：¥123\.00/); assert.match(report.text, /净利：¥77\.00/);
+  assert.match(report.text, /预收：没读到/); assert.equal(report.degraded, false);
 });
 
 test("定时发送：收入确认不了时先按退避重试，最后一次还确认不了才发降级的那份", async (t) => {
   const h = setup(t);
   let usersDown = true;
+  h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture(usersDown ? { incomeCny: null, netProfitCny: null, incomeUnconfirmed: { errorCode: "OWN_INCOME_UNCONFIRMED" } } : {}) });
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
     if (url.hostname === "notify.example") { h.deliveries.push(url.pathname.slice(1)); h.sentBodies.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
     if (url.pathname === "/api/user/") return usersDown ? Response.json({ success: false, message: "unavailable" }, { status: 503 })
       : Response.json({ success: true, data: { items: [{ id: 1, username: "root", role: 100 }], total: 1 } });
@@ -294,6 +277,7 @@ test("定时发送：收入确认不了时先不发，重试时恢复了就发�
   let usersDown = true;
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
     if (url.hostname === "notify.example") { h2.deliveries.push(url.pathname.slice(1)); h2.sentBodies.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
     if (url.pathname === "/api/user/") return usersDown ? Response.json({ success: false, message: "unavailable" }, { status: 503 })
       : Response.json({ success: true, data: { items: [{ id: 1, username: "root", role: 100 }], total: 1 } });
@@ -304,7 +288,7 @@ test("定时发送：收入确认不了时先不发，重试时恢复了就发�
   t.mock.timers.tick(60000);
   await h2.tick();
   assert.deepEqual(h2.deliveries, ["a", "b"]);
-  assert.doesNotMatch(h2.sentBodies[0].body, /没读到/);
+  assert.doesNotMatch(h2.sentBodies[0].body, /收入、管理员自用、毛利、净利：没读到/);
 });
 
 test("定时发送：成本没读到（自营站点的渠道列表读不到）时也先按退避重试，最后一次还读不到才发降级的那份；中途读到了就发完整的", async (t) => {
@@ -312,8 +296,10 @@ test("定时发送：成本没读到（自营站点的渠道列表读不到）�
     await t.test(recover ? "第二次读到了" : "一直读不到", async (st) => {
       const h = setup(st);
       let channelsDown = true;
+      h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture(channelsDown ? { error: "unavailable", errorCode: "OWN_STATION_UNAVAILABLE" } : {}) });
       st.mock.method(globalThis, "fetch", async (input, init) => {
         const url = new URL(input);
+        if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
         if (url.hostname === "notify.example") { h.deliveries.push(url.pathname.slice(1)); h.sentBodies.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
         if (url.pathname === "/api/user/") return Response.json({ success: true, data: { items: [{ id: 1, username: "root", role: 100 }], total: 1 } });
         if (url.pathname === "/api/channel/") return channelsDown ? Response.json({ success: false, message: "unavailable" }, { status: 503 })
@@ -349,8 +335,10 @@ test("定时发送：部分通知方式已经发成功后，收入或成本读�
       const h = setup(st);
       h.failures.add("b");
       let down = false;
+      h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture(!down ? {} : missing === "income" ? { incomeCny: null, netProfitCny: null, incomeUnconfirmed: { errorCode: "OWN_INCOME_UNCONFIRMED" } } : { error: "unavailable", errorCode: "OWN_STATION_UNAVAILABLE" }) });
       st.mock.method(globalThis, "fetch", async (input, init) => {
         const url = new URL(input);
+        if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
         if (url.hostname === "notify.example") {
           const id = url.pathname.slice(1);
           h.deliveries.push(id); h.sentBodies.push(JSON.parse(init.body));
@@ -386,53 +374,26 @@ test("定时发送：部分通知方式已经发成功后，收入或成本读�
   }
 });
 
-test("转售记录没读全、用户列表读得到时：收入那几项写「没读到」，预收和管理员标记照常", async (t) => {
-  const h = setup(t);
-  h.rt.store.data.stations[0].resoldAdminKeys = [{ username: "root", tokenName: "sale" }];
-  const { dayStart } = reportDayWindow();
-  t.mock.method(globalThis, "fetch", async (input) => {
-    const url = new URL(input);
-    if (url.host === "notify.example") return new Response("{}", { status: 200 });
-    if (url.pathname === "/api/user/") return Response.json({ success: true, data: { items: [
-      { id: 1, username: "root", role: 100, quota: 0, used_quota: 0, status: 1 },
-      { id: 2, username: "customer", role: 1, quota: 5 * 500000, used_quota: 0, status: 1 },
-    ], total: 2 } });
-    if (url.pathname === "/api/data/users") return Response.json({ success: true, data: [
-      { username: "root", created_at: (dayStart + 3600000) / 1000, quota: 2 * 500000, token_used: 1, count: 1 },
-    ] });
-    if (url.pathname === "/api/log/stat") return Response.json({ success: false, message: "unavailable" }, { status: 503 });
-    return Response.json({ success: true, data: [] });
-  });
-  const { text, html } = await buildReport(h.rt);
-  assert.match(text, /收入、管理员自用、毛利、净利：没读到（用户身份或转售记录没读全）/);
-  assert.match(text, /■ 预收：¥5\.00（1 个用户）/);
-  assert.match(text, /1\. root（管理员）/);
-  // 用户列表读得到：管理员照常标出，不写「管理员没标出」（文字版和邮件版都是）
-  assert.doesNotMatch(text, /管理员没标出/);
-  assert.doesNotMatch(html, /管理员没标出/);
-  assert.match(html, /root <span[^>]*>管理员<\/span>/);
+test("客户转售分析失败不替换日报已核实的财务金额", async (t) => {
+  const h = setup(t), own = h.rt.store.list()[0]; own.resoldAdminKeys = [{ username: "root", tokenName: "sale" }];
+  h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture({ incomeCny: 75, upstreamCostCny: 25 }) });
+  t.mock.method(globalThis, "fetch", async (input) => { const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
+    if (url.pathname === "/api/user/") return Response.json({ success: true, data: { items: [{ id: 1, username: "root", role: 100 }], total: 1 } });
+    if (url.pathname === "/api/log/stat") return Response.json({ success: false }, { status: 503 });
+    return Response.json({ success: true, data: [] }); });
+  const report = await buildReport(h.rt);
+  assert.match(report.text, /收入：¥75\.00/); assert.match(report.text, /毛利：¥50\.00/);
+  assert.equal(report.degraded, false);
 });
 
-test("日报与自营分析共用已确认的收入分类，管理员自用不计收入，异步修改售价不混入同一份日报", async (t) => {
-  const h = setup(t);
-  const { dayStart } = reportDayWindow();
-  t.mock.method(globalThis, "fetch", async (input) => {
-    const url = new URL(input);
-    if (url.pathname === "/api/channel/") h.rt.store.list()[0].cnyPerUsd = 2;
-    const data = url.pathname === "/api/user/"
-      ? { items: [{ id: 1, username: "root", role: 100 }, { id: 2, username: "customer", role: 1 }], total: 2 }
-      : url.pathname === "/api/channel/" ? { items: [], total: 0 }
-        : url.pathname.startsWith("/api/data") ? [
-          { username: "root", model_name: "m", created_at: dayStart / 1000 + 3600, quota: 100 * 500000, token_used: 10, count: 1 },
-          { username: "customer", model_name: "m", created_at: dayStart / 1000 + 7200, quota: 10 * 500000, token_used: 10, count: 1 },
-        ] : [];
-    return Response.json({ success: true, data });
-  });
-  const report = await buildReport(h.rt);
+test("日报转交统一核算金额，不再把用户消费重新拼成收入", async (t) => {
+  const h = setup(t), calls = [];
+  h.rt.reconciliation.profitPage = async (...args) => { calls.push(args); return { financialSummary: financialSummaryFixture({ incomeCny: 10, adminUsageCny: 100 }) }; };
+  const report = await buildReport(h.rt), { dayStart, dayEnd } = reportDayWindow();
   assert.match(report.text, /收入：¥10\.00 ｜ 管理员自用：¥100\.00/);
   assert.match(report.text, /净利：¥10\.00/);
-  assert.doesNotMatch(report.text, /收入：¥110\.00/);
-  assert.match(report.html, />收入<\/div>\s*<div[^>]*>¥10\.00<\/div>/);
+  assert.deepEqual(calls, [[{ preset: "custom", startMs: dayStart, endMs: dayEnd, noCap: true }, { cacheOnly: true, refreshToday: false }]]);
 });
 
 for (const kind of ["generation", "partial"]) {
@@ -561,6 +522,7 @@ function richSetup(t, {
   const down = (status = 503) => Response.json({ success: false, message: "unavailable" }, { status });
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: 500000 } });
     if (url.host === "source.example") {
       if (url.pathname === "/api/user/") return usersDown ? down() : ok({ items: users, total: users.length });
       if (url.pathname === "/api/channel/") return channelsDown ? down(channelsDown === true ? 503 : channelsDown) : ok({ items: [], total: 0 });
@@ -589,6 +551,15 @@ function richSetup(t, {
     }
     return ok([]);
   });
+  const finance = financialSummaryFixture({ incomeCny: userRows?.length === 0 ? 0 : 100 * (sellPrice ?? 1), upstreamCostCny: upstreams ? 360 : 0, fixedCostCny: 10,
+    adminUsageCny: userRows?.length === 0 ? 0 : 40 * (sellPrice ?? 1),
+    costs: upstreams ? [{ stationId: "main", name: "主力上游", mode: "usage", cny: 360 }, { stationId: "server", name: "服务器", mode: "fixed", cny: 10, note: extraPurchase ? "1 笔在用，1 笔已到期" : null }, ...["备用上游", "用完上游", "读不到上游", "新上游", "闲置上游"].map((name) => ({ name, mode: "usage", cny: 0 }))] : [],
+    warnings: [...(sellPrice == null ? ["Own 没设置售价，暂按 1 美元额度 = 1 元算"] : []), "快用完上游 不算进利润"],
+    warningCodes: [...(sellPrice == null ? ["sell_price_unset"] : []), "excluded_upstreams"],
+    ...(usersDown ? { incomeCny: null, adminUsageCny: null, grossProfitCny: null, netProfitCny: null, profitCny: null,
+      incomeUnconfirmed: { errorCode: "OWN_INCOME_UNCONFIRMED" } } : {}),
+    ...(channelsDown ? { error: "unavailable", errorCode: channelsDown === 401 ? "AUTHENTICATION_FAILED" : "OWN_STATION_UNAVAILABLE" } : {}) });
+  h.rt.reconciliation.profitPage = async () => ({ financialSummary: finance });
   return h;
 }
 
@@ -774,20 +745,12 @@ test("日报的上游余额按告警中心设的提醒天数分档：提醒天�
   });
 });
 
-test("日报：按余额变化估算的上游，金额、上游成本、毛利、净利和利润率都加「≈」，成本明细写说明；固定成本写笔数", async (t) => {
-  // 主力上游的用量接口读不到，改按余额变化估算（这天 $40）；服务器还有一笔已到期的
-  const h = richSetup(t, { usageDown: ["main"], used: { main: 40 }, extraPurchase: true });
-  const { text, html } = await buildReport(h.rt);
-  const lines = text.split("\n");
-  for (const line of [
-    "上游成本：≈ ¥288.00 ｜ 毛利：≈ ¥462.00（毛利率 ≈ 61.6%）",
-    "固定成本：¥10.00 ｜ 净利：≈ ¥452.00（净利率 ≈ 60.3%）",
-    "利润怎么算：1 个上游按余额变化估算。快用完上游 不算进利润。",
-    "- 主力上游  ≈ ¥288.00（读不到用量，改按余额变化估算）",
-    "- 服务器  ¥10.00（1 笔在用，1 笔已到期）",
-  ]) assert.ok(lines.includes(line), line);
-  assert.deepEqual(tile(html, "毛利"), ["≈ ¥462.00", "毛利率 ≈ 61.6% · 上游成本 ≈ ¥288.00"]);
-  assert.match(html, /主力上游 <span[^>]*>读不到用量，改按余额变化估算<\/span>[\s\S]*?≈ ¥288\.00/);
+test("日报没有账号用量或余额估算的后备路径，固定成本仍取统一结果", async (t) => {
+  const h = richSetup(t, { used: { main: 999 }, usageDown: ["main"], extraPurchase: true });
+  const { text } = await buildReport(h.rt);
+  assert.match(text, /上游成本：¥360\.00/);
+  assert.doesNotMatch(text, /按余额变化估算|读不到用量，改/);
+  assert.match(text, /服务器  ¥10\.00（1 笔在用，1 笔已到期）/);
 });
 
 test("日报的预计花费：上下限不一样时写「预计 a 到 b」，准不准那半句照写", async (t) => {
@@ -824,20 +787,21 @@ test("日报：自营站点没起名字时写「自营站点」，不写「未�
   assert.doesNotMatch(text + html, /未命名上游/);
 });
 
-test("昨日日报沿用已保存的系数，改采购系数后仍与每日利润一致", async (t) => {
-  const h = setup(t), { dayStart } = reportDayWindow();
-  h.rt.history = { usedBetween: () => 0 };
-  h.rt.store.data.stations.push({ id: "up", name: "Up", type: "newapi", baseUrl: "https://up.test", accessToken: "fixture", cnyPerUsd: 2 });
-  h.rt.reconciliation = { financialFacts: async () => [{ upstreamStationId: "up", billDate: new Date(dayStart + 8 * 3600000).toISOString().slice(0, 10), costRate: 0.5, revenueRate: 1 }] };
-  t.mock.method(globalThis, "fetch", async (input) => {
-    const url = new URL(String(input));
-    const data = url.pathname === "/api/user/" ? { items: [{ id: 1, username: "customer", role: 1 }], total: 1 }
-      : url.pathname === "/api/channel/" ? { items: [{ id: 1, name: "channel", base_url: "https://up.test", status: 1 }], total: 1 }
-        : url.pathname.startsWith("/api/data") ? [{ username: "customer", model_name: "m", created_at: dayStart / 1000 + 3600, quota: (url.host === "up.test" ? 60 : 100) * 500000, token_used: 10, count: 1 }] : [];
-    return Response.json({ success: true, data });
-  });
-  const { text } = await buildReport(h.rt);
-  assert.match(text, /收入：¥100\.00/);
-  assert.match(text, /上游成本：¥30\.00/);
-  assert.match(text, /毛利：¥70\.00/);
+test("昨日日报直接采用保存的人民币核算结果，当前采购系数不再另算历史", async (t) => {
+  const h = setup(t);
+  h.rt.store.data.stations[0].cnyPerUsd = 999;
+  h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture({ incomeCny: 100, upstreamCostCny: 30 }) });
+  const report = await buildReport(h.rt);
+  assert.match(report.text, /收入：¥100\.00/); assert.match(report.text, /上游成本：¥30\.00/); assert.match(report.text, /毛利：¥70\.00/);
+});
+
+test("02 · 所有上游均明确不参与利润时，定时日报按时发送，无需重取账单", async (t) => {
+  const h = setup(t);
+  h.rt.reconciliation.profitPage = async () => ({ financialSummary: financialSummaryFixture({
+    incomeCny: null, upstreamCostCny: null, complete: false,
+    incomeUnconfirmed: { errorCode: "NO_INCLUDED_GROUPS", error: "所选日期没有算进利润的上游绑定" },
+  }) });
+  assert.equal((await buildReport(h.rt)).degraded, false);
+  await h.tick();
+  assert.deepEqual(h.deliveries, ["a", "b"]);
 });

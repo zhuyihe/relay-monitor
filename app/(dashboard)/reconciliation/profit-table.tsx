@@ -13,6 +13,7 @@ import { Seg } from "../../components/seg";
 import { ProfitSuppliers } from "./profit-suppliers";
 import { ErrorDetail, noteOf } from "../../components/error-detail";
 import type { ProfitKeyRow, ProfitPageResponse, ProfitRow, WorkflowAction } from "../../../lib/client";
+import { NO_INCLUDED_GROUPS_TEXT } from "../../../lib/error-copy";
 import { EMPTY } from "../../../lib/format";
 import { COPY } from "./copy";
 import { DEFAULT_SORT, arrangeRows, bubbleDiagnostic, fmtMoney, isTodayView, marginText, hasKeyRows, isSingleDay, isUnbound, keyCells, keyLabel, keyTag, rangeDays, readingText, rowCells, rowMoney, rowName, rowUpstream, swappedUpstream, totalsRow } from "./profit-format";
@@ -130,7 +131,7 @@ function DesktopTable(props: Props & { groups: RowGroup[]; popOpen: string | nul
             </td>
             <Cells row={row} ctx={ctx} />
             {detailDay ? <td className="r jy-profit-detail-cell">{openable ? <Button type="link" size="small" aria-label={`${COPY.table.day.detail} ${name}`} onClick={(event) => { event.stopPropagation(); onOpenDetail(row, detailDay); }}>{COPY.table.day.detail}</Button> : null}</td> : null}
-          </tr>{hasKeyRows(row) ? row.keys!.map((key) => <KeyRowDesktop key={String(key.tokenId)} row={row} keyRow={key} ctx={ctx} view={view} detailDay={detailDay} />) : null}</Fragment>;
+          </tr>{hasKeyRows(row) ? row.keys!.map((key) => <KeyRowDesktop key={`${key.upstream.stationId}:${key.tokenId}`} row={row} keyRow={key} ctx={ctx} view={view} detailDay={detailDay} />) : null}</Fragment>;
         })}
       </tbody>)}
       <tfoot><tr className="jy-profit-totals">
@@ -166,7 +167,7 @@ function MobileCards(props: Props & { groups: RowGroup[]; popOpen: string | null
             </dl>}
             {hasKeyRows(row) ? <ul className="jy-profit-keys">{row.keys!.map((key) => {
               const cells = keyCells(key, row, ctx);
-              return <li key={String(key.tokenId)} className="jy-profit-key">
+              return <li key={`${key.upstream.stationId}:${key.tokenId}`} className="jy-profit-key">
                 <div className="jy-profit-key__head"><span>{keyLabel(key, swappedUpstream(row))}<KeyTag keyRow={key} view={view} /></span>{readingText(row) ? null : <b>{cells.gross == null ? EMPTY : marginText(cells.gross, cells.income)}</b>}</div>
                 {readingText(row) ? null : <div className="jy-profit-key__sub">{COPY.table.mobileKeyLine(fmtMoney(cells.income, ctx.currency), fmtMoney(cells.actual, ctx.currency))}</div>}
               </li>;
@@ -186,7 +187,9 @@ export function ProfitTable(props: Props) {
   const lastLayout = useRef<RowLayout | null>(null);
   if (!page.rows.length) {
     return <Panel title={COPY.table.title} className="jy-profit-panel">
-      <EmptyState title={COPY.table.emptyTitle} desc={COPY.table.emptyDesc} action={empty ? <Button type="primary" href={empty.href}>{empty.label}</Button> : null} />
+      {page.financialSummary?.incomeUnconfirmed?.errorCode === "NO_INCLUDED_GROUPS"
+        ? <EmptyState title={NO_INCLUDED_GROUPS_TEXT} />
+        : <EmptyState title={COPY.table.emptyTitle} desc={COPY.table.emptyDesc} action={empty ? <Button type="primary" href={empty.href}>{empty.label}</Button> : null} />}
     </Panel>;
   }
   // 开着计算明细或感叹号气泡时先别动，关掉再排（和上游列表同一个 keepOrder）

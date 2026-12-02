@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fingerprintKey, maskKey, deriveAgentKeys } from "../lib/key-fingerprint.js";
+import { planChannelKeyBindings } from "../lib/channel-key-binding.js";
 import { identifyChannels, identifyChannelsCached, keyAgentReachability, IDENTIFY_CACHE_MS, UNRESOLVED_RECHECK_MS } from "./key-agent-identify.js";
 
 const STRONG_SECRET = "K7m2-xP9q" + "R4t".repeat(10);
@@ -207,6 +208,64 @@ test("identifyChannels（审核 #131 低项）：reveal 返回里少了某把候
   const result = await identifyChannels(rt, ownStation, { queryMetadata: maskedQueryMetadata, revealKeys });
   assert.equal(result.channels[0].slots[0].state, "ambiguous", "9 没取到，不能下「都不是」的结论");
   assert.deepEqual(result.revealIssues, []);
+});
+
+test("部分 reveal 命中时仍需排除同遮罩的其他候选", async (t) => {
+  t.mock.method(globalThis, "fetch", fakeFetch({ v: 1, readAt: Date.now(), channels: [ambiguousChannel] }));
+  const rt = { store: { list: () => [ownStation, ambiguousUpstream] } };
+  const result = await identifyChannels(rt, ownStation, { queryMetadata: maskedQueryMetadata, revealKeys: async () => ({ 9: fullKeyA }) });
+  const slot = result.channels[0].slots[0];
+  assert.equal(slot.state, "ambiguous");
+  assert.deepEqual(slot.matches.map(({ tokenId, via }) => [tokenId, via]), [[9, "revealed"], [10, "mask"]]);
+});
+
+test("跨账号同号同遮罩只在候选排除后识别，其他地址目录故障不影响", async (t) => {
+  const proxy = { ...ambiguousChannel, id: 4, baseUrl: "https://proxy.example.net" };
+  t.mock.method(globalThis, "fetch", fakeFetch({ v: 1, readAt: Date.now(), channels: [ambiguousChannel, proxy] }));
+  const second = { ...ambiguousUpstream, id: "up2" };
+  const unrelated = { ...ambiguousUpstream, id: "unrelated", baseUrl: "https://unrelated.example.net" };
+  const rt = { store: { list: () => [ownStation, ambiguousUpstream, second, unrelated] } };
+  const queryMetadata = async (station) => {
+    if (station.id === unrelated.id) throw new Error("unavailable");
+    return { tokens: [{ id: 9, name: station.id, maskedKey: station.id === "up1" ? fullKeyA : collidingMask }] };
+  };
+  const options = { requiredChannelIds: [proxy.id], queryMetadata };
+  const denied = await identifyChannels(rt, ownStation, { ...options, revealKeys: async () => {
+    throw Object.assign(new Error("denied"), { code: "ACCESS_TOKEN_SCOPE_DENIED", scope: "api_key:reveal" });
+  } });
+  for (const channel of denied.channels) {
+    assert.equal(channel.slots[0].state, "ambiguous");
+    assert.deepEqual(channel.slots[0].matches.map(({ stationId, tokenId }) => [stationId, tokenId]), [["up1", 9], ["up2", 9]]);
+  }
+  assert.deepEqual(denied.revealIssues, [{ upstreamStationId: "up2", code: "KEY_REVEAL_DENIED", channelIds: [3, 4] }]);
+  for (const [revealed, state] of [[fullKeyA, "ambiguous"], [fullKeyB, "identified"]]) {
+    const result = await identifyChannels(rt, ownStation, { ...options, revealKeys: async () => ({ 9: revealed }) });
+    for (const channel of result.channels) {
+      assert.equal(channel.slots[0].state, state);
+      assert.equal(channel.slots[0].matches[0].stationId, "up1");
+    }
+  }
+});
+
+test("同地址另一个账号目录未读到，304 不能复用旧的唯一归属", async (t) => {
+  let first = true;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (!first) return new Response(null, { status: 304 });
+    first = false;
+    return Response.json({ v: 1, readAt: Date.now(), channels: [ambiguousChannel] }, { headers: { etag: '"same"' } });
+  });
+  const rt = { store: { list: () => [ownStation, ambiguousUpstream, { ...ambiguousUpstream, id: "up2" }] } };
+  let available = true;
+  const queryMetadata = async (station) => {
+    if (station.id === "up1") return { tokens: [{ id: 9, name: "actual", maskedKey: collidingMask }] };
+    if (!available) throw new Error("unavailable");
+    return { tokens: [] };
+  };
+  assert.equal((await identifyChannelsCached(rt, ownStation, { queryMetadata })).channels[0].slots[0].state, "identified");
+  available = false;
+  const result = await identifyChannelsCached(rt, ownStation, { queryMetadata, fresh: true, requiredChannelIds: [ambiguousChannel.id] });
+  assert.equal(result.channels[0].slots[0].state, "unresolved");
+  assert.deepEqual(result.channels[0].slots[0].matches.map(({ stationId }) => stationId), ["up1"]);
 });
 
 test("identifyChannels：reveal 拿到的完整 Key 只用来算指纹，不出现在返回结果里（k-plan §11.3）", async (t) => {
@@ -586,4 +645,74 @@ test("keyAgentExceptionIssueOf：地址不是 https / 令牌被拒（401）第�
   assert.equal(keyAgentExceptionIssueOf({ consecutiveFailures: 1, lastCode: "KEY_AGENT_UNAUTHORIZED" }), "KEY_AGENT_UNAUTHORIZED");
   assert.equal(keyAgentExceptionIssueOf({ consecutiveFailures: 1, lastCode: "KEY_AGENT_URL_INVALID" }), "KEY_AGENT_URL_INVALID");
   assert.equal(keyAgentExceptionIssueOf({ consecutiveFailures: 1, lastCode: "KEY_AGENT_URL_NOT_HTTPS" }), "KEY_AGENT_URL_INVALID", "存着的地址不是 https，也是「地址不对」");
+});
+
+test('绑定前 fresh 即使渠道快照回304，也重新比对上游目录，不复用旧识别结果', async (t) => {
+  let requests=0, reads=0, name='before';
+  t.mock.method(globalThis,'fetch',async (_url,init)=>{
+    requests+=1;
+    if(requests>1){assert.equal(init.headers['Cache-Control'],'no-cache');return new Response(null,{status:304,headers:{etag:'"same"'}});}
+    return Response.json({v:1,readAt:Date.now(),channels:[{id:1,baseUrl:'https://up.example.com',keys:[{i:0,m:mask,f:fp}]}]},{headers:{etag:'"same"'}});
+  });
+  const upstream={id:'up',type:'newapi',baseUrl:'https://up.example.com'};
+  const rt={store:{list:()=>[ownStation,upstream]}};
+  const queryMetadata=async()=>{reads+=1;return{tokens:[{id:9,name,maskedKey:fullKey}]};};
+  const before=await identifyChannelsCached(rt,ownStation,{queryMetadata});
+  assert.equal(before.channels[0].slots[0].matches[0].tokenName,'before');
+  name='after';
+  const after=await identifyChannelsCached(rt,ownStation,{queryMetadata,fresh:true});
+  assert.equal(after.channels[0].slots[0].matches[0].tokenName,'after');assert.equal(reads,2);
+});
+
+test('需要核算的代理域名渠道：跨地址只接受完整指纹，同Key的其他渠道一起认出', async t=>{
+ const channels=[1,22].map(id=>({id,baseUrl:'https://proxy.other.test',keys:[{i:0,m:mask,f:fp}]}));
+ t.mock.method(globalThis,'fetch',fakeFetch({v:1,readAt:Date.now(),channels},{headers:{etag:'"proxy"'}}));
+ const upstream={id:'up',type:'newapi',baseUrl:'https://billing.example.com'};
+ const rt={store:{list:()=>[ownStation,upstream]}},revealed=[];
+ const options={requiredChannelIds:[1],queryMetadata:async()=>({tokens:[{id:9,name:'actual',maskedKey:mask}]}),revealKeys:async(_station,ids)=>{revealed.push(ids);return{9:fullKey};}};
+ const result=await identifyChannels(rt,ownStation,options);
+ assert.deepEqual(result.channels.map(c=>c.slots[0].matches[0].tokenId),[9,9]);
+ assert.equal(result.channels[0].slots[0].matches[0].via,'fingerprint');assert.deepEqual(revealed,[[9]]);
+ assert.equal(result.channels[0].slots[0].fingerprint,fp);assert.ok(!JSON.stringify(result).includes(fp),'指纹仅供后台溯源，不进入页面识别结果');
+ assert.ok(!JSON.stringify(result).includes(fullKey));
+ const next=await identifyChannels(rt,ownStation,options);
+ assert.equal(next.channels[0].slots[0].state,'identified','目录已知只给打码时，实际核算仍要完成精确核对');
+});
+
+test("直连和代理使用同一指纹，从任一渠道开始都会核对并纳入整组", async (t) => {
+  const proxy = { ...ambiguousChannel, id: 4, baseUrl: "https://proxy.example.net" };
+  const unrelated = { id: 5, baseUrl: proxy.baseUrl, keys: [{ i: 0, m: maskKey(fullKeyB), f: fingerprintKey(fullKeyB, fpBytes) }] };
+  t.mock.method(globalThis, "fetch", fakeFetch({ v: 1, readAt: Date.now(), channels: [ambiguousChannel, proxy, unrelated] }));
+  const rt = { store: { list: () => [ownStation, ambiguousUpstream] } };
+  const queryMetadata = async () => ({ tokens: [
+    { id: 7, name: "shared", maskedKey: collidingMask }, { id: 8, name: "other", maskedKey: maskKey(fullKeyB) },
+  ] });
+  for (const requiredChannelIds of [[ambiguousChannel.id], [proxy.id], []]) {
+    const reads = [];
+    const result = await identifyChannels(rt, ownStation, { requiredChannelIds, queryMetadata, revealKeys: async (_station, ids) => {
+      reads.push(ids);
+      return { 7: fullKeyA };
+    } });
+    assert.deepEqual(reads, [[7]]);
+    assert.deepEqual(result.channels.map((channel) => channel.slots[0].state), ["identified", "identified", "not_found"]);
+    for (const id of [ambiguousChannel.id, proxy.id]) {
+      assert.deepEqual(planChannelKeyBindings([], result, [id]).groups.map((group) => group.channelIds), [[ambiguousChannel.id, proxy.id]]);
+    }
+  }
+  const unavailable = await identifyChannels(rt, ownStation, { requiredChannelIds: [ambiguousChannel.id], queryMetadata, revealKeys: async () => ({}) });
+  assert.deepEqual(unavailable.channels.slice(0, 2).map((item) => item.slots[0].state), ["ambiguous", "ambiguous"]);
+  assert.throws(() => planChannelKeyBindings([], unavailable, [ambiguousChannel.id]), { code: "SOURCE_BINDING_UNCONFIRMED" });
+  const mismatch = await identifyChannels(rt, ownStation, { requiredChannelIds: [ambiguousChannel.id], queryMetadata, revealKeys: async () => ({ 7: fullKeyB }) });
+  assert.deepEqual(mismatch.channels.slice(0, 2).map((item) => item.slots[0].state), ["not_found", "not_found"]);
+});
+
+test('新增核算要求会补做精确核对，不能被普通目录缓存的未识别结果挡住',async t=>{
+ let requests=0;
+ const raw={id:1,baseUrl:'https://proxy.other.test',keys:[{i:0,m:mask,f:fp}]};
+ t.mock.method(globalThis,'fetch',async()=>++requests===1?Response.json({v:1,readAt:Date.now(),channels:[raw]},{headers:{etag:'"proxy"'}}):new Response(null,{status:304,headers:{etag:'"proxy"'}}));
+ const upstream={id:'up',type:'newapi',baseUrl:'https://billing.example.com'},rt={store:{list:()=>[ownStation,upstream]}};
+ const options={queryMetadata:async()=>({tokens:[{id:9,name:'actual',maskedKey:mask}]}),revealKeys:async()=>({9:fullKey})};
+ assert.equal((await identifyChannelsCached(rt,ownStation,options)).channels[0].slots[0].state,'not_found');
+ const verified=await identifyChannelsCached(rt,ownStation,{...options,requiredChannelIds:[1]});
+ assert.equal(verified.channels[0].slots[0].state,'identified');assert.equal(requests,2);
 });

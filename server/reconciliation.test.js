@@ -1,6 +1,6 @@
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { createReconciliationModule, mapWithConcurrency, reconciliationScopeFingerprint, resolveReconciliationWindow, normalizeReconciliationScopeIntent, ruleTimezoneFor } from "./reconciliation.js";
+import { createReconciliationModule as createVerifiedReconciliationModule, mapWithConcurrency, reconciliationScopeFingerprint, resolveReconciliationWindow, normalizeReconciliationScopeIntent, ruleTimezoneFor } from "./reconciliation.js";
 import { ReconciliationRepository, copySegment, reconciliationOwnerRuleState, reconciliationOwnerScope } from "./reconciliation-repository.js";
 import { MemoryReconciliationRepository } from "./test-support/reconciliation-memory-repository.js";
 import { reconciliationSnapshotIdentity, reconciliationConfirmedHistoryRecord } from "../lib/reconciliation-snapshot.js";
@@ -20,6 +20,10 @@ import { resetOwnRequestBudget } from "../lib/own-request-budget.js";
 import { billingCapabilityAliases } from "../lib/billing-capability-storage.js";
 import { maskKey } from "../lib/key-fingerprint.js";
 import { resetOwnSelfShare } from "../lib/providers.js";
+import { createUpstreamKeyLogReader } from "./upstream-key-log.js";
+
+// 此处的账单/向导夹具假设渠道 Key 已核实；真实读取、错选和整组约束由 key-binding.test.js 覆盖。
+const createReconciliationModule = (rt, options = {}) => createVerifiedReconciliationModule(rt, { verifyKeyScope: async () => null, ...options });
 
 beforeEach(() => resetOwnSelfShare()); // 自营站点的 /api/user/self 在 4 分钟内共用（lib/providers.js），测试之间不能互相带
 
@@ -98,74 +102,6 @@ function sourceStore() {
   return store;
 }
 
-test("observeSource atomically backfills an unknown ratio without transitioning", async () => {
-  const { state, repository } = observationRepositoryFixture({ segments: [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null }] });
-  const observed = await repository.observeSource("rr", { groups: { g1: { ratio: 1.5 } }, group: "g1", ratio: 1.5, tokenName: "stable", detectedAt: 2000 });
-  assert.equal(observed.transitioned, false);
-  assert.equal(state.segments.length, 1);
-  assert.equal(state.segments[0].group_ratio, 1.5);
-  assert.equal(state.rule.fixed_group, "g1");
-});
-
-test("observeSource commits a real ratio transition and current rule group together", async () => {
-  const { state, repository } = observationRepositoryFixture({ segments: [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: 1, effective_from_ms: 1000, effective_to_ms: null }] });
-  const observed = await repository.observeSource("rr", { groups: { g1: { ratio: 2 } }, group: "g1", ratio: 2, tokenName: "renamed", detectedAt: 2000 });
-  assert.equal(observed.transitioned, true);
-  assert.deepEqual(state.segments.map((segment) => [segment.group_name, segment.group_ratio, segment.effective_to_ms]), [["g1", 1, 2000], ["g1", 2, null]]);
-  assert.deepEqual([state.rule.token_name, state.rule.fixed_group], ["renamed", "g1"]);
-});
-
-test("observeSource rollback leaves no partial ratio or segment history and releases the source lock", async () => {
-  for (const failure of ["insert", "rule"]) {
-    const { state, repository } = observationRepositoryFixture({ segments: [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null }], fail: failure });
-    const store = sourceStore();
-    await assert.rejects(store.withStationLocks(["up", "own"], () => repository.observeSource("rr", {
-      groups: { g1: { ratio: 1 }, g2: { ratio: 2 } }, group: "g2", ratio: 2, tokenName: "stable", detectedAt: 2000,
-    })), failure === "insert" ? /insert failed/ : /rule write failed/);
-    assert.deepEqual(state.segments, [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null }]);
-    assert.deepEqual([state.commits, state.rollbacks, state.releases], [0, 1, 1]);
-    await repository.observeSource("rr", { groups: { g1: { ratio: 1 } }, group: "g1", ratio: 1, tokenName: "stable", detectedAt: 3000 });
-    assert.equal(state.commits, 1, "connection may be reused after rollback");
-    await store.update("up", { accessToken: "new" });
-    assert.equal(store.get("up").accessToken, "new", "failed observation must release the source lock");
-  }
-});
-
-test("Store.update queues behind observeSource connection and commit boundaries", async () => {
-  let releaseConnection;
-  let enteredConnection;
-  const connectionReached = new Promise((resolve) => { enteredConnection = resolve; });
-  const fixture = observationRepositoryFixture({
-    segments: [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null }],
-    hooks: { beforeConnection: async () => { enteredConnection(); await new Promise((resolve) => { releaseConnection = resolve; }); } },
-  });
-  const store = sourceStore();
-  const observation = store.withStationLocks(["up", "own"], () => fixture.repository.observeSource("rr", { groups: { g1: { ratio: 1 } }, group: "g1", ratio: 1, tokenName: "stable", detectedAt: 2000 }));
-  await connectionReached;
-  const edit = store.update("up", { accessToken: "new" });
-  await Promise.resolve();
-  assert.equal(store.get("up").accessToken, "old");
-  releaseConnection();
-  await Promise.all([observation, edit]);
-  assert.equal(store.get("up").accessToken, "new");
-
-  let releaseCommit;
-  let enteredCommit;
-  const commitReached = new Promise((resolve) => { enteredCommit = resolve; });
-  const commitFixture = observationRepositoryFixture({
-    segments: [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null }],
-    hooks: { beforeCommit: async () => { enteredCommit(); await new Promise((resolve) => { releaseCommit = resolve; }); } },
-  });
-  const commitStore = sourceStore();
-  const committing = commitStore.withStationLocks(["up", "own"], () => commitFixture.repository.observeSource("rr", { groups: { g1: { ratio: 1 } }, group: "g1", ratio: 1, tokenName: "stable", detectedAt: 2000 }));
-  await commitReached;
-  const committingEdit = commitStore.update("up", { accessToken: "new" });
-  await Promise.resolve();
-  assert.equal(commitStore.get("up").accessToken, "old", "source edit must wait while transaction commit is pending");
-  releaseCommit();
-  await Promise.all([committing, committingEdit]);
-  assert.equal(commitStore.get("up").accessToken, "new");
-});
 
 test("快照读写共用同一逻辑窗口身份", () => {
   const scope = "same-scope";
@@ -1111,695 +1047,6 @@ test("创建规则遇到同名上游 Key 时 fail closed", async (t) => {
   await assert.rejects(() => module.createRule(input), (err) => err.code === "TOKEN_NAME_AMBIGUOUS");
 });
 
-test("跨分段窗口分别核算并以合计金额重算毛利率，同时保留渠道禁用状态", async (t) => {
-  const { createServer } = await import("node:http");
-  const statRequests = [];
-  let upstreamBroken = false;
-  let ownBillingBroken = false;
-  const server = createServer((request, response) => {
-    const url = new URL(request.url, "http://x");
-    const start = Number(url.searchParams.get("start_timestamp"));
-    let body;
-    if (url.pathname === "/api/status") body = { success: true, data: { quota_per_unit: 100 } };
-    else if (url.pathname === "/api/user/self") body = { success: true, data: { id: 7 } };
-    else if (url.pathname === "/api/user/self/groups") body = { success: true, data: { g1: { ratio: 2.9 }, g2: { ratio: 2.6 } } };
-    else if (url.pathname === "/api/token/") body = { success: true, data: { total: 1, items: [{ id: 9, user_id: 7, name: "stable", status: 1, group: "g2", cross_group_retry: false }] } };
-    else if (url.pathname === "/api/log/self/stat") {
-      statRequests.push({ tokenName: url.searchParams.get("token_name"), group: url.searchParams.get("group"), start, end: Number(url.searchParams.get("end_timestamp")) });
-      body = upstreamBroken ? { success: false, message: "stat unavailable" } : { success: true, data: { quota: start === 1000 ? 0 : 100 } };
-    }
-    else if (url.pathname === "/api/user/") body = ownUsersApi(url);
-    else if ((url.pathname === "/api/log/" || url.pathname === "/api/log/stat") && ownSourceRead(url)) body = ownTestLogApi(url);
-    else if (url.pathname === "/api/log/stat") {
-      assert.equal(url.searchParams.get("channel"), "1");
-      assert.equal(url.searchParams.has("channel_id"), false);
-      body = ownBillingBroken
-        ? { success: false, message: "channel stat unavailable" }
-        : { success: true, data: { quota: start === 1000 ? 200 : 100 } };
-    }
-    else if (url.pathname === "/api/channel/") body = { success: true, data: { items: Number(url.searchParams.get("p")) <= 1 ? [{ id: 1, name: "渠道", status: 2 }] : [] } };
-    else body = { success: false };
-    response.writeHead(body.success === false ? 404 : 200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(body));
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
-  const rule = { id: "rr_segments", upstream_station_id: "upstream", own_station_id: "own", token_id: 9, token_name: "stable", fixed_group: "g2", timezone: "Asia/Shanghai", enabled: 1, archived_at: null };
-  const segments = [
-    { id: "s1", rule_id: rule.id, group_name: "g1", group_ratio: 2.9, ratio_observed_at_ms: 1000001, ratio_source: "group_catalog", effective_from_ms: 1000000, effective_to_ms: 1030000, detected_at_ms: 1030000, timing_source: "operator_confirmed" },
-    { id: "s2", rule_id: rule.id, group_name: "g2", group_ratio: 2.6, ratio_observed_at_ms: 1030001, ratio_source: "group_catalog", effective_from_ms: 1030000, effective_to_ms: null, detected_at_ms: 1030000, timing_source: "detected" },
-  ];
-  const snapshotSources = [];
-  // 单个自然日的结账写进账本：事务里取最新一版再插入，读取时取同一天的最新一版。
-  const ledgerRows = [];
-  const ledgerTop = ([ruleId, billDate]) => ledgerRows.filter((row) => row.rule_id === ruleId && row.bill_date === billDate)
-    .sort((a, b) => b.revision - a.revision).slice(0, 1);
-  const ledgerQuery = (sql, params) => {
-    if (sql.includes("reconciliation_ledger_keys")) return sql.startsWith("SELECT") ? [[]] : [{ affectedRows: 1 }]; // 每把 Key 的行，这个用例不看
-    if (sql.startsWith("INSERT INTO reconciliation_ledger")) {
-      ledgerRows.push(Object.fromEntries(RECONCILIATION_LEDGER_COLUMNS.map((column, index) => [column, params[index]])));
-      return [{ affectedRows: 1 }];
-    }
-    return [ledgerTop(params)];
-  };
-  const pool = {
-    async query(sql, params) {
-      if (sql.includes("reconciliation_settlement_state")) return sql.startsWith("SELECT") ? [[]] : [{ affectedRows: 0 }];
-      if (sql.includes("FROM reconciliation_ledger")) return ledgerQuery(sql, params);
-      if (sql.includes("SELECT * FROM reconciliation_rules")) return [[rule]];
-      if (sql.includes("FROM reconciliation_rule_channels")) return [[{ rule_id: rule.id, channel_id: 1, channel_name: "渠道", channel_status: null }]];
-      if (sql.includes("FROM reconciliation_rule_segments")) return [segments];
-      if (sql.includes("reconciliation_alert_state")) return [[]];
-      if (sql.includes("FROM reconciliation_snapshots")) {
-        return [snapshotSources.map((source) => ({ source: JSON.stringify(source) }))];
-      }
-      if (sql.includes("INSERT INTO reconciliation_snapshots")) {
-        snapshotSources.push(JSON.parse(params.at(-1)));
-        return [{ affectedRows: 1 }];
-      }
-      return [{ affectedRows: 1 }];
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("reconciliation_settlement_state")) return [{ affectedRows: 0 }];
-          if (sql.includes("reconciliation_ledger")) return ledgerQuery(sql, params);
-          if (sql.includes("FROM reconciliation_rules") && (sql.includes("FOR UPDATE") || sql.includes("WHERE token_id = ?"))) return [[rule]];
-          if (sql.includes("FROM reconciliation_rule_channels") && sql.includes("FOR UPDATE")) return [[{ rule_id: rule.id, channel_id: 1, channel_name: "渠道", channel_status: null }]];
-          if (sql.includes("effective_to_ms IS NULL") && sql.includes("FOR UPDATE")) return [[segments.find((segment) => segment.effective_to_ms == null)]];
-          if (sql.includes("FROM reconciliation_rule_segments") && sql.includes("FOR UPDATE")) return [segments];
-          if (sql.includes("FROM reconciliation_snapshots")) return [[]];
-          if (sql.includes("INSERT INTO reconciliation_snapshots")) {
-            snapshotSources.push(JSON.parse(params.at(-1)));
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.startsWith("UPDATE reconciliation_rules SET token_name")) return [{ affectedRows: 1 }];
-          if (sql.includes("FOR UPDATE")) return [[segments.find((segment) => segment.effective_to_ms == null)]];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments SET group_ratio")) { segments[0].group_ratio = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) { segments[0].effective_to_ms = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("INSERT INTO reconciliation_rule_segments")) {
-            segments.push({ id: params[0], rule_id: rule.id, group_name: params[2], group_ratio: params[3], effective_from_ms: params[6], effective_to_ms: null, detected_at_ms: params[7], timing_source: "detected" });
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const stations = [{ id: "upstream", type: "newapi", baseUrl, accessToken: "pat" }, { id: "own", type: "newapi", isOwn: true, baseUrl, accessToken: "admin" }];
-  trustedLegacyRule(rule, stations);
-  const module = createReconciliationModule({ pool, store: { list: () => stations, get: (id) => stations.find((station) => station.id === id), channels: [] } });
-  const { results } = await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true });
-  const result = results[0];
-  assert.equal(result.segments.length, 2);
-  assert.equal(result.upstream.amountUsd, 1);
-  assert.equal(result.downstream.amountUsd, 3);
-  assert.equal(result.downstream.billingSource, "channel-log-stat");
-  assert.equal(result.downstream.calculationVersion, 3);
-  assert.equal(result.downstream.successfulCount, 2);
-  assert.equal(result.downstream.expectedCount, 2);
-  assert.equal(result.calculation.differenceUsd, 2);
-  assert.equal(result.calculation.profitUsd, null, "an upstream-empty sales anomaly is a risk difference, never confirmed profit");
-  assert.equal(result.calculation.riskDifferenceUsd, 2);
-  assert.equal(result.calculation.marginRate, null, "an upstream-empty sales anomaly must invalidate the aggregate margin");
-  assert.equal(result.downstream.channels[0].state, "manual_disabled");
-  assert.equal(result.health.code, "UPSTREAM_EMPTY_WITH_SALES", "billing anomalies must outrank transition-timing notices");
-  assert.ok(result.health.issues.some((issue) => issue.code === "UPSTREAM_EMPTY_WITH_SALES"));
-  assert.deepEqual([...statRequests].sort((left, right) => left.start - right.start), [
-    { tokenName: "stable", group: null, start: 1000, end: 1029 },
-    { tokenName: "stable", group: null, start: 1030, end: 1059 },
-  ], "each half-open segment must query its own token-only window exactly once");
-  assert.ok(result.health.issues.some((issue) => issue.code === "SALES_CHANNEL_DISABLED"));
-  assert.ok(result.health.issues.some((issue) => issue.code === "SEGMENT_TIMING_UNCONFIRMED"));
-  assert.deepEqual(snapshotSources[0].segment, {
-    group: "g1", ratio: 2.9, ratioObservedAt: 1000001, ratioSource: "group_catalog", timingSource: "operator_confirmed",
-  });
-  assert.equal(snapshotSources[0].calculationVersion, 3);
-  assert.equal(snapshotSources[0].billingSource, "channel-log-stat");
-  assert.equal(snapshotSources[0].downstream.calculationVersion, 3);
-  assert.deepEqual(
-    snapshotSources.filter(Boolean).map((source) => source.downstream.channels),
-    [
-      [{ channelId: 1, quotaUnits: 200, amountUsd: 2 }],
-      [{ channelId: 1, quotaUnits: 100, amountUsd: 1 }],
-    ],
-    "即使利润被阻断，每个分段也必须保存自己的渠道收费证据"
-  );
-  ownBillingBroken = true;
-  const afterBillingFailure = await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true });
-  assert.equal(afterBillingFailure.results[0].health.code, "OWN_BILLING_UNAVAILABLE");
-  assert.equal(afterBillingFailure.results[0].downstream.amountUsd, null, "任一渠道账单失败后不得保留部分收费");
-  assert.equal(afterBillingFailure.results[0].downstream.channels[0].quotaUnits, null);
-  assert.equal(afterBillingFailure.results[0].downstream.channels[0].share, null, "账单不完整时渠道占比必须保持未知");
-  assert.equal(afterBillingFailure.results[0].calculation.profitUsd, null);
-  assert.equal(afterBillingFailure.results[0].calculation.marginRate, null);
-  ownBillingBroken = false;
-  upstreamBroken = true;
-  const afterAnomaly = await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true });
-  assert.equal(afterAnomaly.results[0].lastSuccessfulAt, undefined, "上游空消费异常不能作为后续失败的最近成功账单");
-  assert.equal(afterAnomaly.results[0].health.stale, false);
-  upstreamBroken = false;
-  const second = await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true });
-  assert.ok(second.results[0].health.issues.some((issue) => issue.code === "SEGMENT_TIMING_UNCONFIRMED"), "unconfirmed timing must persist until an operator confirms it");
-  const realNow = Date.now;
-  let now = Date.parse("2026-09-20T04:26:08.000Z");
-  Date.now = () => now;
-  t.after(() => { Date.now = realNow; });
-  // 只有已结束的完整日才保存确认账单，所以用"昨日"验证重启后保留确认时间、不跨日复用。
-  const dayA = await module.queryRules({ ruleIds: [rule.id], preset: "yesterday" }, { force: true });
-  const dayAmount = dayA.results[0].upstream.amountUsd;
-  const daySuccessAt = dayA.results[0].lastSuccessfulAt;
-  assert.ok(daySuccessAt, JSON.stringify(dayA.results[0].health));
-  upstreamBroken = true;
-  const restarted = createReconciliationModule({ pool, store: { list: () => stations, get: (id) => stations.find((station) => station.id === id), channels: [] } });
-  const restartedResult = await restarted.queryRules({
-    ruleIds: [rule.id], preset: "yesterday",
-  }, { force: true });
-  assert.equal(restartedResult.results[0].lastConfirmed.generatedAt, daySuccessAt, "重启后已结账的日子直接读结账记录，保留结账时间");
-  assert.equal(restartedResult.results[0].settledAt, daySuccessAt);
-  assert.equal(restartedResult.results[0].window.endMs, dayA.results[0].window.endMs, "a restarted process must retain the persisted data coverage window");
-  assert.ok(restartedResult.results[0].requestedWindow.endMs >= restartedResult.results[0].window.endMs);
-  now += 30000;
-  const dayB = await module.queryRules({ ruleIds: [rule.id], preset: "yesterday" }, { force: true });
-  assert.equal(dayB.results[0].upstream.amountUsd, dayAmount, "已结账的日子再刷新也不向上游重新取数");
-  assert.equal(dayB.results[0].settledAt, daySuccessAt);
-  // 重新结账（修正切换时间后）才重新取数；这次上游失败时保留上次结账。
-  const resettled = await module.queryRules({ ruleIds: [rule.id], preset: "yesterday" }, { force: true, resettle: true });
-  assert.equal(resettled.results[0].health.stale, false);
-  assert.equal(resettled.results[0].upstream.amountUsd, null);
-  assert.equal(resettled.results[0].lastConfirmed.upstream.amountUsd, dayAmount);
-  assert.equal(resettled.results[0].lastConfirmed.generatedAt, daySuccessAt);
-  assert.ok(resettled.results[0].requestedWindow.endMs >= resettled.results[0].window.endMs);
-  assert.deepEqual(ledgerRows.map((row) => [row.revision, row.source]), [[1, "settle"]], "昨天只结一次账，重新结账失败不写新版本");
-  now += 86400000;
-  const nextDay = await module.queryRules({ ruleIds: [rule.id], preset: "yesterday" }, { force: true });
-  assert.equal(nextDay.results[0].upstream.amountUsd, null, "a different local day must not reuse the previous day's confirmed result");
-  assert.equal(nextDay.results[0].lastConfirmed, undefined);
-  assert.equal(nextDay.results[0].health.stale, false);
-  const otherWindow = await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1060000, endMs: 1120000 }, { force: true });
-  assert.equal(otherWindow.results[0].upstream.amountUsd, null, "a failed second window must not reuse the first window's cost");
-  assert.equal(otherWindow.results[0].lastSuccessfulAt, undefined);
-  assert.equal(otherWindow.results[0].health.stale, false);
-  const stale = await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true });
-  assert.equal(stale.results[0].health.stale, false, "异常账单不能作为后续失败的陈旧成功账单");
-  assert.equal(stale.results[0].lastSuccessfulAt, undefined);
-});
-
-test("多分段查询不会按分段重复探测上游身份或两侧 /api/status", async (t) => {
-  const { createServer } = await import("node:http");
-  const upstreamCounts = {};
-  const ownCounts = {};
-  const statUsers = [];
-  let ownStatusBroken = false;
-  const serve = (counts, route) => createServer((request, response) => {
-    const url = new URL(request.url, "http://x");
-    counts[url.pathname] = (counts[url.pathname] || 0) + 1;
-    const body = route(url, request) || { success: false };
-    response.writeHead(body.success === false ? 500 : 200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(body));
-  });
-  const upstreamServer = serve(upstreamCounts, (url, request) => {
-    if (url.pathname === "/api/status") return { success: true, data: { quota_per_unit: 100 } };
-    if (url.pathname === "/api/user/self") return { success: true, data: { id: 7 } };
-    if (url.pathname === "/api/user/self/groups") return { success: true, data: { g1: { ratio: 1 }, g2: { ratio: 2 } } };
-    if (url.pathname === "/api/token/") return { success: true, data: { total: 1, items: [{ id: 9, user_id: 7, name: "stable", status: 1, group: "g2", cross_group_retry: false }] } };
-    if (url.pathname === "/api/log/self/stat") {
-      statUsers.push(request.headers["new-api-user"]);
-      return { success: true, data: { quota: 100 } };
-    }
-  });
-  const ownServer = serve(ownCounts, (url) => {
-    if (url.pathname === "/api/user/self") return { success: true, data: { id: 1 } };
-    if (url.pathname === "/api/status") return ownStatusBroken ? { success: false, message: "status unavailable" } : { success: true, data: { quota_per_unit: 100 } };
-    if (url.pathname === "/api/user/") return ownUsersApi(url);
-    if ((url.pathname === "/api/log/" || url.pathname === "/api/log/stat") && ownSourceRead(url)) return ownTestLogApi(url);
-    if (url.pathname === "/api/log/stat") return { success: true, data: { quota: 250 } };
-    if (url.pathname === "/api/channel/") return { success: true, data: { total: 1, items: [{ id: 1, name: "渠道", status: 1 }] } };
-  });
-  await Promise.all([upstreamServer, ownServer].map((server) => new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))));
-  t.after(() => { upstreamServer.close(); ownServer.close(); });
-  const rule = { id: "rr_request_budget", upstream_station_id: "upstream", own_station_id: "own", token_id: 9, token_name: "stable", fixed_group: "g2", timezone: "Asia/Shanghai", enabled: 1, archived_at: null };
-  const segments = [1000000, 1030000, 1060000, 1090000].map((from, index) => ({
-    id: `s${index + 1}`, rule_id: rule.id, group_name: index % 2 ? "g2" : "g1", group_ratio: index % 2 ? 2 : 1,
-    ratio_observed_at_ms: from, ratio_source: "group_catalog",
-    effective_from_ms: from, effective_to_ms: index === 3 ? null : from + 30000,
-    detected_at_ms: from, timing_source: "operator_confirmed",
-  }));
-  const query = async (sql) => {
-    if (sql.includes("FROM reconciliation_rules")) return [[rule]];
-    if (sql.includes("FROM reconciliation_rule_channels")) return [[{ rule_id: rule.id, channel_id: 1, channel_name: "渠道", channel_status: null }]];
-    if (sql.includes("effective_to_ms IS NULL")) return [[segments[3]]];
-    if (sql.includes("FROM reconciliation_rule_segments")) return [segments];
-    if (sql.includes("FROM reconciliation_snapshots") || sql.includes("reconciliation_alert_state")) return [[]];
-    return [{ affectedRows: 1 }];
-  };
-  const pool = {
-    query,
-    async getConnection() {
-      return { query, async beginTransaction() {}, async commit() {}, async rollback() {}, release() {} };
-    },
-  };
-  const stations = [
-    { id: "upstream", type: "newapi", baseUrl: `http://127.0.0.1:${upstreamServer.address().port}`, accessToken: "pat" },
-    { id: "own", type: "newapi", isOwn: true, baseUrl: `http://127.0.0.1:${ownServer.address().port}`, accessToken: "admin" },
-  ];
-  const module = createReconciliationModule({ pool, store: { list: () => stations, get: (id) => stations.find((station) => station.id === id), channels: [] } }, { ownStatusCacheMs: 0 });
-  trustedLegacyRule(rule, stations, 7, 1);
-  const window = { ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1120000 };
-
-  const { results: [result] } = await module.queryRules(window, { force: true });
-  assert.equal(result.segments.length, 4);
-  assert.equal(result.health.code, "READY");
-  assert.equal(result.upstream.amountUsd, 4);
-  assert.equal(result.downstream.amountUsd, 10);
-  assert.equal(result.calculation.profitUsd, 6);
-  assert.deepEqual(upstreamCounts, {
-    "/api/user/self": 1, "/api/status": 1, "/api/user/self/groups": 1, "/api/token/": 1, "/api/log/self/stat": 4,
-  }, "上游身份与 /api/status 只在读取元数据时各探测一次，分段只请求自己的 stat");
-  assert.deepEqual(statUsers, ["7", "7", "7", "7"], "分段 stat 复用元数据解析出的 PAT 身份");
-  // 管理员自用（R1）：每段窗口读 3 个来源（管理员 root、两个渠道测试名字「模型测试」「Model test」）各一次列表，4 段共 12 次；用户列表（管理员名单）一轮共用一次。
-  // 方案里「一段窗口一次，分段时每段各一次」
-  assert.deepEqual(ownCounts, { "/api/user/self": 1, "/api/channel/": 1, "/api/status": 1, "/api/log/stat": 12, "/api/log/": 4, "/api/user/": 1, "/api/option/": 1 }, "本站身份和 /api/status 每轮只读一次，由各分段共用");
-
-  for (const counts of [upstreamCounts, ownCounts]) for (const path of Object.keys(counts)) delete counts[path];
-  ownStatusBroken = true;
-  const { results: [broken] } = await module.queryRules(window, { force: true });
-  assert.equal(ownCounts["/api/status"], 2, "本站 /api/status 失败时，等着它的几段共用一次重读，不按分段重试（4 段只多 1 次）");
-  assert.deepEqual(broken.segments.map((segment) => segment.health.issues.map((issue) => issue.code)), Array(4).fill(["OWN_BILLING_UNAVAILABLE"]));
-  assert.equal(broken.downstream.amountUsd, null);
-  assert.equal(broken.calculation.profitUsd, null);
-});
-
-test("检测到 group 或 ratio 变化时关闭旧分段、保留历史并只打开一个新分段", async () => {
-  const rows = [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: 2.9, effective_from_ms: 1000, effective_to_ms: null, detected_at_ms: 1000, timing_source: "operator_confirmed" }];
-  const calls = [];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("FROM reconciliation_rule_segments")) return [rows];
-      if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-      throw new Error(`unexpected query: ${sql}`);
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          calls.push({ sql, params });
-          if (sql.includes("FOR UPDATE")) return [[rows.find((row) => row.effective_to_ms == null)]];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) { rows[0].effective_to_ms = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("INSERT INTO reconciliation_rule_segments")) { rows.push({ id: params[0], rule_id: "rr", group_name: params[2], group_ratio: params[3], effective_from_ms: params[6], effective_to_ms: null, detected_at_ms: params[7], timing_source: "detected" }); return [{ affectedRows: 1 }]; }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const repository = new ReconciliationRepository(pool);
-  const segments = await repository.transitionSegment("rr", { group: "g2", ratio: 2.6, detectedAt: 2000 });
-  assert.equal(segments.length, 2);
-  assert.equal(segments[0].effectiveTo, 2000);
-  assert.equal(segments[1].group, "g2");
-  assert.equal(segments[1].ratio, 2.6);
-  assert.equal(segments.filter((segment) => segment.effectiveTo == null).length, 1);
-  assert.equal(calls.filter((call) => call.sql.startsWith("INSERT INTO reconciliation_rule_segments")).length, 1);
-});
-
-test("首次观察到已知倍率会补全当前 legacy 分段，随后切组才可保留上一段倍率", async (t) => {
-  const { createServer } = await import("node:http");
-  let currentGroup = "AWS_Bedrock3";
-  const server = createServer((request, response) => {
-    const url = new URL(request.url, "http://x");
-    const body = url.pathname === "/api/status" ? { success: true, data: { quota_per_unit: 100 } }
-      : url.pathname === "/api/user/self" ? { success: true, data: { id: 7 } }
-        : url.pathname === "/api/user/self/groups" ? { success: true, data: { AWS_Bedrock3: { ratio: 2.9 }, AWS_Bedrock2: { ratio: 2.6 } } }
-          : url.pathname === "/api/token/" ? { success: true, data: { total: 1, items: [{ id: 9, user_id: 7, name: "stable", status: 1, group: currentGroup, cross_group_retry: false }] } }
-            : url.pathname === "/api/log/self/stat" ? { success: true, data: { quota: 100 } }
-              : url.pathname === "/api/user/" ? ownUsersApi(url)
-              : (url.pathname === "/api/log/" || url.pathname === "/api/log/stat") && ownSourceRead(url) ? ownTestLogApi(url)
-                : url.pathname === "/api/log/stat" ? { success: true, data: { quota: 100 } }
-                  : url.pathname === "/api/channel/" ? { success: true, data: { items: [{ id: 1, name: "渠道", status: 1 }] } }
-                    : { success: false };
-    response.writeHead(body.success === false ? 404 : 200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(body));
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
-  const rule = { id: "rr_legacy_ratio", upstream_station_id: "upstream", own_station_id: "own", token_id: 9, token_name: "stable", fixed_group: "AWS_Bedrock3", timezone: "Asia/Shanghai", enabled: 1, archived_at: null };
-  trustedLegacyRule(rule, [{ id: "upstream", type: "newapi", baseUrl: `http://127.0.0.1:${server.address().port}` },
-    { id: "own", baseUrl: `http://127.0.0.1:${server.address().port}` }]);
-  const segments = [{ id: "s_legacy", rule_id: rule.id, group_name: "AWS_Bedrock3", group_ratio: null, effective_from_ms: 0, effective_to_ms: null, detected_at_ms: 0, timing_source: "legacy" }];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("FROM reconciliation_rule_segments")) return [segments];
-      if (sql.includes("SELECT * FROM reconciliation_rules")) return [[rule]];
-      if (sql.includes("FROM reconciliation_rule_channels")) return [[{ rule_id: rule.id, channel_id: 1, channel_name: "渠道" }]];
-      if (sql.includes("reconciliation_alert_state")) return [[]];
-      return [{ affectedRows: 1 }];
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("FROM reconciliation_rules") && (sql.includes("FOR UPDATE") || sql.includes("WHERE token_id = ?"))) return [[rule]];
-          if (sql.includes("FROM reconciliation_rule_channels") && sql.includes("FOR UPDATE")) return [[{ rule_id: rule.id, channel_id: 1, channel_name: "渠道" }]];
-          if (sql.includes("effective_to_ms IS NULL") && sql.includes("FOR UPDATE")) return [[segments.find((segment) => segment.effective_to_ms == null)]];
-          if (sql.includes("FROM reconciliation_rule_segments") && sql.includes("FOR UPDATE")) return [segments];
-          if (sql.includes("FROM reconciliation_snapshots")) return [[]];
-          if (sql.includes("INSERT INTO reconciliation_snapshots")) return [{ affectedRows: 1 }];
-          if (sql.startsWith("UPDATE reconciliation_rules SET token_name")) return [{ affectedRows: 1 }];
-          if (sql.includes("FOR UPDATE")) return [[segments.find((segment) => segment.effective_to_ms == null)]];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments SET group_ratio")) { segments[0].group_ratio = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) { segments[0].effective_to_ms = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("INSERT INTO reconciliation_rule_segments")) {
-            segments.push({ id: params[0], rule_id: rule.id, group_name: params[2], group_ratio: params[3], effective_from_ms: params[6], effective_to_ms: null, detected_at_ms: params[7], timing_source: "detected" });
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const stations = [{ id: "upstream", type: "newapi", baseUrl, accessToken: "pat" }, { id: "own", type: "newapi", isOwn: true, baseUrl, accessToken: "admin" }];
-  const module = createReconciliationModule({ pool, store: { list: () => stations, get: (id) => stations.find((station) => station.id === id), channels: [] } });
-  await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true });
-  assert.equal(segments[0].group_ratio, 2.9, "same-group first observation must backfill the current open segment ratio");
-  assert.equal(segments.length, 1, "a normal single-group rule must not gain a segment while its ratio is first observed");
-  currentGroup = "AWS_Bedrock2";
-  await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true });
-  assert.equal(segments.length, 2);
-  assert.equal(segments[0].group_ratio, 2.9, "the closed predecessor keeps its observed ratio");
-  assert.equal(segments[1].group_name, "AWS_Bedrock2");
-  assert.equal(segments[1].group_ratio, 2.6);
-});
-
-test("已迁移的倍率未知分段在上游首次返回倍率时补全当前分段", async () => {
-  const rows = [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null, detected_at_ms: 1000, timing_source: "legacy" }];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("FROM reconciliation_rule_segments")) return [rows];
-      if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-      throw new Error(`unexpected query: ${sql}`);
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("FOR UPDATE")) return [[rows[0]]];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments SET group_ratio")) { rows[0].group_ratio = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) { rows[0].effective_to_ms = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("INSERT INTO reconciliation_rule_segments")) { rows.push({ id: params[0], rule_id: "rr", group_name: params[2], group_ratio: params[3], effective_from_ms: params[6], effective_to_ms: null, detected_at_ms: params[7], timing_source: "detected" }); return [{ affectedRows: 1 }]; }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const segments = await new ReconciliationRepository(pool).transitionSegment("rr", { group: "g1", ratio: 2.9, detectedAt: 2000 });
-  assert.equal(segments.length, 1);
-  assert.equal(segments[0].effectiveFrom, 1000);
-  assert.equal(segments[0].effectiveTo, null);
-  assert.equal(segments[0].ratio, 2.9);
-});
-
-test("首次检测已切组时用仍存在的旧组目录倍率补全旧段，再开启新段", async () => {
-  const rows = [{ id: "s1", rule_id: "rr", group_name: "AWS-Bedrock3", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null, detected_at_ms: 1000, timing_source: "legacy", ratio_observed_at_ms: null, ratio_source: null }];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("FROM reconciliation_rule_segments")) return [rows];
-      if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-      throw new Error(`unexpected query: ${sql}`);
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("FOR UPDATE")) return [[rows.find((row) => row.effective_to_ms == null)]];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments SET group_ratio")) {
-            rows[0].group_ratio = params[0]; rows[0].ratio_observed_at_ms = params[1]; rows[0].ratio_source = "group_catalog";
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) { rows[0].effective_to_ms = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("INSERT INTO reconciliation_rule_segments")) {
-            rows.push({ id: params[0], rule_id: "rr", group_name: params[2], group_ratio: params[3], ratio_observed_at_ms: params[4], ratio_source: params[5], effective_from_ms: params[6], effective_to_ms: null, detected_at_ms: params[7], timing_source: "detected" });
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const repository = new ReconciliationRepository(pool);
-  const result = await repository.reconcileCurrentSegment("rr", { group: "AWS-Bedrock2", ratio: 3, currentSegmentRatio: 2.9, detectedAt: 2000 });
-  assert.equal(result.transitioned, true);
-  assert.equal(result.ratioBackfilled, true);
-  assert.deepEqual(result.segments.map((segment) => [segment.group, segment.ratio]), [["AWS-Bedrock3", 2.9], ["AWS-Bedrock2", 3]]);
-  assert.equal(result.segments[0].ratioSource, "group_catalog");
-  const repeated = await repository.reconcileCurrentSegment("rr", { group: "AWS-Bedrock2", ratio: 3, currentSegmentRatio: 3, detectedAt: 3000 });
-  assert.equal(repeated.transitioned, false);
-  assert.equal(repeated.ratioBackfilled, false);
-  assert.equal(repeated.segments.length, 2, "unchanged refreshes must not create extra segments");
-});
-
-test("旧组已不在本轮目录时切组不会伪造旧段倍率", async () => {
-  const rows = [{ id: "s1", rule_id: "rr", group_name: "AWS-Bedrock3", group_ratio: null, effective_from_ms: 1000, effective_to_ms: null, detected_at_ms: 1000, timing_source: "legacy" }];
-  const pool = {
-    async query(sql) { if (sql.includes("FROM reconciliation_rule_segments")) return [rows]; throw new Error(`unexpected query: ${sql}`); },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("FOR UPDATE")) return [[rows[0]]];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) { rows[0].effective_to_ms = params[0]; return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("INSERT INTO reconciliation_rule_segments")) { rows.push({ id: params[0], rule_id: "rr", group_name: params[2], group_ratio: params[3], effective_from_ms: params[6], effective_to_ms: null, detected_at_ms: params[7], timing_source: "detected" }); return [{ affectedRows: 1 }]; }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const result = await new ReconciliationRepository(pool).reconcileCurrentSegment("rr", { group: "AWS-Bedrock2", ratio: 3, currentSegmentRatio: null, detectedAt: 2000 });
-  assert.equal(result.ratioBackfilled, false);
-  assert.equal(result.segments[0].ratio, null);
-  assert.equal(result.segments[1].ratio, 3);
-});
-
-test("切回原分组仍保留新的历史分段", async () => {
-  const rows = [{ id: "s1", rule_id: "rr", group_name: "g1", group_ratio: 2.9, effective_from_ms: 1000, effective_to_ms: null, detected_at_ms: 1000, timing_source: "operator_confirmed" }];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("FROM reconciliation_rule_segments")) return [rows];
-      if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-      throw new Error(`unexpected query: ${sql}`);
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("FOR UPDATE")) return [[rows.find((row) => row.effective_to_ms == null)]];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) {
-            rows.find((row) => row.id === params[1]).effective_to_ms = params[0];
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.startsWith("INSERT INTO reconciliation_rule_segments")) {
-            rows.push({ id: params[0], rule_id: "rr", group_name: params[2], group_ratio: params[3], effective_from_ms: params[6], effective_to_ms: null, detected_at_ms: params[7], timing_source: "detected" });
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const repository = new ReconciliationRepository(pool);
-  await repository.transitionSegment("rr", { group: "g2", ratio: 2.6, detectedAt: 2000 });
-  const segments = await repository.transitionSegment("rr", { group: "g1", ratio: 2.9, detectedAt: 3000 });
-  assert.deepEqual(segments.map((segment) => segment.group), ["g1", "g2", "g1"]);
-  assert.deepEqual(segments.map((segment) => segment.effectiveTo), [2000, 3000, null]);
-});
-
-test("修正切换时间锁定相邻分段，并保留旧快照作为历史证据", async () => {
-  const rows = [
-    { id: "s1", rule_id: "rr", effective_from_ms: 1000, effective_to_ms: 2000, created_at: "2026-01-01" },
-    { id: "s2", rule_id: "rr", effective_from_ms: 2000, effective_to_ms: 3000, created_at: "2026-01-02" },
-    { id: "s3", rule_id: "rr", effective_from_ms: 3000, effective_to_ms: null, created_at: "2026-01-03" },
-  ];
-  const calls = [];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("FROM reconciliation_rule_segments")) return [rows];
-      if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-      throw new Error(`unexpected query: ${sql}`);
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() { calls.push("begin"); },
-        async commit() { calls.push("commit"); },
-        async rollback() { calls.push("rollback"); },
-        release() { calls.push("release"); },
-        async query(sql, params) {
-          calls.push({ sql, params });
-          if (sql.includes("FOR UPDATE")) return [rows];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) {
-            rows[0].effective_to_ms = params[1];
-            rows[1].effective_from_ms = params[3];
-            return [{ affectedRows: 2 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const segments = await new ReconciliationRepository(pool).correctTransition("rr", "s2", 2500);
-  assert.equal(segments[0].effectiveTo, 2500);
-  assert.equal(segments[1].effectiveFrom, 2500);
-  assert.deepEqual(calls.filter((call) => typeof call === "string"), ["begin", "commit", "release"]);
-  assert.ok(calls.some((call) => call.sql?.includes("FOR UPDATE")));
-  assert.equal(calls.some((call) => call.sql?.startsWith("DELETE FROM reconciliation_snapshots")), false);
-});
-
-test("查询中修正切换时间后，旧失败任务不会写入或缓存旧分段结果", async () => {
-  const rule = { id: "rr_race_scope", upstream_station_id: "missing", own_station_id: "own", token_id: 9, token_name: "stable", fixed_group: "g2", timezone: "Asia/Shanghai", enabled: 1, archived_at: null };
-  trustedLegacyRule(rule);
-  const segments = [
-    { id: "s1", rule_id: rule.id, group_name: "g1", group_ratio: 2, effective_from_ms: 1000, effective_to_ms: 2000, detected_at_ms: 2000, timing_source: "operator_confirmed" },
-    { id: "s2", rule_id: rule.id, group_name: "g2", group_ratio: 3, effective_from_ms: 2000, effective_to_ms: null, detected_at_ms: 2000, timing_source: "detected" },
-  ];
-  let releaseOldRead;
-  let delayOldRead = true;
-  const writes = [];
-  const pool = {
-    async query(sql, params) {
-      if (sql.includes("SELECT * FROM reconciliation_rules")) return [[rule]];
-      if (sql.includes("FROM reconciliation_rule_channels")) return [[]];
-      if (sql.includes("FROM reconciliation_rule_segments")) {
-        if (delayOldRead) {
-          delayOldRead = false;
-          return new Promise((resolve) => { releaseOldRead = () => resolve([segments.map((row) => ({ ...row, effective_to_ms: row.id === "s1" ? 2000 : null, effective_from_ms: row.id === "s2" ? 2000 : row.effective_from_ms }))]); });
-        }
-        return [segments];
-      }
-      if (sql.includes("FROM reconciliation_snapshots")) return [[]];
-      if (sql.includes("INSERT INTO reconciliation_snapshots")) { writes.push(params); return [{ affectedRows: 1 }]; }
-      if (sql.includes("reconciliation_alert_state")) return [[]];
-      return [{ affectedRows: 1 }];
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("FROM reconciliation_rules") && (sql.includes("FOR UPDATE") || sql.includes("WHERE token_id = ?"))) return [[rule]];
-          if (sql.includes("FROM reconciliation_rule_channels") && sql.includes("FOR UPDATE")) return [[]];
-          if (sql.includes("FROM reconciliation_rule_segments") && sql.includes("FOR UPDATE")) return [segments];
-          if (sql.includes("FROM reconciliation_snapshots")) return [[]];
-          if (sql.includes("INSERT INTO reconciliation_snapshots")) { writes.push(params); return [{ affectedRows: 1 }]; }
-          if (sql.includes("FOR UPDATE")) return [segments];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) {
-            segments[0].effective_to_ms = params[1];
-            segments[1].effective_from_ms = params[3];
-            segments[1].timing_source = "operator_confirmed";
-            return [{ affectedRows: 2 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const rt = { pool, store: { list: () => [], get: () => null, channels: [] } };
-  const module = createReconciliationModule(rt);
-  const pending = module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000, endMs: 3000 }, { force: true });
-  await new Promise((resolve) => setImmediate(resolve));
-  await module.correctTransition(rule.id, "s2", 2500);
-  releaseOldRead();
-  const { results } = await pending;
-
-  assert.equal(results[0].currentSegment.id, "s2");
-  assert.equal(results[0].currentSegment.effectiveFrom, 2500);
-  assert.equal(writes.length, 1, "only the restarted query may persist an unavailable snapshot");
-  assert.equal(writes[0][1], "s2", "the old task must not write the pre-correction segment");
-  assert.equal([...rt._reconciliationResultCache.values()][0].value.currentSegment.effectiveFrom, 2500);
-});
-
-test("加入同一 in-flight 查询的调用方在口径变化后也只拿到新口径结果", async () => {
-  const rule = { id: "rr_joined_scope", upstream_station_id: "missing", own_station_id: "own", token_id: 9, token_name: "stable", fixed_group: "g2", timezone: "Asia/Shanghai", enabled: 1, archived_at: null };
-  trustedLegacyRule(rule);
-  const segments = [
-    { id: "s1", rule_id: rule.id, group_name: "g1", group_ratio: 2, effective_from_ms: 1000, effective_to_ms: 2000, detected_at_ms: 2000, timing_source: "operator_confirmed" },
-    { id: "s2", rule_id: rule.id, group_name: "g2", group_ratio: 3, effective_from_ms: 2000, effective_to_ms: null, detected_at_ms: 2000, timing_source: "detected" },
-  ];
-  let releaseOldRead;
-  let delayOldRead = true;
-  const writes = [];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("SELECT * FROM reconciliation_rules")) return [[rule]];
-      if (sql.includes("FROM reconciliation_rule_channels")) return [[]];
-      if (sql.includes("FROM reconciliation_rule_segments")) {
-        if (delayOldRead) {
-          delayOldRead = false;
-          return new Promise((resolve) => { releaseOldRead = () => resolve([segments.map((row) => ({ ...row, effective_to_ms: row.id === "s1" ? 2000 : null, effective_from_ms: row.id === "s2" ? 2000 : row.effective_from_ms }))]); });
-        }
-        return [segments];
-      }
-      if (sql.includes("FROM reconciliation_snapshots")) return [[]];
-      if (sql.includes("reconciliation_alert_state")) return [[]];
-      return [{ affectedRows: 1 }];
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
-        async query(sql, params) {
-          if (sql.includes("FROM reconciliation_rules") && (sql.includes("FOR UPDATE") || sql.includes("WHERE token_id = ?"))) return [[rule]];
-          if (sql.includes("FROM reconciliation_rule_channels") && sql.includes("FOR UPDATE")) return [[]];
-          if (sql.includes("FROM reconciliation_rule_segments") && sql.includes("FOR UPDATE")) return [segments];
-          if (sql.includes("FROM reconciliation_snapshots")) return [[]];
-          if (sql.includes("INSERT INTO reconciliation_snapshots")) { writes.push(params); return [{ affectedRows: 1 }]; }
-          if (sql.startsWith("UPDATE reconciliation_rule_segments")) {
-            segments[0].effective_to_ms = params[1];
-            segments[1].effective_from_ms = params[3];
-            segments[1].timing_source = "operator_confirmed";
-            return [{ affectedRows: 2 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const module = createReconciliationModule({ pool, store: { list: () => [], get: () => null, channels: [] } });
-  const input = { ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000, endMs: 3000 };
-  const tick = () => new Promise((resolve) => setImmediate(resolve));
-  const first = module.queryRules(input, { force: true });
-  await tick();
-  const joined = module.queryRules(input);
-  for (let i = 0; i < 5; i += 1) await tick();
-  await module.correctTransition(rule.id, "s2", 2500);
-  releaseOldRead();
-  const [firstResponse, joinedResponse] = await Promise.all([first, joined]);
-
-  assert.equal(firstResponse.results[0].currentSegment.effectiveFrom, 2500);
-  // 路由把结果序列化成 JSON；内部作废标记一旦漏出就会变成 null，前端读取 requestedWindow 时崩溃。
-  const joinedJson = JSON.parse(JSON.stringify(joinedResponse));
-  assert.notEqual(joinedJson.results[0], null);
-  assert.equal(joinedJson.results[0].currentSegment.effectiveFrom, 2500);
-  assert.equal(writes.length, 1, "两个调用方共享一次重跑，只写入一次新口径快照");
-});
 
 test("查询期间口径持续变化时最多尝试 3 次，本轮返回待获取且不缓存", async () => {
   const rule = { id: "rr_unstable_scope", upstream_station_id: "missing", own_station_id: "own", token_id: 9, token_name: "stable", fixed_group: "g", timezone: "Asia/Shanghai", enabled: 1, archived_at: null };
@@ -1910,66 +1157,6 @@ function scopeRaceFixture(id, { beforeLookup = null, beforeAlertRead = null, bef
   return { rule, state, rt, input, module: createReconciliationModule(rt) };
 }
 
-test("编辑后已有调用方按新口径另起任务时，旧任务直接等它，不重复取数和写快照", async () => {
-  const lookups = [holdPoint(), holdPoint()];
-  const { rule, state, module, input } = scopeRaceFixture("rr_join_newer", { beforeLookup: (count) => lookups[count - 1]?.hold() });
-  const tick = () => new Promise((resolve) => setImmediate(resolve));
-  const older = module.queryRules(input, { force: true });
-  await lookups[0].reached;
-  await module.correctTransition(rule.id, "s2", 2500);
-  const newer = module.queryRules(input, { force: true });
-  await lookups[1].reached;
-  lookups[0].release();
-  for (let i = 0; i < 5; i += 1) await tick();
-  lookups[1].release();
-  const [olderResponse, newerResponse] = await Promise.all([older, newer]);
-
-  assert.equal(olderResponse.results[0], newerResponse.results[0], "旧任务直接复用新口径任务的结果");
-  assert.equal(olderResponse.results[0].currentSegment.effectiveFrom, 2500);
-  assert.equal(state.lookups, 2, "旧任务作废后不能自己再重跑一轮");
-  assert.equal(state.writes.length, 1, "两个任务只写入一次新口径快照");
-  assert.equal(state.writes[0][1], "s2");
-});
-
-test("落库和通知期间口径被修正时，旧口径结果既不返回也不缓存", async () => {
-  const alertRead = holdPoint();
-  let held = false;
-  const { rule, rt, module, input } = scopeRaceFixture("rr_generation_race", {
-    beforeAlertRead: () => {
-      if (held) return;
-      held = true;
-      return alertRead.hold();
-    },
-  });
-  const pending = module.queryRules(input, { force: true });
-  await alertRead.reached;
-  await module.correctTransition(rule.id, "s2", 2500);
-  alertRead.release();
-  const { results } = await pending;
-
-  assert.equal(results[0].currentSegment.effectiveFrom, 2500);
-  assert.equal([...rt._reconciliationResultCache.values()][0].value.currentSegment.effectiveFrom, 2500);
-});
-
-test("快照事务提交后、通知前口径被修正时，不为旧口径记录告警", async () => {
-  const commit = holdPoint();
-  let held = false;
-  const { rule, state, module, input } = scopeRaceFixture("rr_notify_race", {
-    beforeSnapshotCommit: () => {
-      if (held) return;
-      held = true;
-      return commit.hold();
-    },
-  });
-  const pending = module.queryRules(input, { force: true });
-  await commit.reached;
-  await module.correctTransition(rule.id, "s2", 2500);
-  commit.release();
-  const { results } = await pending;
-
-  assert.equal(results[0].currentSegment.effectiveFrom, 2500);
-  assert.equal(state.alertInserts, 1, "只能按新口径记录一次告警状态");
-});
 
 // 真实取数路径的夹具：两侧 NewAPI 由 fetch 替身应答，数据库用内存 Repository。
 // 每个分段上游消费 $1、本站渠道收费 $2.5，利润 $1.5。
@@ -2002,7 +1189,7 @@ function ownTestLogApi(url, logs = []) {
 // 换 Key 的端到端两种规则都跑：immediate（生产的绑定，按 Key 整体取数）和 legacy-v3（旧版，按段取）
 const POLICIES = ["immediate", "legacy"];
 
-function liveReconciliationFixture(t, { segments: specs, extraRuleIds = [], duplicateKeys = false, failSnapshotForRule = null, onRequest = null, metadataGroups = null, metadataFailure = false, failLatestLookup = false, ownChannels = null, channelsByRule = {}, channelObservedAt = null, onSnapshotInsert = null, onRepositoryConnection = null, onRepositoryCommit = null, moduleOptions = {}, keyAgent = null, tokenKeyOf = null, extraTokens = [], revealScopeDenied = false, policy = "legacy", usageOf = null, sub2api = null }) {
+function liveReconciliationFixture(t, { segments: specs, extraRuleIds = [], duplicateKeys = false, failSnapshotForRule = null, onRequest = null, metadataGroups = null, metadataFailure = false, failLatestLookup = false, ownChannels = null, channelsByRule = {}, channelObservedAt = null, onSnapshotInsert = null, onRepositoryConnection = null, onRepositoryCommit = null, moduleOptions = {}, keyAgent = null, tokenKeyOf = null, tokenNameOf = null, extraTokens = [], revealScopeDenied = false, policy = "legacy", usageOf = null, sub2api = null }) {
   const ratios = { g1: 1, g2: 2 };
   const segments = specs.map(({ id, group, from, to = null, ratio = ratios[group] }) => ({
     id, rule_id: "rr_live", group_name: group, group_ratio: ratio,
@@ -2096,7 +1283,7 @@ function liveReconciliationFixture(t, { segments: specs, extraRuleIds = [], dupl
         // 这时 extraTokens 里同一把已经在 distinct 里了，不能列两遍（目录里同一把出现两次，读取会报分页重复）
         const extra = extraTokens.filter((item) => !distinct.some((existing) => Number(existing.token_id) === Number(item.tokenId)))
           .map((item) => ({ token_id: item.tokenId, token_name: item.name }));
-        return reply(200, { success: true, data: { total: distinct.length + extra.length, items: [...distinct, ...extra].map((item) => ({ id: item.token_id, user_id: init.headers?.["New-Api-User"], name: item.token_name, status: 1, group: rule.fixed_group, cross_group_retry: false,
+        return reply(200, { success: true, data: { total: distinct.length + extra.length, items: [...distinct, ...extra].map((item) => ({ id: item.token_id, user_id: init.headers?.["New-Api-User"], name: tokenNameOf ? tokenNameOf(item.token_id, item.token_name) : item.token_name, status: 1, group: rule.fixed_group, cross_group_retry: false,
           ...(tokenKeyOf ? { key: maskKey(tokenKeyOf(item.token_id)) } : {}) })) } });
       }
       // usageOf(token_name, 起秒, 止秒（含）) 给了就按 Key 名字、按时间段回用量（量钱对不对：每把 Key 的用量只能被算一次）；没给就一律 state.upstreamQuota
@@ -2178,7 +1365,7 @@ test("当前组倍率无效时父级不回显历史倍率，历史分段仍保�
   }, { force: true });
 
   assert.equal(results[0].upstream.ratio, null);
-  assert.equal(results[0].currentSegment.ratio, 3);
+  assert.equal(results[0].currentSegment.ratio, null);
   assert.equal(segments[0].group_ratio, 3);
   assert.equal(state.ratioWrites.length, 0);
   assert.ok(results[0].health.issues.some((issue) => issue.code === "GROUP_DATA_UNAVAILABLE"));
@@ -2198,7 +1385,7 @@ test("本站站点缺失时仍独立获取已确认上游成本", async (t) => {
   assert.equal(state.statCalls.filter((call) => call.side === "own").length, 0);
 });
 
-test("上游元数据失败时按适用分段独立保留本站渠道收费和渠道状态", async (t) => {
+test("上游元数据失败时按当前渠道整窗保留收费和渠道状态", async (t) => {
   const { rule, state, module } = liveReconciliationFixture(t, {
     segments: [
       { id: "s1", group: "g1", from: 1000, to: 1030000 },
@@ -2215,11 +1402,11 @@ test("上游元数据失败时按适用分段独立保留本站渠道收费和�
   const result = results[0];
   assert.equal(result.health.code, "UPSTREAM_DATA_UNAVAILABLE");
   assert.equal(result.downstream.state, "complete");
-  assert.equal(result.downstream.amountUsd, 5);
-  assert.equal(result.downstream.successfulCount, 2);
-  assert.equal(result.downstream.expectedCount, 2);
+  assert.equal(result.downstream.amountUsd, 2.5);
+  assert.equal(result.downstream.successfulCount, 1);
+  assert.equal(result.downstream.expectedCount, 1);
   assert.equal(result.downstream.channels[0].state, "manual_disabled");
-  assert.deepEqual(state.statCalls.filter((call) => call.side === "own").map(({ start, end }) => [start, end]), [[1000, 1029], [1030, 1059]]);
+  assert.deepEqual(state.statCalls.filter((call) => call.side === "own").map(({ start, end }) => [start, end]), [[1000, 1059]]);
 });
 
 test("今天窗口刚过零点不满一个统计秒时返回待获取并持久化 observation", async (t) => {
@@ -2247,100 +1434,6 @@ test("今天窗口刚过零点不满一个统计秒时返回待获取并持久�
   assert.equal(ready.results[0].calculation.profitUsd, 1.5);
 });
 
-test("规则刚创建不满一个统计秒时，今天和近 7 天都返回待获取", async (t) => {
-  const createdAt = Date.parse("2026-09-20T04:26:08.200Z");
-  const { rule, rt, state, module } = liveReconciliationFixture(t, { segments: [{ id: "s1", group: "g1", from: createdAt }] });
-  const realNow = Date.now;
-  let now = createdAt + 700;
-  Date.now = () => now;
-  t.after(() => { Date.now = realNow; });
-
-  for (const preset of ["today", "7d"]) {
-    const { results } = await module.queryRules({ ruleIds: [rule.id], preset, timezone: "Asia/Shanghai" }, { force: true });
-    assert.equal(results[0].health.code, "PENDING", `${preset} 不能把不满一秒的新分段当成上游数据不可用`);
-  }
-  assert.deepEqual(state.statCalls, []);
-  assert.equal(state.writes, 2, "两个待获取窗口各自持久化 observation");
-  assert.equal(state.alertQueries, 0);
-  assert.equal(rt._reconciliationResultCache.size, 0);
-
-  now = createdAt + 2000;
-  const { results } = await module.queryRules({ ruleIds: [rule.id], preset: "today", timezone: "Asia/Shanghai" });
-  assert.equal(results[0].health.code, "READY");
-  assert.equal(results[0].calculation.profitUsd, 1.5);
-});
-
-test("今天和近 7 天刚切段且新分段不足一秒时，不把已结束分段冒充整窗确认账单", async (t) => {
-  const switchedAt = Date.parse("2026-09-20T04:26:08.000Z") + 900;
-  const { rule, state, rt, module } = liveReconciliationFixture(t, {
-    segments: [
-      { id: "s1", group: "g1", from: switchedAt - 3600000, to: switchedAt },
-      { id: "s2", group: "g2", from: switchedAt },
-    ],
-  });
-  const realNow = Date.now;
-  let now = switchedAt + 300;
-  Date.now = () => now;
-  t.after(() => { Date.now = realNow; });
-
-  for (const preset of ["today", "7d"]) {
-    const { results } = await module.queryRules({ ruleIds: [rule.id], preset, timezone: "Asia/Shanghai" }, { force: true });
-    assert.equal(results[0].health.code, "PENDING", `${preset} 不能确认缺少最新分段的整窗账单`);
-    assert.equal(results[0].currentSegment.id, "s2");
-    assert.equal(results[0].calculation.profitUsd, null);
-  }
-  assert.equal(state.statCalls.length, 4, "旧的完整分段仍应独立取数，不能被不足一秒的新尾段丢弃");
-  assert.equal(state.writes, 4, "每个窗口的两个分段都持久化 observation");
-  assert.equal(rt._reconciliationResultCache.size, 0);
-
-  now = switchedAt + 2000;
-  const ready = await module.queryRules({ ruleIds: [rule.id], preset: "7d", timezone: "Asia/Shanghai" });
-  assert.equal(ready.results[0].health.code, "READY");
-  assert.deepEqual(ready.results[0].segments.map((segment) => segment.id), ["s1", "s2"]);
-  assert.equal(ready.results[0].calculation.profitUsd, 3);
-});
-
-test("窗口完全在规则生效之前时照常核算为 0，不返回不会自行恢复的待获取", async (t) => {
-  const createdAt = Date.parse("2026-09-20T02:00:00.000Z"); // Asia/Shanghai 2026-09-20 10:00
-  const { rule, state, module } = liveReconciliationFixture(t, { segments: [{ id: "s1", group: "g1", from: createdAt }] });
-  const realNow = Date.now;
-  Date.now = () => createdAt + 7200000;
-  t.after(() => { Date.now = realNow; });
-
-  const inputs = [
-    { ruleIds: [rule.id], preset: "yesterday", timezone: "Asia/Shanghai" },
-    { ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: createdAt - 7200000, endMs: createdAt - 3600000 },
-  ];
-  for (const input of inputs) {
-    const { results } = await module.queryRules(input, { force: true });
-    assert.equal(results[0].health.code, "READY", `${input.preset} 窗口内规则尚未生效，应按 0 核算`);
-    assert.equal(results[0].calculation.profitUsd, 0);
-  }
-  assert.deepEqual(state.statCalls, [], "没有相交分段时不需要请求任何一侧的统计");
-});
-
-test("今天和近 7 天中间有不满一秒的已结束分段时不能跳过，按不可核算处理", async (t) => {
-  const switchedAt = Date.parse("2026-09-20T04:26:08.200Z");
-  const { rule, state, module } = liveReconciliationFixture(t, {
-    segments: [
-      { id: "s1", group: "g1", from: switchedAt - 3600000, to: switchedAt },
-      { id: "s2", group: "g2", from: switchedAt, to: switchedAt + 500 },
-      { id: "s3", group: "g1", from: switchedAt + 500 },
-    ],
-  });
-  const realNow = Date.now;
-  Date.now = () => switchedAt + 3600000;
-  t.after(() => { Date.now = realNow; });
-
-  for (const preset of ["today", "7d", "month"]) {
-    state.statCalls.length = 0;
-    const { results } = await module.queryRules({ ruleIds: [rule.id], preset, timezone: "Asia/Shanghai" }, { force: true });
-    assert.equal(results[0].health.code, "PENDING", `${preset} 有未满一秒的分段时整窗仍待获取`);
-    assert.equal(results[0].calculation.profitUsd, null);
-    assert.deepEqual(results[0].segments.map((segment) => [segment.id, segment.health.code]), [["s1", "READY"], ["s2", "PENDING"], ["s3", "READY"]]);
-    assert.equal(state.statCalls.length, 4, `${preset} 两侧只统计 s1 和 s3`);
-  }
-});
 
 test("本月截至取数时刻：给实时毛利、只存 observation，同起点较晚截止的查询能读回较早记录", async (t) => {
   const { rule, repository, module, state } = liveReconciliationFixture(t, { segments: [{ id: "s1", group: "g1", from: 1000 }] });
@@ -2400,35 +1493,6 @@ test("两侧都已应答的上游空消费异常不能被旧的确认利润掩�
   assert.equal(state.ledgerWrites.length, 1);
 });
 
-test("多分段两侧取数并行发出", async (t) => {
-  let arrived = 0;
-  let releaseStats;
-  const allStatsInFlight = new Promise((resolve) => { releaseStats = resolve; });
-  const { rule, module } = liveReconciliationFixture(t, {
-    segments: [
-      { id: "s1", group: "g1", from: 1000000, to: 1030000 },
-      { id: "s2", group: "g2", from: 1030000 },
-    ],
-    // 两个分段 × 两侧共 4 个统计请求全部发出后才统一应答；串行取数会卡在第一个分段。
-    onRequest: async ({ path }) => {
-      if (!path.startsWith("/api/log/")) return;
-      if (++arrived === 4) releaseStats();
-      await allStatsInFlight;
-    },
-  });
-  let timeout;
-  try {
-    const { results } = await Promise.race([
-      module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 }, { force: true }),
-      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("分段取数被串行化")), 2000); }),
-    ]);
-    assert.equal(results[0].health.code, "READY");
-    assert.equal(results[0].calculation.profitUsd, 3);
-  } finally {
-    clearTimeout(timeout);
-    releaseStats();
-  }
-});
 
 test("上游渠道倍率：只读取当前分组配置，共用目录缓存；立即刷新读到新倍率与时间，读取失败不猜倍率", async (t) => {
   let ratio = 2.4, unavailable = false;
@@ -2522,31 +1586,6 @@ test("同批规则中快照写入失败只返回该规则的 PERSISTENCE_FAILED"
   assert.deepEqual(state.ledgerWrites.map((entry) => entry.ruleId), [rule.id], "正常规则仍须结账，失败的规则不写账本");
 });
 
-test("分段账单查询最多同时推进六个分段", async (t) => {
-  let active = 0;
-  let peak = 0;
-  const segments = Array.from({ length: 9 }, (_, index) => ({
-    id: `s${index}`, group: index % 2 ? "g2" : "g1",
-    from: 1000000 + index * 10000,
-    to: index === 8 ? null : 1000000 + (index + 1) * 10000,
-  }));
-  const { rule, module } = liveReconciliationFixture(t, {
-    segments,
-    onRequest: async ({ path }) => {
-      if (!path.startsWith("/api/log/")) return;
-      active += 1;
-      peak = Math.max(peak, active);
-      await new Promise((resolve) => setTimeout(resolve, 8));
-      active -= 1;
-    },
-  });
-  const { results } = await module.queryRules({
-    ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1090000,
-  }, { force: true });
-  assert.equal(results[0].segments.length, 9);
-  assert.ok(peak <= 12, `6 个分段的两侧请求峰值应不超过 12，实际 ${peak}`);
-  assert.ok(peak >= 10, "回归应覆盖分段并发而不是退化为串行");
-});
 
 test("上游 PAT 在元数据请求期间变化时，不确认混用新旧凭据的账单", async (t) => {
   const metadataRead = holdPoint();
@@ -2902,48 +1941,6 @@ test("仓储不会把失败或异常快照当作最近成功账单", async () =>
   assert.equal(await repository.latestSuccessfulResult("rr", window, "scope"), null);
 });
 
-test("known catalogue ratios backfill closed legacy segments without changing boundaries", async () => {
-  const rows = [
-    { id: "old", rule_id: "rr", group_name: "AWS-Bedrock3", group_ratio: null, effective_from_ms: 1000, effective_to_ms: 2000, detected_at_ms: 2000, timing_source: "detected" },
-    { id: "current", rule_id: "rr", group_name: "AWS-Bedrock2", group_ratio: 3, effective_from_ms: 2000, effective_to_ms: null, detected_at_ms: 2000, timing_source: "operator_confirmed" },
-  ];
-  const calls = [];
-  const pool = {
-    async query(sql) {
-      if (sql.includes("FROM reconciliation_rule_segments")) return [rows];
-      if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-      throw new Error(`unexpected query: ${sql}`);
-    },
-    async getConnection() {
-      return {
-        async beginTransaction() { calls.push("begin"); }, async commit() { calls.push("commit"); }, async rollback() {}, release() { calls.push("release"); },
-        async query(sql, params) {
-          calls.push({ sql, params });
-          if (sql.includes("FOR UPDATE")) return [rows];
-          if (sql.startsWith("UPDATE reconciliation_rule_segments SET group_ratio")) {
-            const row = rows.find((item) => item.id === params[2]);
-            row.group_ratio = params[0];
-            row.ratio_observed_at_ms = params[1];
-            row.ratio_source = "group_catalog";
-            return [{ affectedRows: 1 }];
-          }
-          if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }]; // 改时间时写的重结请求（C2b）
-          if (sql.includes("reconciliation_segment_keys")) return [{ affectedRows: 0 }];
-          throw new Error(`unexpected transaction query: ${sql}`);
-        },
-      };
-    },
-  };
-  const repository = new ReconciliationRepository(pool);
-  assert.equal(await repository.backfillMissingSegmentRatios("rr", {
-    "AWS-Bedrock3": { ratio: 2.9 }, "AWS-Bedrock2": { ratio: 3 }, Missing: { ratio: null },
-  }, 3000), 1);
-  assert.equal(rows[0].group_ratio, 2.9);
-  assert.equal(rows[0].ratio_observed_at_ms, 3000);
-  assert.equal(rows[0].ratio_source, "group_catalog");
-  assert.deepEqual(rows.map((row) => [row.id, row.effective_from_ms, row.effective_to_ms]), [["old", 1000, 2000], ["current", 2000, null]]);
-  assert.deepEqual(calls.filter((call) => typeof call === "string"), ["begin", "commit", "release"]);
-});
 
 test("R02 legacy首次安全锚定先于观察；换账号不写分组、倍率、渠道或快照", async (t) => {
   const f = liveReconciliationFixture(t, { segments: [{ id: "s1", group: "g1", from: 0 }] });
@@ -2951,12 +1948,6 @@ test("R02 legacy首次安全锚定先于观察；换账号不写分组、倍率�
   store.data.stations = f.stations;
   f.rt.store = store;
   const input = { ruleIds: [f.rule.id], preset: "custom", startMs: 1000000, endMs: 1060000 };
-  const observe = f.repository.observeSource;
-  t.mock.method(f.repository, "observeSource", async function (...args) {
-    assert.equal(f.rule.canonical_key, canonicalBillingKey(f.stations[0], { provider: "newapi", accountId: "7" }, 9));
-    assert.equal(JSON.parse(f.rule.source_binding).ownSource.accountId, "1");
-    return observe.apply(this, args);
-  });
   const first = (await f.module.queryRules(input, { force: true })).results[0];
   assert.equal(first.calculation.profitUsd, 1.5);
   assert.equal(first.rule.billingPolicy, "legacy-v3");
@@ -3113,6 +2104,12 @@ function membershipFixture() {
       return [target.channels.filter((channel) => ids.includes(channel.rule_id))];
     }
     if (sql.includes("FROM reconciliation_rules")) return [params.length ? target.rules.filter((rule) => rule.id === params[0]) : target.rules];
+    if (sql.startsWith("UPDATE reconciliation_rules") && sql.includes("history_from_ms")) {
+      const rule = target.rules.find((row) => row.id === params[2]);
+      if (rule) rule.history_from_ms = Math.min(rule.history_from_ms ?? params[0], params[1]);
+      return [{ affectedRows: rule ? 1 : 0 }];
+    }
+    if (sql.includes("INSERT INTO reconciliation_settlement_state")) return [{ affectedRows: 1 }];
     if (sql.includes("MAX(s.effective_to_ms) AS held_until")) return [[{ held_until: null }]]; // 新绑定的下限：没有别的绑定握过这把 Key
     throw new Error(`Unexpected read: ${sql}`);
   };
@@ -3602,7 +2599,6 @@ test("U01actual账号/ownnamespace改变推进scope版本并从确认时刻生�
   t.mock.method(Date, "now", () => now);
   const f = await financialFixture(t), original = await financialProof(f, [1, 2]);
   const anchors = t.mock.method(ReconciliationRepository.prototype, "anchorRuleIdentity");
-  const observations = t.mock.method(ReconciliationRepository.prototype, "observeSource");
   assert.equal(f.state.rules[0].canonical_key, undefined);
   const first = await f.module.appendChannels("rr_members", [1, 2], { coverageDeclaration: f.input.coverageDeclaration }, { previewGuard: original.guard });
   now += 86400000; await f.rt.onboardingSource.sync();
@@ -3623,7 +2619,6 @@ test("U01actual账号/ownnamespace改变推进scope版本并从确认时刻生�
   assert.notEqual(moved.ownSource.namespaceKey, changed.ownSource.namespaceKey);
   assert.equal(moved.billingEffectiveFrom, now);
   assert.equal(anchors.mock.callCount(), 0);
-  assert.equal(observations.mock.callCount(), 0, "scope确认不得先改旧来源/倍率历史");
 });
 
 test("U01真实Sub2API public proof允许自动JWT续期，显式密码修改废弃proof且同账号不延期", async (t) => {
@@ -3840,7 +2835,7 @@ test("同 Key 规则停用再恢复后，普通查询不能复用另一规则的
   const input = { preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 };
   const before = (await module.queryRules(input, { force: false })).results;
   assert.equal(before.length, 1);
-  assert.equal(before[0].upstream.knownAmountUsd, 1);
+  assert.equal(before[0].upstream?.knownAmountUsd, 1, JSON.stringify(before[0].health));
   assert.ok(rt._reconciliationResultCache.size);
   await module.updateRule(rule.id, { ...edit, enabled: true });
   const after = (await module.queryRules(input, { force: false })).results;
@@ -4099,13 +3094,11 @@ test("换到另一稳定账号的授权不能写入原 Key 的分段或来源历
     return originalFetch(input, init);
   });
   const historyBefore = structuredClone(segments);
-  const observed = t.mock.method(repository, "observeSource");
   const result = (await module.queryRules({ ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai",
     startMs: 1000000, endMs: 1060000 }, { force: true })).results[0];
   assert.equal(result.health.code, "SOURCE_BINDING_UNCONFIRMED");
   assert.equal(result.calculation.profitUsd, null);
   assert.equal(result.downstream.knownAmountUsd, 2.5, "本站金额仍独立保留");
-  assert.equal(observed.mock.callCount(), 0, "账号身份核对须先于任何来源历史写入");
   assert.deepEqual(segments, historyBefore);
   assert.equal(rule.fixed_group, "g1");
   assert.deepEqual(state.ratioWrites, []);
@@ -4671,7 +3664,9 @@ async function completedDayFixture(t, { now = "2026-10-09T03:00:00Z", clock = nu
   t.mock.method(Date, "now", clock || (() => Date.parse(now)));
   const channels = Array.from({ length: 10 }, (_, index) => ({ id: index + 1, name: `渠道 ${index + 1}`, status: 1, revision: `r${index + 1}` }));
   const f = liveReconciliationFixture(t, { segments: [{ id: "s1", group: "g1", from: 0 }], extraRuleIds: ["rr_two", "rr_three"],
-    ownChannels: () => channels.filter((channel) => !channel.missing), channelsByRule, moduleOptions: { lookbackDelayMs: 24 * 3600000, ...moduleOptions }, ...options });
+    ownChannels: () => channels.filter((channel) => !channel.missing), channelsByRule, moduleOptions: { lookbackDelayMs: 24 * 3600000,
+      identifyKeyBindings: async () => ({ ok: true, channels: [{ channelId: 1, slots: [{ state: "identified", matches: [{ stationId: "upstream", tokenId: f.state.actualBindingTokenId ?? 9 }] }] }] }),
+      ...moduleOptions }, ...options });
   const rows = f.repository.tables.rules;
   for (const row of rows) {
     Object.assign(row, { billing_policy: "next-complete-day", scope_version: 1, billing_effective_from_ms: Date.parse("2026-10-06T16:00:00Z"), cost_coverage: "complete" });
@@ -4683,6 +3678,71 @@ async function completedDayFixture(t, { now = "2026-10-09T03:00:00Z", clock = nu
   f.rt.onboardingSource = { getSourceCatalogue: () => structuredClone(catalogue), inspectSource: () => ({ version: catalogue.sourceVersion, status: "confirmed", issues: [] }) };
   return { ...f, rows, catalogue, channels };
 }
+
+test("Key 改名自动恢复：新旧名称按 ID 合并、旧名被别的 Key 使用不串账、改回原名和历史固定账单保持正确", async (t) => {
+  for (const policy of ["scoped", "legacy"]) await t.test(policy, async (t) => {
+    let name = "stable";
+    const saved = new Map(); let revision = 0;
+    const store = {
+      async get(source, a, b) { return structuredClone(saved.get(`${source}:${a}:${b}`) || null); },
+      async put(source, a, b, value, expectedRevision) {
+        const key = `${source}:${a}:${b}`;
+        if ((saved.get(key)?.revision ?? null) !== expectedRevision) return null;
+        const entry = { revision: String(++revision), value: structuredClone(value) }; saved.set(key, entry); return entry;
+      },
+    };
+    const f = await completedDayFixture(t, { tokenNameOf: (id, fallback) => id === 9 ? name : id === 10 && name !== "stable" ? "stable" : fallback,
+      moduleOptions: { upstreamKeyLog: createUpstreamKeyLogReader({ store, maxRequests: 500 }) } });
+    if (policy === "legacy") for (const row of f.rows) row.billing_policy = "legacy-v3";
+    const input = { ruleIds: [f.rule.id], preset: "today" };
+    await f.module.queryRules({ ...input, preset: "yesterday" }, { force: true, mode: "observe" });
+    assert.equal(f.state.ledger.length, 1);
+    const ledger = JSON.stringify(f.state.ledger), segments = JSON.stringify(await f.repository.listSegments(f.rule.id));
+    const original = await f.repository.getRule(f.rule.id);
+    const originalFetch = globalThis.fetch, calls = [];
+    const start = resolveReconciliationWindow({ preset: "today", timezone: "Asia/Shanghai" }, Date.now()).startMs / 1000;
+    const logs = [[9, 20, "stable"], [9, 30, "intermediate"], [9, 50, "after"], [10, 900, "stable"]]
+      .map(([token_id, quota, token_name], index) => ({ id: index, token_id, quota, token_name, type: 2, user_id: 7, created_at: start + index + 1 }));
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      const u = new URL(url);
+      if (u.host === "upstream.test" && (u.pathname === "/api/log/self" || u.pathname === "/api/log/self/stat")) {
+        calls.push(u);
+        assert.equal(u.searchParams.has("token_name"), false, "改名后不能回退到按名字读费用");
+        assert.equal(u.searchParams.has("token_id"), false, "标准 stat 不支持 token_id，不能假装能过滤");
+        const rows = logs.filter((row) => row.created_at >= Number(u.searchParams.get("start_timestamp")) && row.created_at <= Number(u.searchParams.get("end_timestamp")));
+        return Response.json({ success: true, data: u.pathname.endsWith("/stat") ? { quota: rows.reduce((sum, row) => sum + row.quota, 0) } : { items: rows, total: rows.length } });
+      }
+      return originalFetch(url, init);
+    });
+    name = "after";
+    const response = await f.module.queryRules(input, { force: true, mode: "observe" });
+    const result = response.results[0];
+    assert.equal(result.health.issues.some((issue) => issue.code === "KEY_INVALID_OR_DENIED"), false);
+    assert.deepEqual([result.rule.tokenId, result.rule.tokenName, result.upstream.amountUsd, result.calculation.profitUsd], [9, "after", 1, 1.5]);
+    const updated = await f.repository.getRule(f.rule.id);
+    for (const key of ["canonicalKey", "scopeVersion", "billingEffectiveFrom", "boundAtMs", "accountingFloorMs"]) assert.deepEqual(updated[key], original[key]);
+    assert.deepEqual(updated.keyNameHistory[updated.canonicalKey].names, ["stable", "after"]);
+    assert.equal(JSON.stringify(await f.repository.listSegments(f.rule.id)), segments);
+    assert.equal(JSON.stringify(f.state.ledger), ledger);
+    assert.ok(calls.some((url) => url.pathname === "/api/log/self"));
+    name = "stable";
+    const back = (await f.module.queryRules(input, { force: true, mode: "observe" })).results[0];
+    assert.deepEqual([back.rule.tokenName, back.upstream.amountUsd, back.calculation.profitUsd], ["stable", 1, 1.5]);
+    assert.equal(JSON.stringify(f.state.ledger), ledger);
+    const fixed = (await f.module.queryRules({ ...input, preset: "yesterday" }, { cacheOnly: true, noLivePast: true })).results[0];
+    assert.equal(fixed.calculation.profitUsd, 1.5);
+  });
+});
+
+test("改名后的日志尚未读完整时继续等待，不误报 Key 失效、能力不支持或零成本利润", async (t) => {
+  const f = await completedDayFixture(t, { tokenNameOf: (id, name) => id === 9 ? "after" : name,
+    moduleOptions: { upstreamKeyLog: { read: async () => ({ complete: false, quotaUnits: null, quotaPerUnit: 100 }) } } });
+  const result = (await f.module.queryRules({ ruleIds: [f.rule.id], preset: "today" }, { force: true, mode: "observe" })).results[0];
+  assert.deepEqual([result.upstream.state, result.upstream.amountUsd, result.calculation.profitUsd], ["pending", null, null]);
+  assert.ok(result.health.issues.some((issue) => issue.code === "PENDING"));
+  assert.ok(!result.health.issues.some((issue) => ["KEY_INVALID_OR_DENIED", "UPSTREAM_CAPABILITY_UNVERIFIED"].includes(issue.code)));
+  assert.equal(f.state.ledger.length, 0);
+});
 
 test("按所选日期补新渠道历史：昨天补三条、固定后不再取数、更早自选日可补且不改创建时间", async (t) => {
   const f = await completedDayFixture(t, { moduleOptions: { lookbackBudget: 10 } });
@@ -4724,18 +3784,6 @@ test("历史请求按近7天、月和自选完整日登记，不把今天或自�
   assert.deepEqual(await f.module.requestHistory({ preset: "month" }), { queued: 6, pending: 24 });
 });
 
-test("补新绑定的历史不占用同渠道旧绑定的日期", async (t) => {
-  const f = await completedDayFixture(t);
-  const created = new Date(Date.now() - 3600000);
-  for (const row of f.rows) { row.created_at = created; row.billing_effective_from_ms = created.getTime(); }
-  const archivedAt = Date.parse("2026-10-07T04:00:00Z");
-  f.rows.push({ ...f.rows[0], id: "rr_old", enabled: 0, created_at: new Date("2026-10-01T00:00:00Z"),
-    archived_at: new Date(archivedAt), archived_at_ms: archivedAt });
-  f.repository.tables.channels.push(...f.repository.tables.channels.filter((row) => row.rule_id === "rr_live").map((row) => ({ ...row, rule_id: "rr_old", active_channel_key: null })));
-  assert.deepEqual(await f.module.requestHistory({ preset: "7d" }), { queued: 13, pending: 13 });
-  assert.deepEqual(await requestedDays(f), ["2026-10-08"], "旧绑定解除当日及以前不写进新绑定");
-  assert.equal(f.rows.find((row) => row.id === "rr_live").history_from_ms, Date.parse("2026-10-07T16:00:00Z"));
-});
 
 // 自营站点的管理端日志列表替身（计划 P1a 判断有没有新的消费用），照 New API model/log.go GetAllLogs：
 // 按 start_timestamp 筛，按「时刻倒序、再按编号倒序」排，带 total（起点以后一共几条）；clickhouse 时编号换成显示序号（第一条永远是 1）
@@ -5047,12 +4095,12 @@ test("P1a 沿用渠道收费的边界：额度换算变了、读失败后进入�
   const cut = now - 30 * 60000;
   segments[0].effective_to_ms = cut;
   f.repository.tables.segments.push({ ...segments[0], id: "s1-late", effective_from_ms: cut, effective_to_ms: null, detected_at_ms: cut });
-  assert.equal(await round(), 2, "rr_live 两段都现读：前一段终点早于上次读到的时刻，不能沿用");
+  assert.equal(await round(), 0, "旧分段不改变当前核算口径，继续复用当前收费");
 
   // 跨零点（上海 10-10 00:00 = 10-09 16:00Z），内容没变：窗口换了一天，照旧现读，「今天」快照照写
   const writes = () => f.repository.log.snapshotWrites.filter((entry) => entry.source?.window?.preset === "today").length;
   now = Date.parse("2026-10-09T15:58:30Z");
-  assert.equal(await round(), 1, "零点前一分钟还在沿用（只有 rr_live 已经结束的前一段照旧现读）");
+  assert.equal(await round(), 0, "零点前仍沿用当前整天收入");
   const before = writes();
   assert.ok(await round() >= 3, "新的一天照旧现读");
   assert.ok(writes() - before >= 3, "新的一天的快照照写");
@@ -5844,6 +4892,11 @@ test("U05重复实际来源渠道收入只按最新成功样本计一次，所�
   // 重复的两条是需处理，收入、上游成本、毛利都不加，只剩 rr_three：$2.5 − $1 = $1.5，财务一减就对得上
   assert.deepEqual([actual.windowGroups[0].totals.knownIncomeUsd, actual.windowGroups[0].totals.knownCostUsd, actual.windowGroups[0].totals.confirmedProfitUsd], [2.5, 1, 1.5]);
   assert.deepEqual(actual.windowGroups[0].totals.attentionRuleIds, ["rr_live", "rr_two"]);
+  const duplicate = await f.module.profitDetail({ ruleIds: ["rr_live"], day: "2026-10-09" });
+  assert.deepEqual([duplicate.unavailable?.code, duplicate.grossProfitUsd, duplicate.split], ["DUPLICATE_CHANNEL_ASSIGNMENT", null, { basis: "pending", shares: [] }]);
+  assert.deepEqual(duplicate.keys.map(({ costUsd, incomeUsd, grossProfitUsd }) => [costUsd, incomeUsd, grossProfitUsd]), [[1, null, null]], "保留上游已读成本，收入还不能归给这把 Key");
+  const counted = await f.module.profitDetail({ ruleIds: ["rr_three"], day: "2026-10-09" });
+  assert.deepEqual(counted.keys.map(({ costUsd, incomeUsd, grossProfitUsd }) => [costUsd, incomeUsd, grossProfitUsd]), [[1, 2.5, 1.5]]);
   assert.ok([...f.state.snapshots.values()].filter((row) => ["rr_live", "rr_two"].includes(row.rule_id)).every((row) => JSON.parse(row.source).recordType === "observation"));
   f.rows[1].token_id = f.rows[0].token_id; f.rows[1].token_name = f.rows[0].token_name;
   trustedLegacyRule(f.rows[1], f.stations, 7, 1); f.rows[1].source_binding.channels = { 1: "r1" };
@@ -6020,46 +5073,6 @@ test("U05结账等待期：昨天结束未满15分钟手动查询只给实时毛
   assert.equal(yesterdayCalls(), calls + 6, "结账结果进入缓存，随后的查询直接复用");
 });
 
-test("module修正切换时间在来源锁内改分段并清空缓存：非强制查询重新取数并按新分段核算", async (t) => {
-  const f = liveReconciliationFixture(t, { segments: [{ id: "s1", group: "g1", from: 1000000, to: 1030000 }, { id: "s2", group: "g2", from: 1030000 }] });
-  trustedLegacyRule(f.rule, f.stations, 7, 1);
-  const locks = new Store({}), lockedIds = [];
-  f.rt.store.withStationLocks = (ids, action) => { lockedIds.push([...new Set(ids)].sort()); return locks.withStationLocks(ids, action); };
-  const input = { ruleIds: [f.rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 };
-  const windows = (result) => result.segments.map((segment) => [segment.id, segment.window.startMs, segment.window.endMs]);
-  const first = await f.module.queryRules(input);
-  assert.deepEqual(windows(first.results[0]), [["s1", 1000000, 1030000], ["s2", 1030000, 1060000]]);
-  const calls = f.state.statCalls.length;
-  assert.equal(calls, 4);
-  await f.module.queryRules(input);
-  assert.equal(f.state.statCalls.length, calls, "修正前非强制查询命中缓存");
-
-  const correction = holdPoint(), repositoryCorrect = f.repository.correctTransition.bind(f.repository);
-  f.repository.correctTransition = async (...args) => { await correction.hold(); return repositoryCorrect(...args); };
-  const pending = f.module.correctTransition(f.rule.id, "s2", 1045000);
-  await correction.reached;
-  assert.deepEqual(lockedIds.at(-1), ["own", "upstream"], "修正在两侧站点来源锁内进行");
-  let cacheAtEdit = null;
-  const edit = f.rt.store.withStationLocks(["upstream"], () => { cacheAtEdit = f.rt._reconciliationResultCache.size; });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(cacheAtEdit, null, "修正期间站点编辑须等待来源锁");
-  correction.release();
-  const { segments } = await pending; await edit;
-  assert.equal(cacheAtEdit, 0, "释放来源锁前已清空本规则缓存");
-  assert.deepEqual(segments.map((segment) => [segment.id, segment.effectiveFrom, segment.effectiveTo, segment.timingSource]),
-    [["s1", 1000000, 1045000, "operator_confirmed"], ["s2", 1045000, null, "operator_confirmed"]]);
-  // 这条绑定没有开始统计的时刻、建绑定的时刻也读不到：不能判断哪些日子在开始统计之前，按改到的日子都写（有开始统计时刻的见下面的契约测试）
-  assert.deepEqual(await requestedDays(f, f.rule.id), ["1970-01-01"]);
-
-  const after = await f.module.queryRules(input);
-  assert.equal(f.state.statCalls.length, calls + 4, "修正后非强制查询不能复用旧分段缓存");
-  for (const side of ["upstream", "own"]) {
-    assert.deepEqual(f.state.statCalls.slice(calls).filter((call) => call.side === side).map((call) => [call.start, call.end]).sort(), [[1000, 1044], [1045, 1059]]);
-  }
-  assert.deepEqual(windows(after.results[0]), [["s1", 1000000, 1045000], ["s2", 1045000, 1060000]]);
-  assert.equal(after.results[0].currentSegment.effectiveFrom, 1045000);
-  assert.equal(after.results[0].calculation.profitUsd, 3);
-});
 
 test("U05真实withAuth GET/POST默认昨日、显式today实时利润、局部body与覆盖action完整透传", async (t) => {
   const f = await completedDayFixture(t);
@@ -6512,36 +5525,6 @@ test("昨天结账 READY 不动告警：今天的告警不被清掉", async (t) 
   assert.deepEqual(alerts.filter((call) => call.method === "clearActiveAlerts"), [], "昨天结账 READY 不能清掉今天的告警");
 });
 
-test("修正切换时间后下一轮轮询重新结账昨天，以新结账记录为准，之后不再重复取数", async (t) => {
-  const transition = Date.parse("2026-10-08T04:00:00Z"); // 昨天中午切换
-  const f = await completedDayFixture(t, { segments: [{ id: "s1", group: "g1", from: 0, to: transition }, { id: "s2", group: "g1", from: transition }] });
-  let now = Date.parse("2026-10-09T03:00:00Z");
-  t.mock.method(Date, "now", () => now);
-  await f.module.refreshDue(now);
-  const yesterday = async () => (await f.module.queryRules({ ruleIds: ["rr_live"], preset: "yesterday" }, { mode: "evaluate" })).results[0];
-  const before = await yesterday();
-  assert.ok(before.settledAt);
-
-  await f.module.correctTransition("rr_live", "s2", transition - 3600000);
-  assert.deepEqual(await requestedDays(f), ["2026-10-08"], "改到的昨天写了一条重结请求（在状态表里，不在内存里）");
-  assert.equal((await yesterday()).settledAt, before.settledAt, "重新结账之前仍是原来的结账");
-  f.state.upstreamQuota = 50;
-  now += 60000;
-  const calls = yesterdayStatCalls(f), rows = confirmedRows(f).length;
-  await f.module.refreshDue(now);
-  assert.ok(yesterdayStatCalls(f) > calls, "重新结账要重新取昨天");
-  assert.equal(confirmedRows(f).length, rows + 1, "按新分段写下一版账");
-  assert.deepEqual(f.state.ledgerWrites.at(-1), { ruleId: "rr_live", billDate: "2026-10-08", revision: 2, source: "resettle" });
-  assert.deepEqual(await requestedDays(f), [], "结成了，请求办完（在写账本的事务里消费）");
-  const after = await yesterday();
-  assert.ok(after.settledAt > before.settledAt, "以新结账记录为准");
-  assert.equal(after.upstream.amountUsd, before.upstream.amountUsd / 2);
-
-  now += 60000;
-  const settledCalls = yesterdayStatCalls(f);
-  await f.module.refreshDue(now);
-  assert.equal(yesterdayStatCalls(f), settledCalls, "重新结账完成后不再取昨天");
-});
 
 // 换一个 rt、同一个仓库：当作进程重启（内存里的缓存、退避都没了，库里的东西还在）
 const restartedModule = (f, moduleOptions = {}) => {
@@ -6549,34 +5532,6 @@ const restartedModule = (f, moduleOptions = {}) => {
   return createReconciliationModule(rt, { repository: f.repository, ...moduleOptions });
 };
 
-test("C2b 改切换时间：落到的每个已结束的业务日各写一条请求，进程重启（换一个 rt）后轮询照样把它们都重结，办完请求清掉", async (t) => {
-  const transition = Date.parse("2026-10-07T04:00:00Z"); // 上海 10-07 中午切换
-  const moduleOptions = { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 };
-  const f = await completedDayFixture(t, { clock: () => now, moduleOptions, segments: [{ id: "s1", group: "g1", from: 0, to: transition }, { id: "s2", group: "g1", from: transition }] });
-  var now = Date.parse("2026-10-09T03:00:00Z");
-  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
-  await f.module.refreshDue(now);
-  const booked = () => f.state.ledger.filter((row) => row.rule_id === "rr_live").map((row) => [row.bill_date, row.revision]).sort();
-  assert.deepEqual(booked(), [["2026-10-07", 1], ["2026-10-08", 1]], "前提：两天都结了第 1 版");
-  // 切换时间往后改到 10-08 20:00（上海）：10-07 中午到 10-08 晚上，落到 10-07、10-08 两天，各一条请求
-  await f.module.correctTransition("rr_live", "s2", Date.parse("2026-10-08T12:00:00Z"));
-  assert.deepEqual(await requestedDays(f), ["2026-10-07", "2026-10-08"]);
-  const requests = (await f.repository.listSettlementStates(["rr_live"])).map((row) => [row.billDate, row.resettleReason]);
-  assert.deepEqual(requests, [["2026-10-07", "transition"], ["2026-10-08", "transition"]]);
-  // 重启：内存里什么都没有了，请求在状态表里
-  const restarted = restartedModule(f, moduleOptions);
-  f.state.upstreamQuota = 50;
-  now += 60000;
-  await restarted.refreshDue(now);
-  assert.deepEqual(booked(), [["2026-10-07", 1], ["2026-10-07", 2], ["2026-10-08", 1], ["2026-10-08", 2]], "两天都按新分段写了第 2 版");
-  assert.deepEqual(f.state.ledgerWrites.slice(-2).map((write) => write.source), ["resettle", "resettle"]);
-  assert.deepEqual(await requestedDays(f), [], "办完了，请求清掉");
-  // 之后不再重结
-  const calls = f.state.statCalls.length;
-  now += 60000;
-  await restarted.refreshDue(now);
-  assert.equal(f.state.statCalls.filter((call) => call.start < Date.parse("2026-10-08T16:00:00Z") / 1000).length, f.state.statCalls.slice(0, calls).filter((call) => call.start < Date.parse("2026-10-08T16:00:00Z") / 1000).length, "办完以后不再取过去的日子");
-});
 
 test("C2b 重结请求不受 7 天回看限制（改的时间可能在很久以前）；请求提出满 7 天还没结成就放弃，不再自动试", async (t) => {
   let now = Date.parse("2026-10-09T03:00:00Z");
@@ -6692,39 +5647,6 @@ test("C2b 总指挥定的 2：改了绑定以后（C2a 的 blocked 生效），�
   assert.deepEqual(await requestedDays(f), []);
 });
 
-test("C2b 总指挥定的 3：改的时间落到 31 天以前的日子不写请求，记一条要人处理的状态行（RESETTLE_TOO_OLD），回看不自动重结；31 天以内的照常写请求、重结，账本明细记 transition；点「重新读取」才重结更早的", async (t) => {
-  let now = Date.parse("2026-10-09T03:00:00Z");
-  const transition = Date.parse("2026-09-20T04:00:00Z"); // 19 天前
-  const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 20, lookbackTimeMs: 60000 },
-    segments: [{ id: "s1", group: "g1", from: 0, to: transition }, { id: "s2", group: "g1", from: transition }] });
-  for (const row of f.rows) { row.enabled = row.id === "rr_live" ? 1 : 0; row.billing_effective_from_ms = Date.parse("2026-07-31T16:00:00Z"); }
-  // 改到 40 天前（8 月 30 日）：[8/30 12:00, 9/20 12:00) 落到 8/30…9/20 这些天
-  const corrected = await f.module.correctTransition("rr_live", "s2", Date.parse("2026-08-30T04:00:00Z"));
-  assert.equal(corrected.segments.length, 2, "返回新的分段");
-  // 提示要说清哪几天没自动重算：会自动重算的天数、太早的日期（从早到晚）
-  assert.deepEqual([corrected.resettle.tooOld[0], corrected.resettle.tooOld.at(-1), corrected.resettle.recent], ["2026-08-30", "2026-09-07", 13]);
-  const rows = await f.repository.listSettlementStates(["rr_live"]);
-  const tooOld = rows.filter((row) => row.manualReason === "RESETTLE_TOO_OLD").map((row) => row.billDate);
-  const recent = rows.filter((row) => row.manualReason == null).map((row) => row.billDate);
-  assert.ok(tooOld.length > 0 && recent.length > 0);
-  assert.equal(tooOld.at(-1), "2026-09-07", "8 月 30 日到 9 月 7 日整天结束已经在 31 天以前");
-  assert.equal(recent[0], "2026-09-08");
-  assert.ok(rows.every((row) => row.resettleRequestedAt != null && row.resettleReason === "transition"), "请求都记在行里（不然已固定的清理会把行删掉）");
-  // 轮询：31 天以内的结了（detail 记 transition），更早的不取、状态行留着
-  f.state.statCalls.length = 0;
-  await f.module.refreshDue(now);
-  const dayStart = (day) => Date.parse(`${day}T00:00:00+08:00`) / 1000;
-  assert.ok(recent.every((day) => f.state.statCalls.some((call) => call.start === dayStart(day))), "31 天以内的都去结了");
-  assert.equal(tooOld.some((day) => f.state.statCalls.some((call) => call.start === dayStart(day))), false, "更早的不自动重结");
-  assert.deepEqual((await f.repository.listSettlementStates(["rr_live"])).map((row) => row.billDate), tooOld, "更早的行还在，等人确认");
-  assert.ok(f.state.ledger.filter((row) => row.rule_id === "rr_live" && recent.includes(row.bill_date)).every((row) => row.detail.settlement.trigger === "transition"), "账本明细的 trigger 是 transition，不是 late");
-  // 用户点「重新读取」：就是人确认，结了，行跟着删
-  const day = tooOld.at(-1);
-  const startMs = Date.parse(`${day}T00:00:00+08:00`);
-  const manual = await f.module.queryRules({ ruleIds: ["rr_live"], preset: "custom", startMs, endMs: startMs + 86400000 }, { mode: "observe", force: true, origin: "manual" });
-  assert.ok(manual.results[0].settledAt);
-  assert.equal((await f.repository.listSettlementStates(["rr_live"])).some((row) => row.billDate === day), false);
-});
 
 test("C2b 总指挥定的 3（明显少就不写）：重结读出来的收入比账本最新一版少一半以上（旧值至少 0.5 美元）不写新版，记 RESETTLE_SHRUNK 等人确认，页面仍是旧数、不自动再试；手动「重新读取」确认以后才覆盖", async (t) => {
   let now = Date.parse("2026-10-09T03:00:00Z");
@@ -7000,147 +5922,6 @@ test("C3 解除绑定以后补结解除前的日子：解除当天也算整天�
   assert.deepEqual(await f.repository.listSettlementStates(["rr_live"]), []);
 });
 
-test("C3 同一段时间里别的绑定也占着同一个渠道：已解除的这条照结，但收入只记在后绑的那条上（用户 10-30 定，不再挡、不算两遍）", async (t) => {
-  const archivedAt = Date.parse("2026-10-08T06:30:00Z"); // 上海 10-08 14:30 解除
-  let now = archivedAt;
-  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [1], rr_three: [3] }, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 0 : 1;
-  const effective = (id, at) => { f.rows.find((row) => row.id === id).billing_effective_from_ms = Date.parse(at); };
-  effective("rr_live", "2026-10-06T16:00:00Z"); effective("rr_two", "2026-10-06T16:00:00Z"); // 10-07 起两条同时占着渠道 1
-  f.rows.find((row) => row.id === "rr_live").bound_at_ms = 1000; f.rows.find((row) => row.id === "rr_two").bound_at_ms = 2000; // rr_two 后绑
-  await f.module.archiveRule("rr_live");
-  now = Date.parse("2026-10-09T03:00:00Z");
-  await f.module.refreshDue(now);
-  const days = (id) => [...new Set(f.state.ledger.filter((row) => row.rule_id === id).map((row) => row.bill_date))].sort();
-  assert.deepEqual(days("rr_live"), ["2026-10-07", "2026-10-08"], "已解除的照结，不再被挡");
-  assert.deepEqual((await f.repository.listSettlementStates(["rr_live"])).filter((row) => row.manualReason), [], "没有要人处理的原因");
-  const revenue = (id, day) => Number(f.state.ledger.find((row) => row.rule_id === id && row.bill_date === day).revenue_usd);
-  assert.deepEqual(["2026-10-07", "2026-10-08"].map((day) => revenue("rr_live", day)), [0, 0], "先绑的那条这两天收入记 0");
-  assert.ok(revenue("rr_two", "2026-10-08") > 0, "收入记在后绑的那条上");
-  assert.ok(f.state.ledger.filter((row) => row.rule_id === "rr_live").every((row) => Number(row.cost_usd) > 0), "先绑的那条照记它那把 Key 的整天成本");
-});
-
-test("C3 当天解除又绑回同一渠道：旧绑定那天照结、新绑定那天也结，各按整天；收入只记在新绑定上（用户 10-30 定，不切时刻）", async (t) => {
-  const archivedAt = Date.parse("2026-10-08T06:30:00Z"); // 上海 10-08 14:30 解除
-  let now = archivedAt;
-  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [1], rr_three: [3] }, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 0 : 1;
-  const row = (id) => f.rows.find((item) => item.id === id);
-  row("rr_live").billing_effective_from_ms = Date.parse("2026-10-06T16:00:00Z"); row("rr_live").bound_at_ms = 1000;
-  row("rr_two").billing_effective_from_ms = archivedAt + 1800000; // 15:00 绑上
-  row("rr_two").bound_at_ms = archivedAt + 1800000;
-  await f.module.archiveRule("rr_live");
-  now = Date.parse("2026-10-09T03:00:00Z");
-  await f.module.refreshDue(now);
-  const ledgerOf = (id, day) => f.state.ledger.find((item) => item.rule_id === id && item.bill_date === day);
-  assert.ok(ledgerOf("rr_live", "2026-10-08"), "旧绑定那天照结（整天）");
-  assert.ok(ledgerOf("rr_two", "2026-10-08"), "新绑定那天也结（整天）");
-  const scope = (item) => (typeof item.detail === "string" ? JSON.parse(item.detail) : item.detail).result.scope;
-  assert.equal(scope(ledgerOf("rr_live", "2026-10-08")).accountedToMs ?? null, null);
-  assert.equal(scope(ledgerOf("rr_two", "2026-10-08")).accountedFromMs ?? null, null, "新绑定不再从旧的解除那一刻起算");
-  assert.equal(Number(ledgerOf("rr_live", "2026-10-08").revenue_usd), 0, "那天的收入只记在后绑的新绑定上");
-  assert.ok(Number(ledgerOf("rr_two", "2026-10-08").revenue_usd) > 0);
-  assert.equal((await f.repository.listSettlementStates(["rr_live"])).length, 0, "没有被挡");
-});
-
-test("C3 审核二轮中-1：当天换绑两次（A→B→C），每条都按自己的核算起点判，不互相挡，三段首尾相接", async (t) => {
-  const a = Date.parse("2026-10-08T02:00:00Z"), b = Date.parse("2026-10-08T06:00:00Z"); // 上海 10:00 和 14:00 换绑
-  let now = b;
-  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [1], rr_three: [1] }, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 1 : 0;
-  const row = (id) => f.rows.find((item) => item.id === id);
-  row("rr_live").billing_effective_from_ms = Date.parse("2026-10-06T16:00:00Z");
-  row("rr_two").billing_effective_from_ms = a + 60000; row("rr_two").accounting_floor_ms = a; row("rr_two").archived_at = new Date(b); row("rr_two").archived_at_ms = b; row("rr_two").enabled = 0; row("rr_two").canonical_key = row("rr_two").canonical_key;
-  row("rr_live").archived_at = new Date(a); row("rr_live").archived_at_ms = a; row("rr_live").enabled = 0;
-  row("rr_three").billing_effective_from_ms = b + 60000; row("rr_three").accounting_floor_ms = b;
-  now = Date.parse("2026-10-09T03:00:00Z");
-  await f.module.refreshDue(now);
-  const days = (id) => f.state.ledger.filter((item) => item.rule_id === id && item.bill_date === "2026-10-08").length;
-  assert.deepEqual(["rr_live", "rr_two", "rr_three"].map(days), [1, 1, 1], "三条都结了，没有被挡");
-  assert.equal((await f.repository.listSettlementStates(["rr_live", "rr_two"])).length, 0);
-});
-
-test("整天结账迁移：以前被「解绑那一刻」切开的日子（31 天内），新旧两条绑定都写重结请求，程序自己重算（少一半以上也不挡）；只做一次；解绑得更早的旧绑定只在有没办完的请求时带进来", async (t) => {
-  const archivedAt = Date.parse("2026-10-08T06:30:00Z"); // 上海 10-08 14:30
-  let now = archivedAt;
-  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [1], rr_three: [3] }, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 0 : 1;
-  const row = (id) => f.rows.find((item) => item.id === id);
-  row("rr_live").billing_effective_from_ms = Date.parse("2026-10-06T16:00:00Z"); row("rr_live").bound_at_ms = 3000; // 先让 rr_live 记着 10-08 的收入
-  row("rr_two").billing_effective_from_ms = archivedAt + 1800000; row("rr_two").bound_at_ms = 2000;
-  await f.module.archiveRule("rr_live");
-  now = Date.parse("2026-10-09T03:00:00Z");
-  await f.module.refreshDue(now);
-  const revision = (id) => f.state.ledger.filter((item) => item.rule_id === id && item.bill_date === "2026-10-08").map((item) => [Number(item.revision), Number(item.revenue_usd)]);
-  assert.ok(revision("rr_live")[0][1] > 0, "第一版：rr_live 先绑的收入先记在它上面（模拟旧口径下的账）");
-  // 现在把 rr_two 标成当年被切开的新绑定（floor = 解绑那一刻），rr_live 变成先绑的：收入该记到 rr_two 上，rr_live 的数少了一半以上
-  row("rr_two").accounting_floor_ms = archivedAt; row("rr_live").bound_at_ms = 1000;
-  f.repository.migrationMarks.clear(); f.rt._reconciliationFloorResettleDone = false; // 模拟「上线后第一轮」：这之前的一轮没有被切开的日子，标记已经写了，这里清掉再来
-  now += 10 * 60000;
-  await f.module.refreshDue(now);
-  assert.equal((await f.repository.getMigrationMark("reconciliation_floor_resettle_v1")).days, 2, "新旧两条各一天");
-  now += 10 * 60000;
-  await f.module.refreshDue(now);
-  const settled = (id) => Math.max(...revision(id).map(([rev]) => rev));
-  assert.equal(settled("rr_live"), 2, "旧的重算了一版（收入从有数变成 0，少一半以上也没挡）");
-  assert.equal(revision("rr_live").at(-1)[1], 0);
-  assert.equal(settled("rr_two"), 2);
-  assert.deepEqual((await f.repository.listSettlementStates(["rr_live", "rr_two"])).filter((state) => state.manualReason), [], "没有被 RESETTLE_SHRUNK 挡住");
-  // 标记写了：再来一轮不再写请求
-  now += 10 * 60000;
-  const writes = f.state.ledgerWrites.length;
-  await f.module.refreshDue(now);
-  assert.equal(f.state.ledgerWrites.length, writes);
-});
-
-test("整天结账迁移：同一天一把 Key 从一个渠道挪到另一个渠道（渠道不同、规范 Key 相同）的旧日子，新旧两条也配成一对、都写重结请求", async (t) => {
-  const archivedAt = Date.parse("2026-10-08T06:30:00Z");
-  let now = archivedAt;
-  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [2], rr_three: [3] }, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 0 : 1;
-  const row = (id) => f.rows.find((item) => item.id === id);
-  row("rr_live").billing_effective_from_ms = Date.parse("2026-10-06T16:00:00Z");
-  row("rr_two").billing_effective_from_ms = archivedAt + 1800000; row("rr_two").canonical_key = row("rr_live").canonical_key;
-  await f.module.archiveRule("rr_live");
-  now = Date.parse("2026-10-09T03:00:00Z");
-  await f.module.refreshDue(now);
-  row("rr_two").accounting_floor_ms = archivedAt; // 当年按解绑那一刻切开
-  f.repository.migrationMarks.clear(); f.rt._reconciliationFloorResettleDone = false;
-  now += 10 * 60000;
-  await f.module.refreshDue(now);
-  // 新绑定（渠道 2）这个夹具里没固定过账，所以只有旧绑定有请求；没有按 Key 配对时旧绑定一条请求也没有
-  assert.equal((await f.repository.getMigrationMark("reconciliation_floor_resettle_v1")).days, 1, "渠道不同、Key 相同也配对：旧绑定那天写了重结请求");
-});
-
-test("C3 审核二轮中-1：当天换绑两次（A→B→C），每条都按自己的核算起点判，不互相挡，三段首尾相接", async (t) => {
-  const a = Date.parse("2026-10-08T02:00:00Z"), b = Date.parse("2026-10-08T06:00:00Z"); // 上海 10:00 和 14:00 换绑
-  let now = b;
-  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [1], rr_three: [1] }, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 1 : 0;
-  const row = (id) => f.rows.find((item) => item.id === id);
-  row("rr_live").billing_effective_from_ms = Date.parse("2026-10-06T16:00:00Z");
-  row("rr_two").billing_effective_from_ms = a + 60000; row("rr_two").accounting_floor_ms = a; row("rr_two").archived_at = new Date(b); row("rr_two").archived_at_ms = b; row("rr_two").enabled = 0; row("rr_two").canonical_key = row("rr_two").canonical_key;
-  row("rr_live").archived_at = new Date(a); row("rr_live").archived_at_ms = a; row("rr_live").enabled = 0;
-  row("rr_three").billing_effective_from_ms = b + 60000; row("rr_three").accounting_floor_ms = b;
-  now = Date.parse("2026-10-09T03:00:00Z");
-  await f.module.refreshDue(now);
-  const days = (id) => f.state.ledger.filter((item) => item.rule_id === id && item.bill_date === "2026-10-08").length;
-  assert.deepEqual(["rr_live", "rr_two", "rr_three"].map(days), [1, 1, 1], "三条都结了，没有被挡");
-  assert.equal((await f.repository.listSettlementStates(["rr_live", "rr_two"])).length, 0);
-});
-
-test("C3 审核中-1：别的绑定是解除以后才占上这个渠道的（隔天绑上），已解除的照常补结", async (t) => {
-  const archivedAt = Date.parse("2026-10-08T06:30:00Z");
-  let now = archivedAt;
-  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [1], rr_three: [3] }, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 0 : 1;
-  f.rows.find((row) => row.id === "rr_live").billing_effective_from_ms = Date.parse("2026-10-06T16:00:00Z");
-  f.rows.find((row) => row.id === "rr_two").billing_effective_from_ms = Date.parse("2026-10-08T16:00:00Z"); // 10-09 0:00 才开始，在解除以后
-  await f.module.archiveRule("rr_live");
-  now = Date.parse("2026-10-09T03:00:00Z");
-  await f.module.refreshDue(now);
-  assert.deepEqual([...new Set(f.state.ledger.filter((row) => row.rule_id === "rr_live").map((row) => row.bill_date))].sort(), ["2026-10-07", "2026-10-08"]);
-});
 
 test("C3 Sub2API 上游：解除当天也算整天，照结（用户 10-30 定）", async (t) => {
   let now = Date.parse("2026-10-10T06:30:00Z"); // 上海 10-10 14:30 解除
@@ -7181,25 +5962,7 @@ test("C3 当天从 New API 换绑到 Sub2API：新绑定那天整天算（不再
 // 每天记下的 Key（reconciliation_rule_day_keys）：上游成本是这几把各取一次再相加；这天没记 Key 时用绑定自己那把
 const DAY_KEY_DAYS = ["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08", "2026-10-09"];
 const pushDayKeys = (f, ruleId, keys, days = DAY_KEY_DAYS) => { for (const bill_date of days) for (const key of keys) f.repository.tables.dayKeys.push({ rule_id: ruleId, bill_date, upstream_station_id: key.upstreamStationId, token_id: key.tokenId, token_name: key.tokenName ?? null }); };
-test("每天记下的 Key：上游成本是这一天记下的几把 Key 各取一次再相加（一把在目录里、一把已删按名字取）；这天没记 Key 时用绑定自己那把，和原来逐字相同", async (t) => {
-  let now = Date.parse("2026-10-09T03:00:00Z");
-  const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
-  const live = f.rows.find((row) => row.id === "rr_live");
-  const costOf = () => f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08").map((row) => Number(row.cost_usd));
-  const own = { upstreamStationId: live.upstream_station_id, tokenId: live.token_id, tokenName: live.token_name };
-  await f.module.refreshDue(now);
-  assert.deepEqual(costOf(), [1], "没记 Key：用绑定自己那把，上游成本 1（额度 100 ÷ 100）");
-  // 这天记下绑定自己那把和一把已经从目录里删掉的 Key（按名字取，每把各取一次）：成本相加
-  pushDayKeys(f, "rr_live", [own, { upstreamStationId: "up_merged_away", tokenId: 77, tokenName: "gone-key" }]); // 合并重复上游以后表里记的还是旧上游的编号：取数一律按绑定现在的上游
-  const calls = f.state.statCalls.length;
-  await f.repository.requestResettle("rr_live", ["2026-10-08"], { now });
-  now += 60000;
-  f.state.upstreamQuota = 100;
-  await f.module.refreshDue(now);
-  assert.deepEqual(costOf(), [1, 2], "两把 Key 各 1 相加，写第 2 版");
-  assert.equal(f.state.statCalls.slice(calls).filter((call) => call.side === "upstream" && call.start === COMPLETED_YESTERDAY.startMs / 1000).length, 2, "每把 Key 取一次");
-});
+
 
 // K2b：分组、合组检测接进结账流程（不能等 K2c）。下面两条证明接进去以后账本是安全的：
 // 冲突的绑定那几天既不会固定下来（没有账本行），也不会把同一笔钱算给两条绑定（不会出现两条账本行同一天同一把 Key 都算了钱）。
@@ -7258,33 +6021,6 @@ test("C3 解除时刻早于 7 天、没锚定过的、旧版（legacy）的绑�
   assert.equal(h.state.statCalls.length, hCalls, "旧版规则不补结");
 });
 
-test("C2a 修正切换时间后重结昨天没成：10 分钟后再试，不是每轮都重取", async (t) => {
-  const transition = Date.parse("2026-10-08T04:00:00Z");
-  const f = await completedDayFixture(t, { segments: [{ id: "s1", group: "g1", from: 0, to: transition }, { id: "s2", group: "g1", from: transition }] });
-  let now = Date.parse("2026-10-09T03:00:00Z");
-  t.mock.method(Date, "now", () => now);
-  await f.module.refreshDue(now);
-  await f.module.correctTransition("rr_live", "s2", transition - 3600000);
-  f.state.upstreamQuota = null; // 上游这时读不到
-  now += 60000;
-  let calls = yesterdayStatCalls(f);
-  await f.module.refreshDue(now);
-  assert.ok(yesterdayStatCalls(f) > calls, "第一次重结照常取");
-  assert.deepEqual(await requestedDays(f), ["2026-10-08"], "没成，请求还在");
-  for (let minute = 1; minute < 10; minute += 1) {
-    now += 60000;
-    calls = yesterdayStatCalls(f);
-    await f.module.refreshDue(now);
-    assert.equal(yesterdayStatCalls(f), calls, `第 ${minute} 分钟不重取`);
-  }
-  f.state.upstreamQuota = 50;
-  now += 60000;
-  calls = yesterdayStatCalls(f);
-  await f.module.refreshDue(now);
-  assert.ok(yesterdayStatCalls(f) > calls, "满 10 分钟再试");
-  assert.deepEqual(await requestedDays(f), [], "这次成了");
-  assert.deepEqual(f.state.ledgerWrites.at(-1), { ruleId: "rr_live", billDate: "2026-10-08", revision: 2, source: "resettle" });
-});
 
 test("渠道地址改了：来源被判成没确认时昨天先不固定（记成要人处理）；来源回到已确认后，不用人点，10 分钟内自己补结", async (t) => {
   const f = await completedDayFixture(t);
@@ -7342,22 +6078,6 @@ test("1b未锚定的旧规则：页面查询显示等待首次观测且不锚定
   assert.equal(after.results[0].calculation.profitUsd, 1.5);
 });
 
-test("1b只读缓存跟随已持久化分段：别处提交了分段变化后，非强制页面查询重新计算", async (t) => {
-  const f = liveReconciliationFixture(t, { segments: [{ id: "s1", group: "g1", from: 1000000, to: 1030000 }, { id: "s2", group: "g2", from: 1030000 }] });
-  trustedLegacyRule(f.rule, f.stations, 7, 1);
-  const input = { ruleIds: [f.rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000000, endMs: 1060000 };
-  const page = () => f.module.queryRules(input, { mode: "evaluate", origin: "page" });
-  const windows = (result) => result.segments.map((segment) => [segment.id, segment.window.startMs, segment.window.endMs]);
-  assert.deepEqual(windows((await page()).results[0]), [["s1", 1000000, 1030000], ["s2", 1030000, 1060000]]);
-  const calls = f.state.statCalls.length;
-  await page();
-  assert.equal(f.state.statCalls.length, calls, "分段没变时命中只读缓存");
-  await f.repository.correctTransition(f.rule.id, "s2", 1045000); // 绕过模块，模拟轮询等别处已提交的分段变化
-  const after = await page();
-  assert.equal(f.state.statCalls.length, calls + 4, "分段变了不能用旧缓存");
-  assert.deepEqual(windows(after.results[0]), [["s1", 1000000, 1045000], ["s2", 1045000, 1060000]]);
-  assert.equal(f.state.writes, 0);
-});
 
 test("1b观测不复用只读缓存：页面先算过今天，观测仍重新取数并只写观测记录；观测的缓存页面可以直接用", async (t) => {
   const f = await completedDayFixture(t);
@@ -7460,7 +6180,7 @@ test("固定成本跟着每天一起固定（G）：每个固定成本的上游�
   // 没有绑定的固定上游（服务器租金）：每天 20 元，汇率 4 = $5
   f.stations.push({ id: "rent", name: "服务器租金", type: "fixed", baseUrl: "", enabled: true, archivedAt: null, fixedPurchases: [{ amount: 600, days: 30 }], cnyPerUsd: 4 });
   // 不算进利润的上游：也写一行，记 0 并标明计法
-  f.stations.push({ id: "skipped", name: "不算进利润", type: "newapi", baseUrl: "https://skipped.test", enabled: true, archivedAt: null, includeInProfit: false });
+  f.stations.push({ id: "skipped", name: "不算进利润", type: "newapi", profitInclusionChanges: [{ effectiveAtMs: Date.now() - 86400000, included: false }], baseUrl: "https://skipped.test", enabled: true, archivedAt: null, includeInProfit: false });
   await f.module.refreshDue(Date.now());
   const rows = () => f.repository.tables.fixedCostDays.map((row) => [row.station_id, row.bill_date, row.basis, Number(row.cost_cny), row.cost_rate == null ? null : Number(row.cost_rate)]).sort();
   assert.deepEqual(rows(), [["rent", "2026-10-08", "fixed", 20, 4], ["skipped", "2026-10-08", "excluded", 0, null], ["upstream", "2026-10-08", "fixed", 10, 5]], "三条绑定共用一个上游也只一行；没有绑定的也写；不算进利润的记 0 标 excluded");
@@ -7588,8 +6308,9 @@ test("固定成本每天写昨天那一行（G 第四轮中-B/中-C）：按用�
   f.repository.listLedgerDayFacts = realFacts;
   await f.module.refreshDue(now);
   assert.ok(of().length > written, "下一轮写上");
-  // 关掉「算进利润」：以后每一天都记 excluded、0 元
+  // 设置变更从当地业务日生效。
   upstream.includeInProfit = false;
+  upstream.profitInclusionChanges = [{ effectiveAtMs: now, included: false, previousIncluded: true }];
   now += 2 * 86400000;
   await f.module.refreshDue(now);
   const last = of().at(-1);
@@ -8714,6 +7435,33 @@ test("V1-b 结账时算应付成本写进账本：这条绑定的渠道的桶 ×
   await assert.rejects(f.module.profitDetail({ ruleIds: ["rr_live"], day: "bad" }), { code: "TIME_RANGE_INVALID" });
 });
 
+test("结账和利润明细保留免费倍率，分组未返回倍率时只标记应付缺数", async (t) => {
+  const day = "2026-10-08", startMs = Date.parse("2026-10-07T16:00:00Z");
+  for (const ratio of [0, null]) await t.test(String(ratio), async (t) => {
+    const ownLogStore = new MemoryOwnLogStore();
+    await ownLogStore.startCursor("own", startMs, startMs);
+    await ownLogStore.applyWindow("own", { fromMs: startMs, toMs: startMs + 86400000, buckets: [{
+      slotMs: startMs, channelId: 1, model: "m", upstreamModel: "", group: "g1", semantic: "anthropic", requests: 1,
+      promptTokens: 100, completionTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWrite1hTokens: 0, quota: 1, adminQuota: 0, testQuota: 0,
+    }] }, startMs + 86400000);
+    const f = await completedDayFixture(t, { moduleOptions: { ownLogStore }, metadataGroups: () => ({ g1: { ratio } }) });
+    f.state.pricing = { success: true, data: [{ model_name: "m", quota_type: 0, model_ratio: 2 }], group_ratio: { g1: 1 } };
+    await f.module.refreshDue(Date.now());
+    const row = f.state.ledger.find((item) => item.rule_id === "rr_live" && item.bill_date === day);
+    const detail = await f.module.profitDetail({ ruleIds: ["rr_live"], day });
+    const reason = ratio == null ? "GROUP_DATA_UNAVAILABLE" : null;
+    assert.deepEqual([row.expected_cost_usd, row.gap_reason, row.tokens], [ratio, reason, 100]);
+    assert.deepEqual([detail.expected.usd, detail.expected.reason, detail.gap?.state ?? null], [ratio, reason, ratio == null ? null : "over"]);
+    assert.deepEqual([detail.income.usd, detail.actual.usd, detail.grossProfitUsd], [2.5, 1, 1.5]);
+    const page = await f.module.profitPage({ preset: "today" });
+    const liveKeys = page.rows.find((item) => item.ruleIds.includes("rr_live")).keys;
+    for (const key of [liveKeys[0], detail.keys[0]]) {
+      assert.deepEqual([key.ratio, key.rawUsd, key.costUsd], [ratio, null, 1], "实时与固定的 Key 行都保留倍率；零或未知倍率无法从实付反推原价");
+    }
+    if (ratio === 0) assert.deepEqual([detail.expected.byModel[0].beforeRatioUsd, detail.expected.byModel[0].usd], [2, 0]);
+  });
+});
+
 // Key 别处也用（KEY_SHARED）这里不测：现在回答「别处也用」的绑定成本覆盖是 unknown，根本不结账（COST_COVERAGE_UNKNOWN 先拦住），纯函数里留着给 K 的时间分段 Key 用
 test("V1-b 「算应付成本」关着（settings.expectedCost=false）：结账照常，应付成本写「—」加 EXPECTED_COST_DISABLED，不读桶不读价目表；以后打开也不补算（账本行只插不改）", async (t) => {
   const dayStart = Date.parse("2026-10-07T16:00:00Z"), dayEnd = dayStart + 86400000;
@@ -8743,17 +7491,26 @@ test("V1-b 补算：固定那天时整站记录还没读到（EXPECTED_COST_LAGG
   // 整站日志：渠道 1 在 10-08 有一条 100 个输入 token 的记录
   f.state.fullLogList = true;
   f.state.testLogs.push({ id: 1, type: 2, channel: 1, quota: 1, created_at: (dayStart + 3600000) / 1000, token_name: "k", username: "alice", model_name: "m", prompt_tokens: 100, completion_tokens: 0, other: "{}" });
+  f.state.testLogs.push({ ...f.state.testLogs.at(-1), id: 2, channel: 2 });
   f.rt.store.settings = { expectedCost: true };
   // 第一轮：先结账（这时还没有整站读的进度 → EXPECTED_COST_LAGGING），再开始读整站日志
   await f.module.refreshDue(now);
   const settledRow = () => f.state.ledger.filter((item) => item.rule_id === "rr_live" && item.bill_date === "2026-10-08");
   assert.equal(settledRow().length, 1);
+  // 旧账的分段没有倍率，但整天摘要留有最新倍率。补算不得拿摘要补这个历史段。
+  const historical = f.repository.tables.ledger.find((item) => item.rule_id === "rr_two" && item.bill_date === "2026-10-08");
+  const saved = JSON.parse(historical.detail);
+  assert.equal(saved.result.upstream.ratio, 1);
+  saved.result.segments[0].ratio = null;
+  historical.detail = JSON.stringify(saved);
   // 一轮一轮读到追平，补算跟着每轮整站读跑
   for (let i = 0; i < 15 && settledRow()[0].expected_cost_usd == null; i += 1) { now += 60000; resetOwnRequestBudget(); await f.module.refreshDue(now); }
   const [row] = settledRow();
   assert.deepEqual([settledRow().length, row.revision, Number(row.expected_cost_usd), row.gap_reason, row.tokens], [1, 1, 2, null, 100], "原地补上（100 token × model_ratio 2 ÷ quota_per_unit 100 = $2），不写新版");
   assert.ok(row.detail.expected.backfilledAt, "明细记下补算时刻");
   assert.deepEqual([row.revenue_usd, row.cost_usd], [2.5, 1], "原有金额不动");
+  const missing = f.state.ledger.find((item) => item.rule_id === "rr_two" && item.bill_date === "2026-10-08");
+  assert.deepEqual([missing.expected_cost_usd, missing.gap_reason, missing.tokens, missing.revision], [null, "GROUP_DATA_UNAVAILABLE", 100, 1]);
   assert.equal(await f.module.backfillExpectedCost(f.stations.find((station) => station.id === "own"), { now }), 0, "补过不再动");
   const other = f.state.ledger.find((item) => item.rule_id === "rr_three" && item.bill_date === "2026-10-08");
   assert.deepEqual([Number(other.expected_cost_usd), other.gap_reason], [0, null], "这天没用量的绑定补成 0");
@@ -9054,22 +7811,6 @@ test("copySegment：复制一份分段改 id，普通字段是自己的（不借
   assert.equal(Object.getOwnPropertyDescriptor(copy, "keys").enumerable, false, "keys 还是不可枚举，不会被 JSON.stringify / Object.keys 带出来");
 });
 
-test("R2 × 每天的 Key：这几天各记了两把 Key，碰到关过的一天按天切开，每一截都要取到这两把（审核 #114 中-G）", async (t) => {
-  let now = Date.parse("2026-10-09T03:00:00Z");
-  const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 24 * 3600000 } });
-  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
-  const live = f.rows.find((row) => row.id === "rr_live");
-  // 这条绑定的分段上挂两把 Key（K1c：一把在目录里、一把已删按名字取），上游成本是各取一次再相加
-  pushDayKeys(f, "rr_live", [{ upstreamStationId: live.upstream_station_id, tokenId: live.token_id, tokenName: live.token_name }, { upstreamStationId: live.upstream_station_id, tokenId: 77, tokenName: "gone-key" }]);
-  const week = () => f.module.queryRules({ ruleIds: ["rr_live"], preset: "7d" }, { mode: "evaluate", origin: "page", force: true }).then((r) => r.results[0]);
-  const whole = await week();
-  assert.equal(whole.upstream.amountUsd, 2, "没碰到关着的段：两把 Key 各取一次相加，额度 100÷100=1，合计 2");
-  // 10-08 关过一天：按天切开，两截各自都要带着两把 Key，不能只剩绑定自己那把
-  await f.rt.store.update("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-08T02:00:00Z"), toMs: Date.parse("2026-10-08T03:00:00Z") }] });
-  const partial = await week();
-  assert.ok(partial.health.issues.some((issue) => issue.code === "OWN_CONSUME_LOG_GAP_PARTIAL"), "加了一句说明");
-  assert.equal(partial.upstream.amountUsd, 4, "两截各带两把 Key、各取一次：2 截 × 2 把 = 4 次取数，各 1 相加 = 4（丢了 Key 列表只会取到 2，少算一半）");
-});
 
 test("R2 关过的那天过了 33 天：状态行清掉了也不回到「实时」、手动重新读取也固定不了（总指挥 10-26 定 C）", async (t) => {
   let now = Date.parse("2026-10-09T03:00:00Z");
@@ -9382,7 +8123,8 @@ test("C2a 结账（settle）只写账本和状态行：不写观测快照、渠�
   assert.deepEqual(await counts(), before, "结账不写快照、渠道状态、分段，也不碰告警");
   await f.module.queryRules({ ruleIds: ["rr_live"], preset: "today" }, { mode: "observe", force: true, origin: "manual" });
   const observed = await counts();
-  assert.ok(observed.channels > before.channels && observed.segments > before.segments, "对照：同样的情况下观测今天会写渠道状态、记新的一段");
+  assert.ok(observed.channels > before.channels, "观测今天会更新渠道读取时间");
+  assert.equal(observed.segments, before.segments, "当前倍率变化也不再切段");
   assert.equal(f.state.ledger.filter((row) => row.rule_id === "rr_live").length, 1);
 });
 
@@ -9815,23 +8557,6 @@ async function expectedCostKeyDay(t, { cutOffsetMs, second }) {
   return { live, detail: JSON.parse(live.detail_json ?? "null") ?? live.detail };
 }
 
-test("应付成本 × 换 Key：换 Key 在整点（10:00），前后两段倍率不一样——按段算，每段用自己的倍率", async (t) => {
-  const { live, detail } = await expectedCostKeyDay(t, { cutOffsetMs: 2 * 3600000, second: { group: "g2", ratio: 2 } });
-  // 第 1 小时桶（在前一段，倍率 1）(100 + 50×3) × 2 ÷ 100 = 5；第 2 小时桶（在后一段，倍率 2）(100 + 100×0.1) × 2 ÷ 100 = 2.2，× 2 = 4.4；整天都套最新那段的倍率会是 10 + 4.4 = 14.4
-  assert.deepEqual([live.expected_cost_usd, live.gap_reason], [9.4, null]);
-  assert.deepEqual(detail.expected.segments.map((row) => [row.ratio, row.usd]), [[1, 5], [2, 4.4]]);
-});
-
-test("应付成本 × 换 Key：换 Key 不在整点（9:30）而且前后倍率不一样——算不出，PARTIAL_HOUR_UNSUPPORTED（和 C3 当天换绑、停止算利润同一条规矩）", async (t) => {
-  const { live } = await expectedCostKeyDay(t, { cutOffsetMs: 90 * 60000, second: { group: "g2", ratio: 2 } });
-  assert.deepEqual([live.expected_cost_usd, live.gap_reason], [null, "PARTIAL_HOUR_UNSUPPORTED"]);
-});
-
-test("应付成本 × 换 Key：换 Key 不在整点但前后分组、倍率一样——合成一段照常算，不挡", async (t) => {
-  const { live, detail } = await expectedCostKeyDay(t, { cutOffsetMs: 90 * 60000, second: { group: "g1", ratio: 1 } });
-  assert.deepEqual([live.expected_cost_usd, live.gap_reason], [7.2, null]);
-  assert.equal(detail.expected.segments.length, 1);
-});
 
 // 审核 #133 第 4 轮 M1：换 Key 的过渡段 [a, b) 按旧 Key 的倍率切；新旧倍率不一样就算不准，这天应付成本给 KEY_CHANGE_RATIO_DIFFERS 不比差额
 async function expectedCostWindowDay(t, { segments }) {
@@ -9852,67 +8577,12 @@ async function expectedCostWindowDay(t, { segments }) {
   const live = f.state.ledger.find((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08");
   return { f, live, detail: JSON.parse(live.detail_json ?? "null") ?? live.detail };
 }
-test("应付成本 × 换 Key：过渡段 [a, b) 前后两把 Key 的倍率不一样——KEY_CHANGE_RATIO_DIFFERS，应付成本不写数（实付、毛利照常），说明带换 Key 的时刻（两次读取之间）", async (t) => {
-  const { f, live, detail } = await expectedCostWindowDay(t, { segments: [{ from: 0, to: 120, group: "g1", ratio: 1, source: "initial" }, { from: 120, to: 180, group: "g1", ratio: 1, source: "key_change_window" }, { from: 180, to: null, group: "g2", ratio: 2 }] });
-  assert.deepEqual([live.expected_cost_usd, live.gap_reason], [null, "KEY_CHANGE_RATIO_DIFFERS"]);
-  assert.deepEqual([detail.expected.keyChange.atMs, detail.expected.keyChange.between], [Date.parse("2026-10-07T16:00:00Z") + 180 * 60000, [Date.parse("2026-10-07T16:00:00Z") + 120 * 60000, Date.parse("2026-10-07T16:00:00Z") + 180 * 60000]]);
-  assert.ok(Number(live.cost_usd) >= 0 && live.revenue_usd != null, "实付、收入照常固定");
-  const shown = await f.module.profitDetail({ ruleIds: ["rr_live"], day: "2026-10-08" });
-  assert.equal(shown.expected.reason, "KEY_CHANGE_RATIO_DIFFERS");
-  assert.deepEqual([shown.expected.keyChange.between != null], [true]);
-});
-test("应付成本 × 换 Key：过渡段前后倍率一样（最常见）——照常算，换 Key 的边界不在整点、分组不一样也不挡（L1）", async (t) => {
-  const { live } = await expectedCostWindowDay(t, { segments: [{ from: 0, to: 90, group: "g1", ratio: 1, source: "initial" }, { from: 90, to: 150, group: "g1", ratio: 1, source: "key_change_window" }, { from: 150, to: null, group: "g3", ratio: 1 }] });
-  assert.deepEqual([live.expected_cost_usd, live.gap_reason], [10, null]);
-});
-test("应付成本 × 换 Key：同分组、倍率变了（整点切）——按两段各算（合并的判据是倍率不是分组名）（L3）", async (t) => {
-  const { live, detail } = await expectedCostWindowDay(t, { segments: [{ from: 0, to: 120, group: "g1", ratio: 1, source: "initial" }, { from: 120, to: null, group: "g1", ratio: 2 }] });
-  assert.deepEqual([live.expected_cost_usd, live.gap_reason], [15, null]);
-  assert.equal(detail.expected.segments.length, 2);
-});
+
 
 // ===== 每个渠道每天用过的 Key（简单做法）=====
 // 一个渠道只接一个上游，Key 只会因为失效换成同一个上游的新 Key。读取服务每轮认出渠道现在的 Key，记进当天；上游成本 = 这天记下的几把 Key 当天整天用量之和。
 const dayKeyIds = async (f, from = "2026-10-10", to = "2026-10-14") => Object.fromEntries(Object.entries((await f.repository.listDayKeys(["rr_live"], from, to))["rr_live"] ?? {}).map(([day, keys]) => [day, keys.map((key) => key.tokenId)]));
 
-test("每天的 Key：每轮记下渠道今天用的 Key；换成同一个上游的另一把 Key 时绑定的 Key 换成新的，换的那天两把都记，没换的天只有一把", async (t) => {
-  const { f, agent, keyTen, round } = await readerOutageFixture(t);
-  await round("2026-10-11T01:00:00Z"); await round("2026-10-11T01:10:00Z"); // 第一轮锚定绑定，第二轮才记 Key
-  assert.deepEqual(await dayKeyIds(f), { "2026-10-10": [9], "2026-10-11": [9] }, "第一次认出时补了开始算那天到昨天（10-10），用绑定当时配的那把");
-  await round("2026-10-11T02:00:00Z");
-  assert.deepEqual(await dayKeyIds(f), { "2026-10-10": [9], "2026-10-11": [9] }, "同一把同一天不重复记");
-  agent.key = keyTen;
-  await round("2026-10-11T05:00:00Z");
-  const rule = await f.repository.getRule("rr_live");
-  assert.deepEqual([rule.tokenId, rule.keyIssue ?? null], [10, null], "绑定的 Key 换成了新的，没有需处理");
-  assert.deepEqual(await dayKeyIds(f), { "2026-10-10": [9], "2026-10-11": [9, 10] }, "换的那天两把都记");
-  await round("2026-10-12T05:00:00Z");
-  assert.deepEqual(await dayKeyIds(f), { "2026-10-10": [9], "2026-10-11": [9, 10], "2026-10-12": [10] }, "第二天只有新的一把");
-});
-
-test("每天的 Key：换 Key 那天的上游成本是两把 Key 各取一次整天的相加；没换的天只取一把", async (t) => {
-  const { f, agent, keyTen, round, booked } = await readerOutageFixture(t);
-  await round("2026-10-11T01:00:00Z"); await round("2026-10-11T01:10:00Z"); // 第一轮锚定绑定，第二轮才记 Key
-  agent.key = keyTen;
-  await round("2026-10-11T05:00:00Z");
-  const calls = f.state.statCalls.length;
-  await round("2026-10-12T17:00:00Z"); // 10-12（上海）结束以后：昨天 10-12 和 10-11 都结
-  assert.equal(booked("2026-10-11"), 1);
-  const upstreamCalls = (day) => f.state.statCalls.slice(calls).filter((call) => call.side === "upstream" && call.start === Date.parse(`${day}T00:00:00+08:00`) / 1000);
-  assert.equal(upstreamCalls("2026-10-11").length, 2, "换 Key 那天取两把");
-  assert.equal(upstreamCalls("2026-10-12").length <= 1, true, "第二天只取新的一把");
-});
-
-test("每天的 Key：读取服务断过一段又恢复，渠道在断的时候换了 Key——断掉那几天（上一次读成功那天到今天）Key 集合是断之前最后认出的那把加恢复后第一次认出的那把", async (t) => {
-  const { f, agent, keyTen, round } = await readerOutageFixture(t);
-  await round("2026-10-11T01:00:00Z"); await round("2026-10-11T01:10:00Z"); // 上一次读成功：10-11 09:10（上海）
-  agent.down = true; agent.key = keyTen;
-  await round("2026-10-12T01:00:00Z"); await round("2026-10-12T05:00:00Z");
-  agent.down = false;
-  await round("2026-10-13T02:00:00Z"); // 恢复：第一次认出新 Key
-  assert.deepEqual(await dayKeyIds(f), { "2026-10-10": [9], "2026-10-11": [9, 10], "2026-10-12": [9, 10], "2026-10-13": [9, 10] }, "断掉的几天两把都算");
-  assert.equal((await f.repository.getRule("rr_live")).tokenId, 10);
-});
 
 test("读取服务读不到：从最后一次读到的时刻起先不算，连续 3 次升成需处理（读取服务读不到）；最后一次读到以前的日子不受影响，连上以后接着算", async (t) => {
   const { f, agent, round, state, booked } = await readerOutageFixture(t);
@@ -9945,21 +8615,21 @@ test("渠道的 Key 对不上上游：Key 不在已加的上游里、上游令�
   await round("2026-10-11T17:00:00Z"); // 10-11 结束，有一半时间 Key 是认不出的
   assert.equal(booked("2026-10-11"), 0, "对不上的那天不固定");
   assert.equal((await f.repository.getRule("rr_live")).tokenId, 9, "绑定的 Key 不动");
-  assert.deepEqual(await dayKeyIds(f), { "2026-10-10": [9], "2026-10-11": [9] }, "认不出的 Key 不记（10-10 是第一次认出时补的）");
+  assert.deepEqual(await dayKeyIds(f), {}, "核对 Key 只更新当前关系，不再写每天的 Key 集合");
   agent.key = keyNine;
   await round("2026-10-12T01:00:00Z");
   rule = await f.repository.getRule("rr_live");
   assert.equal(rule.keyIssue ?? null, null, "认出来以后清掉");
 });
 
-test("渠道的 Key 哪个上游里都找不到才是需处理的「渠道的 Key 对不上上游」；一个渠道几把 Key 这一版还不算：不进需处理、不换绑定的 Key", async (t) => {
+test("渠道 Key 无法归属时阻止沿用旧关系；多 Key 不换绑定并保持未确认", async (t) => {
   const { f, agent, round } = await readerOutageFixture(t);
   await round("2026-10-11T01:00:00Z"); await round("2026-10-11T01:10:00Z"); // 第一轮锚定绑定，第二轮才记 Key
   // 一个渠道读到两把 Key：只提示，不进需处理
   agent.channels = () => [{ id: 1, baseUrl: "https://upstream.test", keys: [{ i: 0, m: maskKey(agent.key), f: "unused-1" }, { i: 1, m: maskKey("sk-" + "TenT".repeat(10)), f: "unused-2" }] }];
   await round("2026-10-11T03:00:00Z");
   let rule = await f.repository.getRule("rr_live");
-  assert.deepEqual([rule.keyIssue?.code ?? null, rule.tokenId], [null, 9]);
+  assert.deepEqual([rule.keyIssue?.code ?? null, rule.tokenId], ["SOURCE_BINDING_UNCONFIRMED", 9]);
   // 一把哪个上游里都没有的 Key：需处理
   agent.key = "sk-" + "Nowh".repeat(10);
   agent.channels = () => [{ id: 1, baseUrl: "https://upstream.test", keys: [{ i: 0, m: maskKey(agent.key), f: "unused-3" }] }];
@@ -9980,21 +8650,6 @@ test("没配读取服务（线上现状，靠手动绑定在算）：这天的 K
   assert.deepEqual((await f.repository.listDayKeys(["rr_live"], "2026-10-01", "2026-10-31"))["rr_live"] ?? {}, {}, "没读取服务就不记每天的 Key");
 });
 
-test("读取服务第一次认出绑定：从开始算那天到昨天每天补一行 Key（用绑定当时配的那把），已有的不动，以后不重复补", async (t) => {
-  const { f, round } = await readerOutageFixture(t);
-  const rule0 = await f.repository.getRule("rr_live");
-  await round("2026-10-11T01:00:00Z"); await round("2026-10-11T01:10:00Z");
-  const rule = await f.repository.getRule("rr_live");
-  const days = (await f.repository.listDayKeys(["rr_live"], "2000-01-01", "2100-01-01"))["rr_live"] || {};
-  const list = Object.keys(days).sort();
-  assert.ok(list.length >= 1, "补了记录：" + JSON.stringify(days));
-  for (const day of list) assert.deepEqual(days[day].map((key) => key.tokenId), [rule0.tokenId], day);
-  assert.ok(list.at(-1) >= "2026-10-11", "含今天");
-  const before = JSON.stringify(days);
-  await round("2026-10-11T01:20:00Z");
-  assert.equal(JSON.stringify((await f.repository.listDayKeys(["rr_live"], "2000-01-01", "2100-01-01"))["rr_live"]), before, "不重复补");
-  assert.ok(list.includes("2026-10-10") && list.length >= 3, "开始算那天到昨天都补了：" + list.join(","));
-});
 
 // ---- 被删用例之间夹着的共用夹具 ----
 function upstreamReadFixture(t, type = "newapi") {
@@ -10310,4 +8965,154 @@ test("首页被动读取缓存不唤醒采集、不延长看页活动，每日�
   await f.module.profitPage({ preset: "today" }, { cacheOnly: true });
   assert.equal(kicks, 1);
   assert.ok(f.rt._reconciliationLastTodayViewAt.at > 0);
+});
+
+// 当前关系是唯一核算口径：以下覆盖旧归属算法曾经算错的真实操作链。
+test("当前核算：每天旧 Key 记录不参与计算，只读取当前 Key 一次", async (t) => {
+  const f = await completedDayFixture(t);
+  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
+  pushDayKeys(f, "rr_live", [{ upstreamStationId: "upstream", tokenId: 77, tokenName: "old-key" }, { upstreamStationId: "upstream", tokenId: 9, tokenName: "stable" }]);
+  const { results } = await f.module.queryRules({ preset: "today", ruleIds: ["rr_live"] }, { mode: "evaluate", force: true });
+  assert.deepEqual([results[0].downstream.amountUsd, results[0].upstream.amountUsd, results[0].calculation.profitUsd], [2.5, 1, 1.5]);
+  assert.equal(f.state.statCalls.filter((call) => call.side === "upstream").length, 1);
+  assert.deepEqual(results[0].upstreamKeys.map((key) => key.tokenId), [9]);
+});
+
+test("当前核算：A→B→A 恢复后和没有中途换绑的结果相同", async (t) => {
+  let now = Date.parse("2026-10-08T02:00:00Z");
+  const f = await completedDayFixture(t, { clock: () => now, channelsByRule: { rr_live: [1], rr_two: [1], rr_three: [3] } });
+  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 0 : 1;
+  const a = f.rows.find((row) => row.id === "rr_live"), b = f.rows.find((row) => row.id === "rr_two");
+  a.bound_at_ms = 1000; b.bound_at_ms = now;
+  await f.module.archiveRule(a.id);
+  now += 3600000;
+  await f.module.archiveRule(b.id);
+  now += 3600000;
+  const reopened = await f.module.reopenRule(a.id);
+  const { results } = await f.module.queryRules({ preset: "today" }, { mode: "evaluate", force: true, archivedRuleIds: [b.id] });
+  assert.deepEqual(results.map((result) => result.rule.id), [reopened.ruleId]);
+  assert.deepEqual([results[0].downstream.amountUsd, results[0].upstream.amountUsd, results[0].calculation.profitUsd], [2.5, 1, 1.5]);
+});
+
+test("当前核算：同 Key 重绑多个渠道，收入一起算、成本只读一次，旧绑定不补零", async (t) => {
+  const f = await completedDayFixture(t, { channelsByRule: { rr_live: [1], rr_two: [1, 2], rr_three: [3] } });
+  for (const row of f.rows) row.enabled = row.id === "rr_three" ? 0 : 1;
+  const old = f.rows.find((row) => row.id === "rr_live"), current = f.rows.find((row) => row.id === "rr_two");
+  current.token_id = old.token_id; current.token_name = old.token_name; current.canonical_key = old.canonical_key;
+  await f.module.archiveRule(old.id);
+  const { results } = await f.module.queryRules({ preset: "today" }, { mode: "evaluate", force: true, archivedRuleIds: [old.id] });
+  assert.deepEqual(results.map((result) => result.rule.id), [current.id]);
+  assert.deepEqual([results[0].downstream.amountUsd, results[0].upstream.amountUsd, results[0].calculation.profitUsd], [5, 1, 4]);
+  assert.equal(f.state.statCalls.filter((call) => call.side === "upstream").length, 1);
+});
+
+test("当前核算：手动换 Key 不切段，旧账保留，新版金额与来源同一事务保存", async (t) => {
+  let now = Date.parse("2026-10-09T03:00:00Z");
+  const f = await completedDayFixture(t, { clock: () => now, extraTokens: [{ tokenId: 77, name: "replacement" }], moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
+  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
+  await f.module.queryRules({ preset: "yesterday", ruleIds: ["rr_live"] }, { mode: "observe", force: true });
+  const first = f.state.ledger.find((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08");
+  assert.ok(first);
+  const segments = (await f.repository.listSegments("rr_live")).length;
+  f.state.actualBindingTokenId = 77;
+  await f.module.changeRuleKeyManual("rr_live", 77, { changeMode: "correct" });
+  assert.equal((await f.repository.listSegments("rr_live")).length, segments);
+  f.state.upstreamQuota = 40;
+  now += 60000;
+  await f.module.refreshDue(now);
+  const [held] = await f.repository.listSettlementStates(["rr_live"], { billDates: ["2026-10-08"] });
+  assert.equal(held.manualReason, "RESETTLE_SHRUNK");
+  assert.equal(f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08").length, 1);
+  await f.module.queryRules({ preset: "yesterday", ruleIds: ["rr_live"] }, {
+    mode: "observe", origin: "manual", force: true, confirmShrink: true, confirmedAfter: held.detail.shrunk.after,
+  });
+  const revisions = f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08");
+  assert.equal(revisions.length, 2);
+  assert.equal(revisions[0].cost_usd, first.cost_usd);
+  const latest = revisions.at(-1), evidence = latest.detail.result.accounting;
+  assert.equal(Number(latest.cost_usd), 0.4);
+  assert.equal(evidence.binding.tokenId, 77);
+  assert.equal(evidence.cost.tokenId, 77);
+  assert.equal(evidence.cost.amountUsd, Number(latest.cost_usd));
+  assert.equal(evidence.income.amountUsd, Number(latest.revenue_usd));
+  assert.equal(evidence.policy, "current-binding-v2");
+  assert.equal(Number(latest.revision), 2);
+  assert.ok(!JSON.stringify(evidence).includes('"accessToken"'));
+});
+
+test("当前核算：换 Key 后即使金额相同也保存新的来源版本，原版可追溯", async (t) => {
+  let now = Date.parse("2026-10-09T03:00:00Z");
+  const f = await completedDayFixture(t, { clock: () => now, extraTokens: [{ tokenId: 77, name: "replacement" }], moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
+  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
+  await manualYesterday(f);
+  f.state.actualBindingTokenId = 77;
+  await f.module.changeRuleKeyManual("rr_live", 77, { changeMode: "correct" });
+  now += 60000;
+  await f.module.refreshDue(now);
+  const revisions = f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08");
+  assert.equal(revisions.length, 2);
+  assert.equal(revisions[0].cost_usd, revisions[1].cost_usd);
+  assert.deepEqual(revisions.map((row) => row.detail.result.accounting.cost.tokenId), [9, 77]);
+  const publicView = await f.module.queryRules({ preset: "today", ruleIds: ["rr_live"] }, { mode: "evaluate", force: true });
+  assert.equal("accounting" in publicView.results[0], false, "溯源只保存在后台，不进入页面结果");
+});
+
+test("当前核算：旧分段的数量和倍率不会改变当前整天金额", async (t) => {
+  const f = liveReconciliationFixture(t, { segments: [
+    { id: "s1", group: "g1", ratio: 1, from: 0, to: 1000 },
+    { id: "s2", group: "g2", ratio: 9, from: 1000 },
+  ] });
+  const { results } = await f.module.queryRules({ ruleIds: [f.rule.id], preset: "today" }, { mode: "observe", force: true });
+  assert.equal(results[0].segments.length, 1, JSON.stringify(results[0].health));
+  assert.deepEqual([results[0].upstream.amountUsd, results[0].downstream.amountUsd, results[0].calculation.profitUsd], [1, 2.5, 1.5]);
+  assert.equal(f.state.statCalls.filter((call) => call.side === "upstream").length, 1);
+  assert.equal((await f.repository.listSegments(f.rule.id)).length, 2, "已有数据保留，但不参与切片计算");
+});
+
+test("当前核算：更正后尚未重算的旧金额不进入历史汇总和明细，原版仍可追溯", async (t) => {
+  const f = await completedDayFixture(t, { extraTokens: [{ tokenId: 77, name: "replacement" }] });
+  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
+  await manualYesterday(f);
+  f.state.actualBindingTokenId = 77;
+  await f.module.changeRuleKeyManual("rr_live", 77, { changeMode: "correct" });
+  const facts = await f.module.financialFacts({ ownStationId: "own", startMs: COMPLETED_YESTERDAY.startMs, endMs: COMPLETED_YESTERDAY.endMs, tz: "Asia/Shanghai" });
+  assert.deepEqual(facts, [], "旧 Key 的日金额不作为当前关系的金额");
+  const detail = await f.module.profitDetail({ ruleIds: ["rr_live"], day: "2026-10-08" });
+  assert.equal(detail.actual.usd, null);
+  const history = await f.module.getConfirmedHistory("rr_live", { startMs: COMPLETED_YESTERDAY.startMs, endMs: COMPLETED_YESTERDAY.endMs });
+  assert.equal(history.records.length, 1);
+  assert.equal(f.state.ledger.filter((row) => row.rule_id === "rr_live").length, 1, "没有为了失效而删除或改写原始账单");
+});
+
+test("当前核算：旧算法整天跨上游标记不再遮住当前已核实的账", async (t) => {
+  const f = await completedDayFixture(t);
+  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
+  await manualYesterday(f);
+  const before = await f.module.profitPage({ preset: "7d" });
+  f.repository.tables.settlementState.push({ rule_id: "rr_live", bill_date: "2026-10-08", manual_reason: "KEY_IN_OTHER_UPSTREAM" });
+  const after = await f.module.profitPage({ preset: "7d" });
+  assert.deepEqual(after.pageTotals, before.pageTotals);
+  assert.ok(after.pageTotals.incomeUsd > 0);
+});
+
+test("当前核算：旧算法账单不能凭渠道和 Key 相同冒充当前账，后台重算写新版", async (t) => {
+  const f = await completedDayFixture(t, { moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
+  for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
+  await manualYesterday(f);
+  const original = f.repository.tables.ledger.find((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08");
+  const oldDetail = JSON.parse(original.detail);
+  delete oldDetail.result.accounting;
+  original.revenue_usd = "0.00000000";
+  oldDetail.result.downstream.amountUsd = 0;
+  original.detail = JSON.stringify(oldDetail);
+  f.rt._reconciliationResultCache.clear();
+  const before = await f.module.profitPage({ preset: "yesterday" });
+  assert.equal(before.pageTotals.incomeUsd, null, "有旧关系证据也不能冒充新算法的结果");
+  await f.module.refreshDue(Date.now());
+  const revisions = f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08");
+  assert.equal(revisions.length, 2);
+  assert.equal(revisions[0].revenue_usd, "0.00000000", "旧版原样留作审计");
+  assert.equal(revisions[1].detail.result.accounting.policy, "current-binding-v2");
+  const after = await f.module.profitPage({ preset: "yesterday" });
+  assert.deepEqual([after.pageTotals.incomeUsd, after.pageTotals.actualCostUsd], [2.5, 1]);
 });

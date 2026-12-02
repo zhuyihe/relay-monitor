@@ -4,7 +4,7 @@
 // 按天的消费：整天（已经结束、而且回补读到了的）算一次就记在内存里，每次只重读最近两天的按小时用量。
 import { businessTimeZone, dayKeyInTz, dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
 import { rateSnapshotOf } from "../lib/profit.js";
-import { QUOTA_PER_UNIT, queryOwnData } from "../lib/providers.js";
+import { queryOwnData } from "../lib/providers.js";
 import { ownRequestState } from "../lib/own-request-budget.js";
 import { USER_BALANCE } from "../lib/user-balance.js";
 import { USERS_VIEW, buildUserDetail, buildUsersView, dayGrid, filledFromOf, queryUsers, weekReadyOf } from "../lib/user-ops-view.js";
@@ -13,7 +13,6 @@ import { USER_OPS, ownStationOf } from "./user-ops.js";
 const HOUR_MS = 3600000, DAY_MS = 86400000;
 const MODELS_TTL_MS = 10 * 60000;
 const MODELS_SHOWN = 4; // 最多列 4 个，剩下的合成「其他 N 个模型」
-const toUsd = (quota) => quota / QUOTA_PER_UNIT;
 
 // 只替换今天，昨天及更早的已计算结果继续复用。
 function withToday(daily, recentHours, snapshot, tz) {
@@ -21,7 +20,7 @@ function withToday(daily, recentHours, snapshot, tz) {
   const hours = new Map([...recentHours].map(([name, values]) => [name, new Map([...values].filter(([hour]) => hour < start))]));
   for (const row of snapshot.rows) {
     if (!hours.has(row.username)) hours.set(row.username, new Map());
-    hours.get(row.username).set(row.hourMs, toUsd(row.quota));
+    hours.get(row.username).set(row.hourMs, row.quota / snapshot.quotaPerUnit);
   }
   const days = new Map();
   for (const name of new Set([...daily.keys(), ...hours.keys()])) {
@@ -86,12 +85,12 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   const tz = businessTimeZone();
   const liveAt = ops.getLiveAt();
   const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === dayKeyInTz(now, tz) && rt._userOpsToday.at >= liveAt ? rt._userOpsToday : null;
-  const key = `${liveAt}|${view.balanceAt ?? liveAt}|${today?.at ?? 0}|${tz}|${own.id}|${rate}`;
+  const key = `${view.quotaPerUnit}|${liveAt}|${view.balanceAt ?? liveAt}|${today?.at ?? 0}|${tz}|${own.id}|${rate}`;
   if (rt._userOpsPageCache?.key === key) return rt._userOpsPageCache.payload;
 
   const previous = rt._userOpsPageCache;
   let daily, recentHours;
-  if (previous?.usageAt === liveAt && previous.payload.ownStationId === own.id && previous.payload.tz === tz && previous.payload.today === dayKeyInTz(now, tz)) {
+  if (previous?.usageAt === liveAt && previous.payload.quotaPerUnit === view.quotaPerUnit && previous.payload.ownStationId === own.id && previous.payload.tz === tz && previous.payload.today === dayKeyInTz(now, tz)) {
     // 本轮只更新余额：消费和趋势复用整轮算好的数据，不重读小时表。
     ({ daily, recentHours } = previous);
   } else {
@@ -99,7 +98,7 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
     const N = grid.days;
     const filledFrom = filledFromOf(view.backfill, now);
     // 整天的消费：结束 6 小时以后、而且回补读到了的才记（最近 3 小时的数还会改，没补到的天以后会补上）
-    const cache = rt._userOpsDayCache?.key === `${own.id}|${tz}` ? rt._userOpsDayCache : (rt._userOpsDayCache = { key: `${own.id}|${tz}`, days: new Map() });
+    const cache = rt._userOpsDayCache?.key === `${own.id}|${tz}|${view.quotaPerUnit}` ? rt._userOpsDayCache : (rt._userOpsDayCache = { key: `${own.id}|${tz}|${view.quotaPerUnit}`, days: new Map() });
     const cacheable = (i) => i < N - 1 && grid.starts[i + 1] <= now - 6 * HOUR_MS && grid.starts[i] >= filledFrom;
     let firstUncached = N;
     for (let i = N - 1; i >= 0; i -= 1) if (!(cacheable(i) && cache.days.has(grid.keys[i]))) firstUncached = i;
@@ -110,7 +109,7 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
     for (const row of rows) {
       const i = grid.indexOf(row.hourMs);
       if (i < 0) continue;
-      const usd = toUsd(row.quota);
+      const usd = row.quota / view.quotaPerUnit;
       let byUser = fresh.get(i);
       if (!byUser) fresh.set(i, byUser = new Map());
       byUser.set(row.username, (byUser.get(row.username) || 0) + usd);
@@ -139,7 +138,7 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
 
   if (today) ({ daily, recentHours } = withToday(daily, recentHours, today, tz));
   // 历史统计、今日消费、余额各自保留真实同步时间。
-  const payload = { ...buildUsersView({ now, tz, users, daily, recentHours, runways: view.users, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: liveAt, todaySyncedMs: today?.at ?? liveAt, balanceSyncedMs: view.balanceAt ?? liveAt };
+  const payload = { quotaPerUnit: view.quotaPerUnit, ...buildUsersView({ now, tz, users, daily, recentHours, runways: view.users, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: view.statsSyncedMs, todaySyncedMs: today?.at ?? view.statsSyncedMs, balanceSyncedMs: view.balanceAt ?? liveAt };
   rt._userOpsPageCache = { key, payload, daily, recentHours, usageAt: liveAt };
   return payload;
 }
@@ -190,8 +189,8 @@ export async function userDetail(rt, ops, store, id, { now = Date.now() } = {}) 
   const series = new Array(grid.days).fill(0), hourMap = new Map();
   for (const item of hours) {
     const i = grid.indexOf(item.hourMs);
-    if (i >= 0) series[i] += toUsd(item.quota);
-    hourMap.set(item.hourMs, toUsd(item.quota));
+    if (i >= 0) series[i] += item.quota / page.quotaPerUnit;
+    hourMap.set(item.hourMs, item.quota / page.quotaPerUnit);
   }
   const points = await store.listUserBalancePoints(own.id, user.id, now - 14 * DAY_MS);
   const detail = buildUserDetail({ now, tz, user, series, hours: hourMap, points });

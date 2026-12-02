@@ -48,14 +48,15 @@ function KeysTable({ detail, keys, income, cost, incomeRate, costRate, ctx }: { 
   });
   const sum = (pick: (item: (typeof cells)[number]) => number | null) => cells.every((item) => pick(item) != null) ? cells.reduce((total, item) => total + pick(item)!, 0) : null;
   const total = { i: sum((item) => item.i), c: sum((item) => item.c), g: sum((item) => item.g), raw: keys.every((key) => key.rawUsd != null) ? keys.reduce((t, key) => t + key.rawUsd!, 0) : null };
-  const shares = (detail.split?.shares || []).map((share) => text.share(keys.find((key) => String(key.tokenId) === String(share.tokenId))?.name ?? EMPTY, `${Math.round(share.percent)}%`)).join("，");
+  const shares = (detail.split?.shares || []).map((share) => text.share(keys.find((key) => Number(key.tokenId) === Number(share.tokenId) && (!share.stationId || key.upstream.stationId === share.stationId))?.name ?? EMPTY, `${Math.round(share.percent)}%`)).join("，");
   const money = (value: number | null) => fmtMoney(value, ctx.currency);
-  const split = detail.split?.basis === "raw" ? text.splitRaw(keys.length, shares) : detail.split?.basis === "cost" ? text.splitCost(keys.length, shares) : null;
+  const split = detail.split?.basis === "period" ? "收入按每把 Key 实际使用期间的渠道记录计算。"
+    : detail.split?.basis === "raw" ? text.splitRaw(keys.length, shares) : detail.split?.basis === "cost" ? text.splitCost(keys.length, shares) : null;
   return <>
     <p>{text.intro(keys.length)}</p>
     <table className="jy-profit-models jy-profit-keystable">
       <thead><tr><th>{text.col.key}</th><th className="jy-profit-num">{text.col.ratio}</th><th className="jy-profit-num">{text.col.cost}</th><th className="jy-profit-num">{text.col.raw}</th><th className="jy-profit-num">{text.col.income}</th><th className="jy-profit-num">{text.col.gross}</th><th className="jy-profit-num">{text.col.margin}</th></tr></thead>
-      <tbody>{cells.map(({ key, i, c, g }) => <tr key={String(key.tokenId)}>
+      <tbody>{cells.map(({ key, i, c, g }) => <tr key={`${key.upstream.stationId}:${key.tokenId}`}>
         <td>{withUpstream ? `${key.upstream?.name ?? EMPTY} · ` : ""}{key.name}</td>
         <td className="jy-profit-num">{key.ratio != null ? `×${ratioText(key.ratio)}` : EMPTY}{key.ratioKind === "actual_over_standard" ? <small>{text.ratioKind}</small> : null}</td>
         <td className="jy-profit-num">{money(c)}</td><td className="jy-profit-num">{key.rawUsd != null ? fmtMoney(toDisplay(key.rawUsd, key.costRate ?? costRate, ctx.currency), ctx.currency) : EMPTY}</td>
@@ -86,6 +87,7 @@ function Body({ detail, row, page, ctx }: { detail: ProfitDetailResponse; row: P
   const ratio = ratioText(detail.expected.groupRatio) || EMPTY;
   const admin = adminUsageText(detail.income.adminUsage, income);
   const models = detail.expected.byModel || [], missing = detail.expected.missingPriceModels || [];
+  const priceTotal = models.reduce<number | null>((sum, model) => sum == null || model.beforeRatioUsd == null ? null : sum + model.beforeRatioUsd, models.length ? 0 : null);
   const totalTokens = detail.expected.tokens ?? (models.length ? models.reduce((sum, model) => sum + (model.inputTokens || 0) + (model.outputTokens || 0) + (model.cacheWriteTokens || 0), 0) : null);
   const gap = detail.gap;
   const gapValue = gap?.usd == null ? EMPTY : gap.state === "within" ? signedMoney(toDisplay(gap.usd, costRate, ctx.currency), ctx.currency) : overUnderText(toDisplay(gap.usd, costRate, ctx.currency)!, ctx.currency);
@@ -126,7 +128,7 @@ function Body({ detail, row, page, ctx }: { detail: ProfitDetailResponse; row: P
                   <td className="jy-profit-num">{fmtMoney(model.beforeRatioUsd, "USD")}</td>
                   <td className="jy-profit-num">{fmtMoney(model.usd, "USD")}</td>
                 </tr>)}</tbody>
-                <tfoot><tr><td>{COPY.detail.total}</td><td>{totalTokens != null ? COPY.detail.totalTokens(formatCompact(totalTokens)) : EMPTY}</td><td className="jy-profit-num">{fmtMoney(models.reduce((sum, model) => sum + (model.beforeRatioUsd || 0), 0), "USD")}</td><td className="jy-profit-num"><b>{detail.expected.usd == null ? EMPTY : fmtMoney(detail.expected.usd, "USD")}</b></td></tr></tfoot>
+                <tfoot><tr><td>{COPY.detail.total}</td><td>{totalTokens != null ? COPY.detail.totalTokens(formatCompact(totalTokens)) : EMPTY}</td><td className="jy-profit-num">{fmtMoney(priceTotal, "USD")}</td><td className="jy-profit-num"><b>{detail.expected.usd == null ? EMPTY : fmtMoney(detail.expected.usd, "USD")}</b></td></tr></tfoot>
               </table>
               <p className="jy-caption">{COPY.detail.pricingNote}</p>
               {detail.expected.backfilledAt ? <p className="jy-caption">{COPY.detail.backfilled(formatDayKey(dayKeyInTz(Date.parse(detail.expected.backfilledAt), ctx.tz), ctx.tz))}</p> : null}

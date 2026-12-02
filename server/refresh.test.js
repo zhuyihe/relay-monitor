@@ -12,6 +12,7 @@ function makeRt(t, { ownFails = false } = {}) {
   const calls = [];
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = new URL(String(input));
+    if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
     calls.push(url.host + url.pathname);
     if (ownFails && url.host === "own.test") return Response.json({ success: false, message: "bad token" }, { status: 401 });
     return Response.json({ success: true, data: { id: 1, username: "u", quota: 5000000, used_quota: 0 } });

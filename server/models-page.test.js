@@ -38,6 +38,7 @@ function makeRt(t, { channels, rows, flow, perf, series, upstreams, rules, prici
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = new URL(String(input));
     if (url.host !== "own.test") return { status: 404, text: async () => "{}" };
+    if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: QUOTA } });
     requests.push(`${url.pathname}${url.search ? "?" + url.searchParams.toString().replace(/start_timestamp=\d+&end_timestamp=\d+&?/, "") : ""}`);
     const key = url.pathname;
     if (failures[key]) return { status: failures[key], text: async () => "{}" };

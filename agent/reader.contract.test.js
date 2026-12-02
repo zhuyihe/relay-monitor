@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
@@ -18,7 +19,7 @@ import { freePort } from "./test-support/server-fixture.js";
 
 const SECRET = "contract-Zq3v9LmX2rT7wYk1NcB8dHfJ5sGaP4uE";
 const derived = deriveAgentKeys(SECRET);
-const AGENT = new URL("./server.js", import.meta.url).pathname;
+const AGENT = fileURLToPath(new URL("./server.js", import.meta.url));
 
 const snapshotOf = (rows, db) => JSON.parse(buildSnapshot(rows, { db, fingerprintKeyBytes: derived.fingerprintKey, now: 1 }).body);
 const readerFor = (env, options) => createReader(resolveDatabase({ ...env }), options);

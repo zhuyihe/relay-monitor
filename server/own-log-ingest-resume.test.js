@@ -28,6 +28,7 @@ async function site(t, logs, controls = {}) {
       response.writeHead(status, { "Content-Type": "application/json" });
       response.end(JSON.stringify(body));
     };
+    if (url.pathname === "/api/status") return send(200, { data: { quota_per_unit: 500000 } });
     if (url.pathname === "/api/user/") return send(200, { success: true, data: { items: USERS, total: USERS.length } });
     if (url.pathname !== "/api/log/") return send(404, { success: false });
     const query = {

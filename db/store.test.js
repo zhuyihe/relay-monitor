@@ -310,7 +310,8 @@ test("在途余额查询期间关闭监控后丢弃历史和告警", async (t) =
   const station = await store.add({ type: "newapi", baseUrl: "https://supplier.example", accessToken: "test" });
   let entered, release;
   const reached = new Promise((resolve) => { entered = resolve; });
-  t.mock.method(globalThis, "fetch", async () => {
+  t.mock.method(globalThis, "fetch", async (input) => {
+    if (new URL(input).pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
     entered();
     await new Promise((resolve) => { release = resolve; });
     return new Response(JSON.stringify({ success: true, data: { quota: 500000, used_quota: 0 } }));
@@ -723,6 +724,11 @@ test("渠道 Key 读取服务配置（K2a）：url 直接存，secret 太短或�
   await store.update(station.id, { keyAgentUrl: "https://own.example.com/agent2", keyAgentSecret: "" });
   assert.deepEqual([store.get(station.id).keyAgentUrl, store.get(station.id).keyAgentSecret], ["https://own.example.com/agent2", strong]);
   // 建站点时也一样挡弱令牌
+  await assert.rejects(store.update(station.id, { keyAgentUrl: "https://new.example/key-agent", keyAgentSecret: " " }),
+    { code: "ENDPOINT_CHANGED_SECRET_REQUIRED" });
+  assert.equal(store.get(station.id).keyAgentUrl, "https://own.example.com/agent2");
+  await store.update(station.id, { keyAgentUrl: "https://new.example/key-agent", keyAgentSecret: strong });
+  assert.equal(store.get(station.id).keyAgentUrl, "https://new.example/key-agent");
   await assert.rejects(store.add({ name: "x", type: "newapi", baseUrl: "https://x.test", keyAgentSecret: "short" }), (error) => error.code === "SECRET_TOO_SHORT");
 });
 
@@ -785,4 +791,15 @@ test("「用户运营数据采集」总开关 settings.userOpsEnabled：默认�
   assert.equal(store.rules.onUserEta, false, "只认真正的 true 才开");
   await store.removeChannel("ch-2");
   assert.deepEqual([store.rules.channelsFor.userExhaust, store.rules.channelsFor.userEta], [["ch-1"], []]);
+});
+
+test("利润参与开关只在布尔值变更时记录时间及原值", async () => {
+  const store = new Store(fakePool());
+  const station = await store.add({ type: "newapi", baseUrl: "https://fixture.test" });
+  await store.update(station.id, { includeInProfit: false });
+  await store.update(station.id, { includeInProfit: false });
+  await store.update(station.id, { includeInProfit: true });
+  const changes = store.get(station.id).profitInclusionChanges;
+  assert.deepEqual(changes.map((c) => [c.previousIncluded, c.included]), [[undefined, true], [undefined, false], [undefined, true]]);
+  assert.ok(changes[0].effectiveAtMs <= changes[1].effectiveAtMs);
 });

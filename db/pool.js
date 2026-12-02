@@ -3,6 +3,7 @@ import mysql from "mysql2/promise";
 import { RECONCILIATION_LEDGER_COLUMNS, ledgerInsertValues, migratedLedgerEntries } from "../lib/reconciliation-ledger.js";
 import { SEGMENT_KEYS_TABLE_SQL, refreshSegmentKeysSql } from "./segment-keys.js";
 import { BILLING_CAPABILITY_IDENTITY_SCHEME, LEGACY_BILLING_CAPABILITY_IDENTITY_SCHEME, wrapLegacyBillingIdentity } from "../lib/billing-capability-storage.js";
+import { UPSTREAM_KEY_LOG_TABLE_SQL } from "./upstream-key-log-store.js";
 
 let _pool = null;
 
@@ -219,6 +220,8 @@ export async function ensureSchema(pool) {
   await addColumnIfMissing(pool, "reconciliation_rules", "billing_effective_from_ms", "BIGINT NULL");
   // 用户在每日利润页选择历史范围后，允许补算到这一天；不改绑定创建/修改时刻。
   await addColumnIfMissing(pool, "reconciliation_rules", "history_from_ms", "BIGINT NULL");
+  await addColumnIfMissing(pool, "reconciliation_rules", "rotation_start_ms", "BIGINT NULL");
+  await addColumnIfMissing(pool, "reconciliation_rules", "rotation_end_ms", "BIGINT NULL");
   // 解除时刻（毫秒，由进程写）。archived_at 是 NOW() 写的 DATETIME，进程和 MySQL 时区不同时会偏（计划 C3 4.2）；旧行按 archived_at 回填一次
   await addColumnIfMissing(pool, "reconciliation_rules", "archived_at_ms", "BIGINT NULL");
   // 核算起点的下限（毫秒）：同一天里更早解除了一条占着同一个渠道（或同一把 Key）的 New API 绑定时，新绑定从那一刻起算，不从 0 点，免得重叠算两遍（C3）
@@ -230,12 +233,15 @@ export async function ensureSchema(pool) {
   await addColumnIfMissing(pool, "reconciliation_rules", "provider", "VARCHAR(24) NULL");
   await addColumnIfMissing(pool, "reconciliation_rules", "canonical_key", "VARCHAR(255) NULL");
   await addColumnIfMissing(pool, "reconciliation_rules", "source_binding", "JSON NULL");
+  await addColumnIfMissing(pool, "reconciliation_rules", "key_name_history", "JSON NULL");
+  await pool.query(UPSTREAM_KEY_LOG_TABLE_SQL);
   // K2b：这条绑定的 Key 现在有没处理的事——渠道换成了不在已加上游里的 Key
   // （CHANNEL_KEY_UNMATCHED）、打码撞了又没有读完整 Key 的权限（KEY_REVEAL_DENIED）——第一次认出来的时刻（毫秒），
   // 跨轮记下来，重启不丢。早退只挡从这一刻起的窗口，这一刻以前已经结过（或者还没结到）的日子不受影响；
   // 事情解开（比如又换回来）清成 NULL
   await addColumnIfMissing(pool, "reconciliation_rules", "key_issue_code", "VARCHAR(40) NULL");
   await addColumnIfMissing(pool, "reconciliation_rules", "key_issue_since_ms", "BIGINT NULL");
+  await addColumnIfMissing(pool, "reconciliation_rules", "key_issue_detail", "JSON NULL");
   // 「今天有收入、绑的 Key 一直没用量」（CHANNEL_KEY_IDLE_TODAY）连着满 1 小时才提示：这个计时存库，重启（每次合并都会自动部署重启）不清零。
   // 记哪一天、哪一把 Key、从什么时候起（毫秒）；跨天、换了 Key 重新计时；只在开始和清除时写
   await addColumnIfMissing(pool, "reconciliation_rules", "key_idle_since_ms", "BIGINT NULL");

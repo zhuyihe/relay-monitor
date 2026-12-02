@@ -9,6 +9,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { financialSummaryFixture } from "../server/test-support/financial-summary-fixture.js";
 import { Store } from "../db/store.js";
 import { evaluateStation } from "../lib/alerts.js";
 import { buildReport } from "../server/report.js";
@@ -201,6 +202,7 @@ test("日报拼出来的整句也不出现 §3.6 的词和多余的英文（运�
     const down = () => Response.json({ success: false, message: "unavailable" }, { status: 503 });
     t.mock.method(globalThis, "fetch", async (input) => {
       const url = new URL(input);
+      if (url.pathname === "/api/status") return ok({ quota_per_unit: USD });
       if (url.host === "own.example") {
         if (url.pathname === "/api/user/") return usersDown ? down() : ok({ items: [
           { id: 1, username: "管理员甲", role: 100, quota: 0, status: 1 }, { id: 2, username: "用户甲", role: 1, quota: 20 * USD, status: 1 },
@@ -221,6 +223,9 @@ test("日报拼出来的整句也不出现 §3.6 的词和多余的英文（运�
       if (url.host === "a.example") return down();
       return ok([]);
     });
+    rt.reconciliation = { profitPage: async () => ({ financialSummary: financialSummaryFixture(usersDown || channelsDown
+      ? { incomeCny: null, netProfitCny: null, incomeUnconfirmed: { errorCode: "OWN_INCOME_UNCONFIRMED" } }
+      : { incomeCny: 30, upstreamCostCny: 100, fixedCostCny: 10 }) }) };
     const { title, text, html } = await buildReport(rt);
     return [title, ...text.split("\n"), ...html.replace(/<[^>]+>/g, "\n").split("\n")].map((line) => line.trim()).filter(Boolean);
   };

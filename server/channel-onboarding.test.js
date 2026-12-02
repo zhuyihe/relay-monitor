@@ -5,9 +5,12 @@ import { connectNewApiUpstream, createChannelOnboardingModule, startChannelOnboa
 import { Store, stationBusinessVersion } from "../db/store.js";
 import { applyScopePolicy, nextBillingEffectiveFrom, canonicalBillingKey, reconciliationBillingSchedule } from "../lib/reconciliation-scope-policy.js";
 import { queryAccountIdentity, queryOwnChannels, queryReconciliationMetadata } from "../lib/providers.js";
-import { createReconciliationModule } from "./reconciliation.js";
+import { createReconciliationModule as createVerifiedReconciliationModule } from "./reconciliation.js";
 import { handleChannelOnboardingRequest } from "../app/api/channel-onboarding/handler.js";
 import { ChannelOnboardingRepository } from "./channel-onboarding-repository.js";
+
+// 此处的账单/向导夹具假设渠道 Key 已核实；真实读取、错选和整组约束由 key-binding.test.js 覆盖。
+const createReconciliationModule = (rt, options = {}) => createVerifiedReconciliationModule(rt, { verifyKeyScope: async () => null, ...options });
 
 function fixture(stations = []) {
   let writes = 0;

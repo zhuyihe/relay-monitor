@@ -7,6 +7,7 @@
 //     的 probeBatch / connectBatch，它自己按 canonical key 合并同一把 Key 的渠道、建或追加绑定、核对预览依据）；
 //   - 停止：归档这条绑定，同一个事务把它的渠道记成「用户停的」（reconciliation_channel_optout），以后不自动开始。
 // 没装读取服务、或者渠道的 Key 认不出（不在已加的上游里、打码撞了又没有 api_key:reveal 权限），不能开始（K-9），没有「指定 Key」。
+import { ambiguousKeyChannels, channelKeyRef } from "../lib/channel-key-binding.js";
 import { randomUUID } from "node:crypto";
 import { keyAgentConfigOf } from "./key-agent.js";
 import { identifyChannelsCached } from "./key-agent-identify.js";
@@ -57,7 +58,7 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     if (!catalogue?.ownSource || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
     const identified = await identify(rt, own, { fresh, cacheOnly });
     if (!identified.ok) return { ok: false, code: identified.code || "KEY_AGENT_UNAVAILABLE" };
-    if (!identified.channels) return { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
+    if (!identified.channels || identified.stale) return { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
     const [rules, optouts] = await Promise.all([reconciliation().listRules(), reconciliation().listChannelOptouts(ownStationId)]);
     const running = new Map(), runningUpstream = new Map();
     for (const rule of rules) if (rule.enabled && !rule.archivedAt && rule.ownStationId === ownStationId) {
@@ -69,7 +70,7 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     const channels = catalogue.channels.filter((channel) => !channel.missing).map((channel) => {
       const channelId = Number(channel.id);
       const base = { channelId, name: channel.name, revision: channel.revision, optedOut: optedOut.has(channelId) };
-      if (running.has(channelId)) {
+      if (running.has(channelId) && channelKeyRef(identifiedById.get(channelId))) {
         // 在算的渠道，现在认出的 Key 在另一个已经加了的上游里：这一版不算它（对账那边已经记成 KEY_IN_OTHER_UPSTREAM），页面提示用
         const slots = identifiedById.get(channelId)?.slots || [], match = slots.length === 1 && slots[0].state === "identified" && slots[0].matches?.length === 1 ? slots[0].matches[0] : null;
         const ownUpstream = runningUpstream.get(channelId);
@@ -99,40 +100,27 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     });
     // 几把 Key 的渠道也在用的 Key（它的某个 slot 认出来是这把）：这把 Key 的钱有一部分是那个渠道的，分不到每个渠道，算到这一组头上会把成本压到这几个渠道上、
     // 绑定还被标成全覆盖。这一版多 Key 渠道本来就不能开始，和它共用 Key 的组也先挡住，等多 Key 渠道放开时一起解（k-plan 3.1、3.3：用同一把 Key 的渠道连成一组）
-    const multiKeyUse = new Map();
-    for (const entry of identified.channels) {
-      if (entry.keyless || (entry.slots || []).length <= 1) continue;
-      for (const slot of entry.slots) for (const match of slot.matches || []) {
-        const key = groupKeyOf(match.stationId, match.tokenId);
-        multiKeyUse.set(key, [...new Set([...(multiKeyUse.get(key) || []), Number(entry.channelId)])]);
-      }
-    }
+    const multiKeyUse = ambiguousKeyChannels(identified.channels);
     for (const [index, channel] of channels.entries()) {
-      if (channel.state === "startable" && multiKeyUse.has(channel.groupKey)) {
-        channels[index] = { channelId: channel.channelId, name: channel.name, revision: channel.revision, optedOut: channel.optedOut, state: "blocked", reason: "KEY_SHARED_WITH_MULTI_KEY",
-          sharedWithChannelIds: multiKeyUse.get(channel.groupKey), upstreamStationId: channel.upstreamStationId };
+      const ref = channelKeyRef(identifiedById.get(channel.channelId));
+      const key = ref && groupKeyOf(ref.stationId, ref.tokenId);
+      if (key && multiKeyUse.has(key)) {
+        channels[index] = { ...channel, state: "blocked", reason: "KEY_SHARED_WITH_MULTI_KEY",
+          sharedWithChannelIds: [...multiKeyUse.get(key)], upstreamStationId: ref.stationId };
       }
     }
-    // 渠道今天早些时候属于一条已经停掉的绑定、现在又要追加进别的在算绑定（这把 Key 已经有在算的绑定）：追加这条路没有「按渠道记核算起点」，
-    // 今天开始会把这个渠道今天已经算给停掉的那条绑定的收入再算进在算的那条里（同一笔收入算两遍）——今天不让开始（COUNTED_EARLIER_TODAY），明天 0 点起可以；
-    // 自动开始今天不建，明天那一轮自然开始。每个渠道记自己的核算起点（决定 b）留到以后，和多 Key 渠道放开一起做
-    const runningKeys = new Set(rules.filter((rule) => rule.enabled && !rule.archivedAt && rule.ownStationId === ownStationId).map((rule) => groupKeyOf(rule.upstreamStationId, rule.tokenId)));
-    if (channels.some((channel) => channel.state === "startable" && runningKeys.has(channel.groupKey)) && typeof reconciliation().listRecentlyArchivedRules === "function") {
-      // 读不到今天停掉的绑定就不能当没有：这道挡没了，开始的那一刻会把今天已经算给停掉那条绑定的收入再算一遍。先挡着、这一轮不开始（手动的收到读取类的原因，
-      // 自动开始这一轮跳过），下一轮再试，宁可晚开始也不算错（审核 #143 第 2 轮低-8）
-      let archived;
-      try { archived = await reconciliation().listRecentlyArchivedRules(now() - 36 * 3600 * 1000); } catch { return { ok: false, code: "HISTORY_UNAVAILABLE" }; }
-      const recent = archived.filter((rule) => rule.ownStationId === ownStationId && rule.archivedAtMs != null
-        && dayKeyInTz(rule.archivedAtMs, rule.timezone) === dayKeyInTz(now(), rule.timezone));
-      for (const [index, channel] of channels.entries()) {
-        if (channel.state !== "startable" || !runningKeys.has(channel.groupKey)) continue;
-        const stopped = recent.filter((rule) => rule.channels.some((member) => Number(member.channelId) === channel.channelId)).sort((a, b) => b.archivedAtMs - a.archivedAtMs)[0];
-        if (stopped) channels[index] = { channelId: channel.channelId, name: channel.name, revision: channel.revision, optedOut: channel.optedOut, state: "blocked", reason: "COUNTED_EARLIER_TODAY",
-          stoppedAtMs: stopped.archivedAtMs, tokenName: stopped.tokenName ?? null, upstreamStationId: channel.upstreamStationId, groupKey: channel.groupKey };
+    const incompleteKeys = new Set(channels.filter((channel) => channel.optedOut || channel.state === "startable")
+      .map((channel) => channelKeyRef(identifiedById.get(channel.channelId))).filter(Boolean).map((ref) => groupKeyOf(ref.stationId, ref.tokenId)));
+    for (const [index, channel] of channels.entries()) {
+      if (channel.state !== "running") continue;
+      const ref = channelKeyRef(identifiedById.get(channel.channelId));
+      if (ref && incompleteKeys.has(groupKeyOf(ref.stationId, ref.tokenId))) {
+        channels[index] = { ...channel, state: "blocked", reason: "COST_COVERAGE_UNKNOWN", upstreamStationId: ref.stationId,
+          tokenId: Number(ref.tokenId), tokenName: ref.tokenName, groupKey: groupKeyOf(ref.stationId, ref.tokenId) };
       }
     }
     const groups = new Map();
-    for (const channel of channels) if (channel.state === "startable") {
+    for (const channel of channels) if (channel.state === "startable" || channel.reason === "COST_COVERAGE_UNKNOWN" && channel.groupKey) {
       const group = groups.get(channel.groupKey) || { groupKey: channel.groupKey, upstreamStationId: channel.upstreamStationId, tokenId: channel.tokenId,
         tokenName: channel.tokenName, channelIds: [] };
       group.channelIds.push(channel.channelId);
@@ -162,10 +150,6 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     return { started, failed };
   }
 
-  // ---- 手动选 Key（不装读取服务时）----
-  // 每日利润页每个渠道一个「选 Key」下拉框：没绑过的渠道先选它用的是哪个上游、再选 Key，选了就建绑定开始算（从今天 0 点）；
-  // 绑过的渠道换 Key = 改这条绑定的 Key（一个渠道一条规则，换上游要先停止再选）。Key 列表是 GET /api/reconciliation/upstreams/:id/keys（绑定页原来读 Key 的那套）。
-  // 渠道地址能对上已加的上游的，下拉框先选上那个（matchCostStations）；对不上的（代理、内网地址）用户自己选上游。
   // 这个自营站点上现在在算的绑定，和渠道 → 绑定的对应（每个渠道最多一条）：渠道绑定的抽屉、小窗口和模型供需页共用这一份
   async function channelRules(ownStationId) {
     const rules = (await reconciliation().listRules()).filter((rule) => rule.enabled && !rule.archivedAt && rule.ownStationId === ownStationId);
@@ -188,7 +172,11 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
       const rule = ruleOf.get(Number(channel.id)) || null;
       const start = rule ? reconciliationAccountingStart(rule) : null;
       const token = tokensOf.get(rule?.upstreamStationId)?.find((token) => Number(token.id) === Number(rule?.tokenId));
+      const issue = rule?.keyIssue;
+      const rotation = issue?.code === "KEY_ROTATION_TIME_REQUIRED" && Number(issue.channelId) === Number(channel.id)
+        ? { upstreamStationId: issue.upstreamStationId, tokenId: issue.tokenId, lastConfirmedAtMs: issue.lastConfirmedAtMs ?? null, observedByMs: issue.observedByMs ?? null, ...(issue.multipleChanges ? { multipleChanges: true } : {}) } : null;
       return { channelId: Number(channel.id), name: channel.name, address: hostOf(channel.baseUrl), enabled: Number(channel.status) === 1, ruleId: rule?.id ?? null, upstreamStationId: rule?.upstreamStationId ?? null,
+        ...(rotation && { rotation }),
         tokenId: rule?.tokenId ?? null, tokenName: rule?.tokenName ?? null,
         tokenGroup: token?.group || null, tokenRatio: token?.currentRatio ?? null, tokenRatioReadAt: token?.ratioReadAt ?? null,
         sinceDay: start != null ? dayKeyInTz(start, rule.timezone) : null,
@@ -198,44 +186,14 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
   }
 
   function selectKey(input) { return serialized(input?.ownStationId, () => selectKeyNow(input)); }
-  async function selectKeyNow({ ownStationId, channelId, upstreamStationId = null, tokenId }) {
+  async function selectKeyNow({ ownStationId, channelId, upstreamStationId = null, tokenId, changeMode, expectedRuleId, effectiveAtMs }) {
     ownStationOf(ownStationId);
     const id = Number(channelId), token = Number(tokenId);
     if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(token) || token <= 0) throw codedError("INVALID_REQUEST", "请选一把 Key");
     const catalogue = onboarding()?.getSourceCatalogue?.();
     const channel = catalogue?.channels?.find((item) => Number(item.id) === id && !item.missing);
     if (!catalogue?.ownSource || catalogue.stale || !channel) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新后重新选");
-    const rules = await reconciliation().listRules();
-    const rule = rules.find((item) => item.enabled && !item.archivedAt && item.ownStationId === ownStationId && item.channels.some((member) => Number(member.channelId) === id));
-    if (rule) {
-      if (upstreamStationId && upstreamStationId !== rule.upstreamStationId) throw codedError("CHANNEL_UPSTREAM_FIXED", "这个渠道已经在算了，换上游请先停止算利润再选");
-      if (Number(rule.tokenId) === token) return { changed: false, ruleId: rule.id };
-      const result = await reconciliation().changeRuleKeyManual(rule.id, token);
-      return { changed: true, ruleId: rule.id, ...result };
-    }
-    const upstream = rt.store.get(upstreamStationId);
-    if (!upstream || upstream.isOwn || upstream.archivedAt || !BILLING_TYPES.has(upstream.type)) throw codedError("UPSTREAM_NOT_FOUND", "请先选这个渠道用的是哪个上游");
-    // 同一个上游、昨天或今天才解绑的：重新打开那条（等于撤销解绑），Key 不一样再走换 Key；更早解绑的、换了上游的：新建一条，从今天 0 点算（k 规格 §二.1）
-    let archived;
-    try { archived = await reconciliation().listRecentlyArchivedRules(now() - 3 * 24 * 3600 * 1000, { anchoredOnly: false }); } catch { throw codedError("HISTORY_UNAVAILABLE", "最近解绑的绑定暂时读不到，请稍后再试"); }
-    const stopped = archived.filter((item) => item.ownStationId === ownStationId && item.archivedAtMs != null && item.channels.some((member) => Number(member.channelId) === id))
-      .sort((x, y) => y.archivedAtMs - x.archivedAtMs)[0];
-    const yesterday = stopped ? shiftDayLabel(dayKeyInTz(now(), stopped.timezone), -1) : null;
-    if (stopped && stopped.upstreamStationId === upstream.id && stopped.channels.length === 1 && dayKeyInTz(stopped.archivedAtMs, stopped.timezone) >= yesterday) {
-      // 选的就是原来那把：重新打开（它被别处占了就是选的这把被占了，报错没错）；选的是另一把：重新打开和换 Key 一个事务，不去占旧 Key
-      if (Number(stopped.tokenId) === token) { await reconciliation().reopenRule(stopped.id); return { changed: true, ruleId: stopped.id, reopened: true }; }
-      const result = await reconciliation().changeRuleKeyManual(stopped.id, token, { reopen: true });
-      return { changed: true, ruleId: stopped.id, reopened: true, ...result };
-    }
-    // 选 Key 就是在说这把 Key 只给这个渠道用：不再问「这把 Key 还给别处用吗」
-    const declaration = normalizeCoverageDeclaration({ answer: "none" });
-    const connected = await connectGroups(ownStationId, [{ groupKey: groupKeyOf(upstream.id, token), upstreamStationId: upstream.id, tokenId: token, channelIds: [id], declaration }], () => channel.revision);
-    if (!connected.started.length) {
-      const failure = connected.failed[0] || {};
-      throw codedError(failure.code || "ONBOARDING_FAILED", failure.reason || "没能开始算，请稍后再试");
-    }
-    await reconciliation().removeChannelOptouts(ownStationId, [id]);
-    return { changed: true, ruleId: connected.started[0].ruleId };
+    return reconciliation().rebindCurrentKey({ ownStationId, channelId: id, upstreamStationId, tokenId: token, changeMode, expectedRuleId, effectiveAtMs });
   }
 
   // 开始算利润。channelIds 是用户勾的渠道；同一把 Key 的其他渠道自动带上（一个勾，不会把整把 Key 的成本压到其中一个渠道上）。
@@ -257,7 +215,7 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     for (const id of ids) {
       const channel = byId.get(id);
       if (channel.state === "running") alreadyRunning.push({ channelId: id, ruleId: channel.ruleId });
-      else if (channel.state === "blocked") blocked.push({ channelId: id, code: channel.reason, ...(channel.upstreamStationId ? { upstreamStationId: channel.upstreamStationId } : {}),
+      else if (channel.state === "blocked" && !(source === "user" && channel.reason === "COST_COVERAGE_UNKNOWN" && channel.groupKey)) blocked.push({ channelId: id, code: channel.reason, ...(channel.upstreamStationId ? { upstreamStationId: channel.upstreamStationId } : {}),
         ...(channel.stoppedAtMs != null ? { stoppedAtMs: channel.stoppedAtMs, tokenName: channel.tokenName ?? null } : {}) });
       else wanted.set(channel.groupKey, state.groups.find((group) => group.groupKey === channel.groupKey));
     }

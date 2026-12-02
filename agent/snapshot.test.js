@@ -188,3 +188,11 @@ test("ACCOUNT_TOO_BROAD 不给旧结果（NEVER_STALE_CODES），其它失败才
   assert.equal((await other.get()).stale, undefined, "没有成功过的结果时也没有 stale");
   void code;
 });
+
+test('保存绑定前的 fresh 读取跳过普通缓存，立即核对主站当前 Key', async () => {
+  let reads = 0;
+  const source = createSnapshotSource({ reader: { read: async () => { reads += 1; return []; } }, db: 'postgres', fingerprintKeyBytes: Buffer.alloc(32), now: () => 1000 });
+  await source.get(); await source.get(); assert.equal(reads, 1);
+  await source.get({ fresh: true }); assert.equal(reads, 2);
+  await source.get(); assert.equal(reads, 2);
+});

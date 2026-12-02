@@ -1,5 +1,5 @@
 // 上游渠道对账的持久化层：只保存规则、聚合快照、告警状态和账单能力核验结果，绝不复制站点凭据。
-import { isCurrentReconciliationBillingContract, isLiveReconciliationPreset, normalizeSuccessfulResult, sameReconciliationWindow } from "../lib/reconciliation-contract.js";
+import { isCurrentReconciliationBillingContract, isLiveReconciliationPreset, normalizeSuccessfulResult, reconciliationAccountingStart, sameReconciliationWindow } from "../lib/reconciliation-contract.js";
 import { reconciliationScopeFingerprint, reconciliationSnapshotRecordPrefix } from "../lib/reconciliation-snapshot.js";
 import { LEDGER_DAY_FACT_COLUMNS, RECONCILIATION_LEDGER_COLUMNS, decodeLedgerCursor, encodeLedgerCursor, fixedCostDayFromRow, ledgerDayFactFromRow, ledgerDecimal, ledgerEntryFromRow, ledgerHistoryRecord,
   ledgerInsertValues, ledgerWriteDecision, LEDGER_KEY_COLUMNS, ledgerKeyValues, ledgerKeyFromRow } from "../lib/reconciliation-ledger.js";
@@ -12,6 +12,7 @@ import { BILLING_CAPABILITY_IDENTITY_SCHEME } from "../lib/billing-capability-st
 // MySQL 版和测试用的内存版（server/test-support）抛同一个码、同一句话；页面按码归类成用户看的话（lib/error-copy.js），这里的话只给开发看
 const REPOSITORY_ERRORS = Object.freeze({
   RULE_NOT_FOUND: "这条绑定已解除",
+  STALE_SCOPE: "渠道绑定已变化，请刷新后重新确认",
   CURRENT_SEGMENT_MISSING: "这条绑定缺少当前的倍率时段",
   RESOURCE_CHANGED: "这一段前面没有倍率变化，不能改时间",
   TRANSITION_TIME_OUT_OF_RANGE: "改的时间要在前后两次倍率变化之间",
@@ -57,8 +58,9 @@ export function activeChannelKey(input, channelId) {
 
 // 已解除的绑定只许记账本、而且这天开始早于解除时刻（New API 解除当天的账本行窗口仍是整天，金额只算到解除时刻；Sub2API 解除当天不结，由取数那边挡）
 export function archivedLedgerAllowed(rule, ledger) {
-  const archivedAt = rule.archivedAtMs;
-  return Number.isFinite(archivedAt) && Number.isFinite(Number(ledger?.entry?.startMs)) && Number(ledger.entry.startMs) < archivedAt;
+  const archivedAt = rule.rotationEndMs ?? rule.archivedAtMs;
+  return Number.isFinite(archivedAt) && Number.isFinite(Number(ledger?.entry?.startMs)) && Number(ledger.entry.startMs) < archivedAt
+    && (rule.rotationStartMs == null || (rule.rotationStartMs < archivedAt && ledger.entry.endMs > rule.rotationStartMs));
 }
 
 export function ruleFromRow(row, channels = []) {
@@ -68,6 +70,7 @@ export function ruleFromRow(row, channels = []) {
     ownStationId: row.own_station_id,
     tokenId: Number(row.token_id),
     tokenName: row.token_name,
+    ...(asJson(row.key_name_history) ? { keyNameHistory: asJson(row.key_name_history) } : {}),
     fixedGroup: row.fixed_group,
     timezone: row.timezone,
     enabled: !!row.enabled,
@@ -75,13 +78,15 @@ export function ruleFromRow(row, channels = []) {
     scopeVersion: Number(row.scope_version || 1),
     billingEffectiveFrom: row.billing_effective_from_ms == null ? null : Number(row.billing_effective_from_ms),
     ...(row.history_from_ms == null ? {} : { historyFromMs: Number(row.history_from_ms) }),
+    ...(row.rotation_start_ms == null ? {} : { rotationStartMs: Number(row.rotation_start_ms) }),
+    ...(row.rotation_end_ms == null ? {} : { rotationEndMs: Number(row.rotation_end_ms) }),
     accountingFloorMs: row.accounting_floor_ms == null ? null : Number(row.accounting_floor_ms),
     boundAtMs: row.bound_at_ms == null ? null : Number(row.bound_at_ms),
     costCoverage: row.cost_coverage || "unknown",
     provider: row.provider || null,
     canonicalKey: row.canonical_key || null,
     // K2b：这条绑定的 Key 现在有没处理的事（KEY_GROUP_CHANGED / CHANNEL_KEY_UNMATCHED / KEY_REVEAL_DENIED）和第一次认出来的时刻（毫秒）；没有是 null
-    keyIssue: row.key_issue_code ? { code: row.key_issue_code, sinceMs: Number(row.key_issue_since_ms) } : null,
+    keyIssue: row.key_issue_code ? { ...asJson(row.key_issue_detail), code: row.key_issue_code, sinceMs: Number(row.key_issue_since_ms) } : null,
     // 「今天有收入、绑的 Key 一直没用量」的计时（CHANNEL_KEY_IDLE_TODAY）：从什么时候起（毫秒）、哪一天、哪一把 Key；没在计时是 null
     keyIdle: row.key_idle_since_ms != null ? { sinceMs: Number(row.key_idle_since_ms), day: row.key_idle_day, tokenId: row.key_idle_token_id == null ? null : Number(row.key_idle_token_id) } : null,
     // 解开了、但那几天仍然算不准的冲突期（可以有好几段）：只在有的时候带这个字段（见 server/reconciliation.js keyAgentRoundFor）
@@ -128,11 +133,7 @@ export function copySegment(segment, overrides = {}) {
 }
 
 // 换 Key 的计划在落库那一刻还成立吗（changeRuleKey 的前置条件，内存仓库共用）。rule、current 是库里（锁住以后）的行
-export function keyChangeIsStale(plan, rule, current) {
-  const before = plan.before;
-  if (before && (Number(rule.token_id) !== Number(before.tokenId) || before.upstreamStationId != null && rule.upstream_station_id !== before.upstreamStationId)) return true;
-  return !(Number(plan.windowStart) >= Number(current.effective_from_ms)) || !(plan.windowEnd >= plan.windowStart);
-}
+
 
 // 每天的 Key 行（rule_id、bill_date、upstream_station_id、token_id、token_name）→ { [ruleId]: { [billDate]: [Key] } }（MySQL 和内存仓库共用）
 export function dayKeysFromRows(rows) {
@@ -261,13 +262,56 @@ function billDateText(value) {
   return String(value ?? "");
 }
 
-// 记账时读最新一版只为比内容和带回固定时刻（ledgerWriteDecision）：不读 detail 这类大列
+// 记账只读金额、核算依据标识和固定时刻，不加载完整明细。
 const LEDGER_DECISION_SELECT = ["revision", "source", "timezone", "window_start_ms", "window_end_ms", "revenue_usd", "cost_usd",
-  "revenue_rate", "cost_rate", "cost_basis", "DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s.%f') AS settled_at"].join(", ");
+  "revenue_rate", "cost_rate", "cost_basis", "expected_cost_usd", "gap_reason", "tokens",
+  "JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.basis')) AS accounting_basis",
+  "JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.includedInProfit')) AS included_in_profit",
+  "DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s.%f') AS settled_at"].join(", ");
 const LEDGER_SELECT = RECONCILIATION_LEDGER_COLUMNS.map((column) => column === "bill_date" ? "DATE_FORMAT(bill_date, '%Y-%m-%d') AS bill_date"
   : column === "settled_at" ? "DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s.%f') AS settled_at" : column).join(", ");
 const LEDGER_DAY_FACT_SELECT = LEDGER_DAY_FACT_COLUMNS.map((column) => column === "bill_date" ? "DATE_FORMAT(bill_date, '%Y-%m-%d') AS bill_date"
   : column === "settled_at" ? "DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s.%f') AS settled_at" : column).join(", ");
+
+export function keyIssueDetail(issue) {
+  if (!issue) return null;
+  const { observedByMs, lastConfirmedAtMs, tokenId, upstreamStationId, channelId, multipleChanges } = issue;
+  return JSON.stringify({ observedByMs, lastConfirmedAtMs, tokenId, upstreamStationId, channelId, ...(multipleChanges ? { multipleChanges: true } : {}) });
+}
+
+// 起点不同的组只能一起更正共同有效的时段，此前仍按各自的关系记账。
+export function regroupRotationBoundary(previous, rotationAtMs = null) {
+  if (rotationAtMs != null) return rotationAtMs;
+  if (new Set(previous.map((rule) => rule.rotationStartMs ?? null)).size <= 1) return null;
+  return Math.max(...previous.map((rule) => rule.rotationStartMs ?? reconciliationAccountingStart(rule) ?? 0));
+}
+
+// 两个仓库在各自的事务里按同一套边界拆组、合组。纠错可以复用一条当前绑定，正常轮换始终另起一条。
+export async function regroupInTransaction(repository, previous, groups, { historyFromMs, rotationAtMs = null, clearOptouts = false, enqueueRotation = null, stoppedPredecessors = [], guard = null } = {}) {
+  guard?.();
+  const boundary = regroupRotationBoundary(previous, rotationAtMs);
+  const replace = boundary == null && previous.length === 1 && groups.length === 1;
+  for (const { id, endMs } of stoppedPredecessors) {
+    if (!await repository.closeStoppedRotation(id, endMs)) throw repositoryError("STALE_SCOPE");
+  }
+  if (!replace) for (const rule of previous) {
+    if (!await repository.archiveRule(rule.id, { rotationEndMs: boundary, clearKeyIssue: true })) throw repositoryError("RULE_NOT_FOUND");
+  }
+  const saved = [];
+  for (const group of groups) {
+    let rule = replace ? await repository.updateRule(previous[0].id, group)
+      : await repository.createRule(group, { rotationStartMs: boundary ?? previous[0]?.rotationStartMs ?? null });
+    if (replace && rule.keyIssue) {
+      await repository.markKeyIssue(rule.id, null);
+      rule = await repository.getRule(rule.id);
+    }
+    if (historyFromMs != null && rule.rotationStartMs == null) rule = await repository.extendHistory(rule.id, historyFromMs);
+    if (clearOptouts) await repository.removeChannelOptouts(rule.ownStationId, rule.channels.map((channel) => channel.channelId));
+    saved.push(rule);
+  }
+  if (boundary != null && enqueueRotation) await enqueueRotation(repository, { boundary, previous, saved, stoppedPredecessors });
+  return saved;
+}
 
 export class ReconciliationRepository {
   constructor(pool) {
@@ -364,7 +408,7 @@ export class ReconciliationRepository {
     } : null;
   }
 
-  async createRule(input, { guard = null } = {}) {
+  async createRule(input, { guard = null, rotationStartMs = null } = {}) {
     const requested = input;
     const id = uid("rr");
     const tokenKey = activeTokenKey(input);
@@ -378,12 +422,14 @@ export class ReconciliationRepository {
       await conn.query(
         `INSERT INTO reconciliation_rules
           (id, upstream_station_id, own_station_id, token_id, token_name, fixed_group, timezone, enabled, active_token_key,
-           billing_policy, scope_version, billing_effective_from_ms, cost_coverage, provider, canonical_key, source_binding, accounting_floor_ms, bound_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           billing_policy, scope_version, billing_effective_from_ms, cost_coverage, provider, canonical_key, source_binding, accounting_floor_ms, bound_at_ms,
+           rotation_start_ms, history_from_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.upstreamStationId, input.ownStationId, input.tokenId, input.tokenName,
           input.fixedGroup, input.timezone, input.enabled === false ? 0 : 1, tokenKey,
           input.billingPolicy || "legacy-v3", input.scopeVersion || 1, input.billingEffectiveFrom ?? null,
-          input.costCoverage || "unknown", input.provider || null, input.canonicalKey || null, JSON.stringify(serializeRuleSourceBinding(input)), accountingFloor, Date.now()]
+          input.costCoverage || "unknown", input.provider || null, input.canonicalKey || null, JSON.stringify(serializeRuleSourceBinding(input)), accountingFloor, Date.now(),
+          rotationStartMs, rotationStartMs]
       );
       if (input.channels.length) {
         await conn.query(
@@ -395,7 +441,7 @@ export class ReconciliationRepository {
         `INSERT INTO reconciliation_rule_segments
           (id, rule_id, group_name, group_ratio, ratio_observed_at_ms, ratio_source, effective_from_ms, detected_at_ms, timing_source)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'operator_confirmed')`,
-        [uid("rs"), id, input.fixedGroup, input.initialRatio ?? null, input.initialRatio == null ? null : Date.now(), input.initialRatio == null ? null : "group_catalog", Number(input.initialEffectiveFromMs ?? (isScopedBillingPolicy(input.billingPolicy) ? 0 : Date.now())), Date.now()]
+        [uid("rs"), id, input.fixedGroup, input.initialRatio ?? null, input.initialRatio == null ? null : Date.now(), input.initialRatio == null ? null : "group_catalog", Number(rotationStartMs ?? input.initialEffectiveFromMs ?? (isScopedBillingPolicy(input.billingPolicy) ? 0 : Date.now())), Date.now()]
       );
       await refreshSegmentKeys(conn, id);
       if (guard) guard(null, [], isScopedBillingPolicy(input.billingPolicy) ? applyScopePolicy(null, requested) : input);
@@ -463,12 +509,33 @@ export class ReconciliationRepository {
   async extendHistory(id, fromMs) {
     await this.pool.query(`UPDATE reconciliation_rules
       SET history_from_ms = LEAST(COALESCE(history_from_ms, ?), ?)
-      WHERE id = ? AND enabled = 1 AND archived_at IS NULL`, [fromMs, fromMs, id]);
+      WHERE id = ? AND enabled = 1 AND archived_at IS NULL AND rotation_start_ms IS NULL`, [fromMs, fromMs, id]);
     return this.getRule(id);
   }
 
   async appendChannels(id, channels, confirmation = {}, { guard = null } = {}) {
     return this.updateRule(id, { channels, ...confirmation }, { append: true, guard });
+  }
+
+  async recordKeyVerification(rule, keyVerification) {
+    await this.pool.query("UPDATE reconciliation_rules SET source_binding = ? WHERE id = ? AND archived_at IS NULL",
+      [JSON.stringify(serializeRuleSourceBinding({ ...rule, keyVerification })), rule.id]);
+  }
+
+  async regroupRules(previous, groups, options = {}) {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      // 复用建绑定、归档和身份索引的唯一实现；事务由此处持有，内部操作不单独提交。
+      const transaction = { query: conn.query.bind(conn), beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {} };
+      const repository = new ReconciliationRepository({ query: transaction.query, getConnection: async () => transaction });
+      const saved = await regroupInTransaction(repository, previous, groups, options);
+      await conn.commit();
+      return saved;
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally { conn.release(); }
   }
 
   async anchorRuleIdentity(id, { provider, canonicalKey, ownSource }, { expectedScopeFingerprint, allowInitialAnchoring = false } = {}) {
@@ -522,214 +589,26 @@ export class ReconciliationRepository {
       token_id: row.key_token_id, token_name: row.key_token_name, key_mask: row.key_key_mask, match_source: row.key_match_source, active_token_key: row.key_active_token_key })));
   }
 
-  async backfillMissingSegmentRatios(ruleId, groups, observedAt = Date.now(), segments = null) {
-    const knownRatios = new Map(Object.entries(groups || {}).flatMap(([name, group]) => {
-      const ratio = Number(group?.ratio);
-      return group?.ratio != null && Number.isFinite(ratio) ? [[name, ratio]] : [];
-    }));
-    const existing = segments || await this.listSegments(ruleId);
-    if (!existing.some((segment) => segment.ratio == null && knownRatios.has(segment.group))) return 0;
-
+  // 只同步已核验为同一把 Key 的名称，不开倍率段、不改核算起点，不触碰账本和历史 Key 行。
+  async observeKeyName(ruleId, { canonicalKey, tokenId, previousName, tokenName, keyNameHistory }) {
     const conn = await this.pool.getConnection();
-    let updated = 0;
     try {
       await conn.beginTransaction();
-      await conn.query("SELECT id FROM reconciliation_rules WHERE id = ? AND archived_at IS NULL FOR UPDATE", [ruleId]);
-      const [rows] = await conn.query(
-        `SELECT * FROM reconciliation_rule_segments
-         WHERE rule_id = ? ORDER BY effective_from_ms ASC, created_at ASC, effective_to_ms IS NOT NULL DESC, effective_to_ms ASC FOR UPDATE`,
-        [ruleId]
-      );
-      for (const row of rows) {
-        const ratio = knownRatios.get(row.group_name);
-        if (row.group_ratio != null || ratio == null || !Number.isFinite(ratio)) continue;
-        const [result] = await conn.query(
-          "UPDATE reconciliation_rule_segments SET group_ratio = ?, ratio_observed_at_ms = ?, ratio_source = 'group_catalog' WHERE id = ? AND group_ratio IS NULL",
-          [ratio, observedAt, row.id]
-        );
-        updated += Number(result.affectedRows || 0);
-      }
+      const [[row]] = await conn.query("SELECT * FROM reconciliation_rules WHERE id = ? AND archived_at IS NULL FOR UPDATE", [ruleId]);
+      if (!row || !canonicalKey || row.canonical_key !== canonicalKey || Number(row.token_id) !== Number(tokenId)
+        || row.token_name !== previousName) { await conn.rollback(); return false; }
+      await conn.query("UPDATE reconciliation_rules SET token_name = ?, key_name_history = ? WHERE id = ?",
+        [tokenName, JSON.stringify(keyNameHistory), ruleId]);
       await conn.commit();
+      return true;
     } catch (err) {
       await conn.rollback().catch(() => {});
       throw err;
     } finally { conn.release(); }
-    return updated;
   }
 
   // Metadata observation is one historical fact: ratio backfills, a possible
   // segment transition, and the rule's current group must commit together.
-  async observeSource(ruleId, { groups, group, ratio, tokenName, detectedAt = Date.now() }) {
-    const knownRatios = new Map(Object.entries(groups || {}).flatMap(([name, item]) => {
-      const value = Number(item?.ratio);
-      return item?.ratio != null && Number.isFinite(value) ? [[name, value]] : [];
-    }));
-    const conn = await this.pool.getConnection();
-    let outcome;
-    try {
-      await conn.beginTransaction();
-      const [rules] = await conn.query(
-        "SELECT id FROM reconciliation_rules WHERE id = ? AND archived_at IS NULL FOR UPDATE", [ruleId]
-      );
-      if (!rules.length) throw repositoryError("RULE_NOT_FOUND");
-      const [rows] = await conn.query(
-        `SELECT * FROM reconciliation_rule_segments
-         WHERE rule_id = ? ORDER BY effective_from_ms ASC, created_at ASC, effective_to_ms IS NOT NULL DESC, effective_to_ms ASC FOR UPDATE`, [ruleId]
-      );
-      let ratioBackfilled = false;
-      for (const row of rows) {
-        const knownRatio = knownRatios.get(row.group_name);
-        if (row.group_ratio != null || knownRatio == null) continue;
-        const [result] = await conn.query(
-          "UPDATE reconciliation_rule_segments SET group_ratio = ?, ratio_observed_at_ms = ?, ratio_source = 'group_catalog' WHERE id = ? AND group_ratio IS NULL",
-          [knownRatio, detectedAt, row.id]
-        );
-        ratioBackfilled ||= Number(result.affectedRows || 0) > 0;
-        if (Number(result.affectedRows || 0)) row.group_ratio = knownRatio;
-      }
-      const current = rows.find((row) => row.effective_to_ms == null);
-      if (!current) throw repositoryError("CURRENT_SEGMENT_MISSING");
-      const currentRatio = current.group_ratio == null ? null : Number(current.group_ratio);
-      const nextRatio = ratio == null ? null : Number(ratio);
-      const sameGroup = current.group_name === group;
-      const observedCurrentRatio = knownRatios.get(current.group_name) ?? null;
-      const ratioToBackfill = sameGroup ? nextRatio : observedCurrentRatio;
-      if (currentRatio == null && ratioToBackfill != null) {
-        const [result] = await conn.query(
-          "UPDATE reconciliation_rule_segments SET group_ratio = ?, ratio_observed_at_ms = ?, ratio_source = 'group_catalog' WHERE id = ? AND group_ratio IS NULL",
-          [ratioToBackfill, detectedAt, current.id]
-        );
-        ratioBackfilled ||= Number(result.affectedRows || 0) > 0;
-        if (Number(result.affectedRows || 0)) current.group_ratio = ratioToBackfill;
-      }
-      const ratioChanged = sameGroup && currentRatio != null && nextRatio != null && currentRatio !== nextRatio;
-      const transitioned = !sameGroup || ratioChanged;
-      if (transitioned) {
-        const at = Math.max(Number(detectedAt), Number(current.effective_from_ms));
-        await conn.query("UPDATE reconciliation_rule_segments SET effective_to_ms = ? WHERE id = ?", [at, current.id]);
-        await conn.query(
-          `INSERT INTO reconciliation_rule_segments
-            (id, rule_id, group_name, group_ratio, ratio_observed_at_ms, ratio_source, effective_from_ms, detected_at_ms, timing_source)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'detected')`,
-          [uid("rs"), ruleId, group, ratio ?? null, nextRatio == null ? null : detectedAt, nextRatio == null ? null : "group_catalog", at, at]
-        );
-        await refreshSegmentKeys(conn, ruleId);
-        await conn.query(
-          "UPDATE reconciliation_rules SET token_name = ?, fixed_group = ? WHERE id = ? AND archived_at IS NULL",
-          [tokenName, group, ruleId]
-        );
-      }
-      await conn.commit();
-      outcome = { transitioned, ratioBackfilled };
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      throw err;
-    } finally { conn.release(); }
-    const segments = await this.listSegments(ruleId);
-    return { ...outcome, segments, currentSegment: segments[segments.length - 1] || null };
-  }
-
-  async reconcileCurrentSegment(ruleId, { group, ratio, currentSegmentRatio = null, detectedAt = Date.now() }) {
-    const conn = await this.pool.getConnection();
-    let outcome;
-    try {
-      await conn.beginTransaction();
-      await conn.query("SELECT id FROM reconciliation_rules WHERE id = ? AND archived_at IS NULL FOR UPDATE", [ruleId]);
-      const [rows] = await conn.query(
-        `SELECT * FROM reconciliation_rule_segments
-         WHERE rule_id = ? AND effective_to_ms IS NULL FOR UPDATE`, [ruleId]
-      );
-      const current = rows[0];
-      if (!current) throw repositoryError("CURRENT_SEGMENT_MISSING");
-      const currentRatio = current.group_ratio == null ? null : Number(current.group_ratio);
-      const nextRatio = ratio == null ? null : Number(ratio);
-      const sameGroup = current.group_name === group;
-      const observedCurrentSegmentRatio = currentSegmentRatio == null ? null : Number(currentSegmentRatio);
-      const ratioToBackfill = sameGroup ? nextRatio : observedCurrentSegmentRatio;
-      const ratioBackfilled = currentRatio == null && ratioToBackfill != null;
-      const ratioChanged = sameGroup && currentRatio != null && nextRatio != null && currentRatio !== nextRatio;
-      if (ratioBackfilled) {
-        await conn.query(
-          "UPDATE reconciliation_rule_segments SET group_ratio = ?, ratio_observed_at_ms = ?, ratio_source = 'group_catalog' WHERE id = ? AND group_ratio IS NULL",
-          [ratioToBackfill, detectedAt, current.id]
-        );
-        current.group_ratio = ratioToBackfill;
-      }
-      if (!sameGroup || ratioChanged) {
-        const at = Math.max(Number(detectedAt), Number(current.effective_from_ms));
-        await conn.query("UPDATE reconciliation_rule_segments SET effective_to_ms = ? WHERE id = ?", [at, current.id]);
-        await conn.query(
-          `INSERT INTO reconciliation_rule_segments
-            (id, rule_id, group_name, group_ratio, ratio_observed_at_ms, ratio_source, effective_from_ms, detected_at_ms, timing_source)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'detected')`,
-          [uid("rs"), ruleId, group, ratio ?? null, nextRatio == null ? null : detectedAt, nextRatio == null ? null : "group_catalog", at, at]
-        );
-        await refreshSegmentKeys(conn, ruleId);
-      }
-      await conn.commit();
-      outcome = { transitioned: !sameGroup || ratioChanged, ratioBackfilled };
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      throw err;
-    } finally { conn.release(); }
-    const segments = await this.listSegments(ruleId);
-    return { ...outcome, segments, currentSegment: segments[segments.length - 1] || null };
-  }
-
-  async transitionSegment(ruleId, input) {
-    return (await this.reconcileCurrentSegment(ruleId, input)).segments;
-  }
-
-  // 改一段倍率变化的时间。同一个事务里：改分段，再给 [旧时间, 新时间) 落到的每个已结束的业务日写一条重结请求（计划 C2b，
-  // resettleBillDates）；写请求失败连分段一起回滚。绑定不存在或已解除报 RULE_NOT_FOUND；改到未来、不是整毫秒的拒绝。
-  async correctTransition(ruleId, segmentId, effectiveAt, { now = Date.now(), onPlan = null } = {}) {
-    const at = Number(effectiveAt);
-    const conn = await this.pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const [ruleRows] = await conn.query("SELECT * FROM reconciliation_rules WHERE id = ? FOR UPDATE", [ruleId]);
-      if (!ruleRows.length || ruleRows[0].archived_at) throw repositoryError("RULE_NOT_FOUND");
-      const rule = ruleFromRow(ruleRows[0]);
-      const [rows] = await conn.query(
-        `SELECT * FROM reconciliation_rule_segments
-         WHERE rule_id = ? ORDER BY effective_from_ms ASC, created_at ASC, effective_to_ms IS NOT NULL DESC, effective_to_ms ASC FOR UPDATE`,
-        [ruleId]
-      );
-      const segments = rows.map((row) => ({
-        id: row.id,
-        effectiveFrom: Number(row.effective_from_ms),
-      }));
-      const index = segments.findIndex((segment) => segment.id === segmentId);
-      if (index <= 0) throw repositoryError("RESOURCE_CHANGED");
-      const previous = segments[index - 1];
-      const next = segments[index + 1];
-      if (Number.isSafeInteger(at) && at > now) throw repositoryError("TRANSITION_TIME_IN_FUTURE");
-      if (!Number.isSafeInteger(at) || at <= previous.effectiveFrom || (next && at >= next.effectiveFrom)) {
-        throw repositoryError("TRANSITION_TIME_OUT_OF_RANGE");
-      }
-      await conn.query(
-        `UPDATE reconciliation_rule_segments
-         SET effective_to_ms = CASE WHEN id = ? THEN ? ELSE effective_to_ms END,
-             effective_from_ms = CASE WHEN id = ? THEN ? ELSE effective_from_ms END,
-             timing_source = CASE WHEN id = ? THEN 'operator_confirmed' ELSE timing_source END
-         WHERE id IN (?, ?)`,
-        [previous.id, at, segmentId, at, segmentId, previous.id, segmentId]
-      );
-      // 31 天以内的日子写重结请求；更早的写一条要人处理的状态行（RESETTLE_TOO_OLD），不自动重结
-      const plan = resettleRequestPlan(rule, segments[index].effectiveFrom, at, now);
-      onPlan?.(plan); // 调用方要告诉用户哪几天会自动重算、哪几天太早没算
-      await this.requestResettle(ruleId, plan.recent, { reason: RESETTLE_REASON_TRANSITION, now }, conn);
-      await this.requestResettle(ruleId, plan.tooOld, { reason: RESETTLE_REASON_TRANSITION, now, manualReason: "RESETTLE_TOO_OLD" }, conn);
-      await conn.commit();
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      throw err;
-    } finally {
-      conn.release();
-    }
-    return this.listSegments(ruleId);
-  }
-
   async updateChannelStates(ruleId, states, observedAt = Date.now()) {
     const conn = await this.pool.getConnection();
     try {
@@ -756,7 +635,8 @@ export class ReconciliationRepository {
   // K2b：这条绑定的 Key 现在有没处理的事，跨轮记下来、重启不丢。issue 是 { code, sinceMs }，null 表示解开了清掉。
   // 调用方（server/reconciliation.js keyAgentRoundFor）自己保证同一件事沿用第一次认出的 sinceMs，这里只管写
   async markKeyIssue(ruleId, issue) {
-    await this.pool.query("UPDATE reconciliation_rules SET key_issue_code = ?, key_issue_since_ms = ? WHERE id = ?", [issue?.code ?? null, issue?.sinceMs ?? null, ruleId]);
+    await this.pool.query("UPDATE reconciliation_rules SET key_issue_code = ?, key_issue_since_ms = ?, key_issue_detail = ? WHERE id = ? AND archived_at IS NULL",
+      [issue?.code ?? null, issue?.sinceMs ?? null, keyIssueDetail(issue), ruleId]);
   }
 
   // 「今天有收入、绑的 Key 一直没用量」的计时，存库重启不清零。idle 是 { sinceMs, day, tokenId }，null 清掉；只在开始和清除时调用（server/reconciliation.js）
@@ -765,110 +645,9 @@ export class ReconciliationRepository {
   }
 
   // 换 Key（渠道换成了同一个上游的另一把 Key）：同一个事务里把这条绑定的 Key（token_id、token_name、active_token_key、canonical_key）改成新的；
-  // 新 Key 的分组或倍率和现在的不一样（plan.group / plan.ratio）才切段：旧段到 a 为止，[a, b) 一段「换 Key 的过渡段」（用旧倍率，应付成本那天不比差额），b 起新段。
-  // 上游成本不看分段里的 Key，看每天记下的 Key（recordDayKeys），所以这里不写 Key 行。
-  // plan：{ before: { upstreamStationId, tokenId }, after: { upstreamStationId, tokenId, tokenName }, canonicalKey, group?, ratio?, windowStart, windowEnd }
-  // 落库那一刻规则现在的 Key 不是 plan.before（别处先换过了）、a 早于开着那段的起点、窗口倒挂：什么也不写，返回 { stale: true }；
-  // 新 Key 已经在别的绑定里（唯一约束）：整体回滚，返回 { conflict: true }
-  // extra（换 Key 的这一批写操作和换 Key 同一个事务，半路失败整体回滚）：
-  //   fillDayKeys 补记没有记录的天（已有的忽略）、replaceDayKeys { dates, rows } 这几天的 Key 换成 rows、resettleDates 写重结请求、
-  //   recheckStates [{ billDate, state }] 把被挡住的日子的状态行标成「原因没了」；now 是这一批写的时刻
-  // reopen：这条绑定是最近解绑的，换 Key 的同一个事务里把它重新打开（取消归档、占上新 Key 和渠道的唯一键、清 optout）——不去占旧 Key，旧 Key 已经给了别处也没关系
-  async changeRuleKey(ruleId, plan, { detectedAt = Date.now(), extra = null, reopen = false } = {}) {
-    const conn = await this.pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const [ruleRows] = await conn.query(`SELECT * FROM reconciliation_rules WHERE id = ? AND archived_at IS ${reopen ? "NOT NULL" : "NULL"} FOR UPDATE`, [ruleId]);
-      if (!ruleRows[0]) throw repositoryError("RULE_NOT_FOUND");
-      const [segmentRows] = await conn.query("SELECT * FROM reconciliation_rule_segments WHERE rule_id = ? AND effective_to_ms IS NULL FOR UPDATE", [ruleId]);
-      if (!segmentRows[0]) throw repositoryError("CURRENT_SEGMENT_MISSING");
-      const rule = ruleRows[0], current = segmentRows[0];
-      if (keyChangeIsStale(plan, rule, current)) { await conn.rollback(); return { conflict: false, stale: true }; }
-      const newGroup = plan.group ?? current.group_name, newRatio = plan.ratio !== undefined ? plan.ratio : current.group_ratio;
-      const cut = plan.group !== undefined && (plan.group !== current.group_name || (newRatio ?? null) !== (current.group_ratio == null ? null : Number(current.group_ratio)));
-      if (cut) {
-        await conn.query("UPDATE reconciliation_rule_segments SET effective_to_ms = ? WHERE id = ?", [plan.windowStart, current.id]);
-        const open = async (effectiveFrom, effectiveTo, useNew, timingSource) => conn.query(
-          `INSERT INTO reconciliation_rule_segments
-            (id, rule_id, group_name, group_ratio, ratio_observed_at_ms, ratio_source, effective_from_ms, effective_to_ms, detected_at_ms, timing_source)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [uid("rs"), ruleId, useNew ? newGroup : current.group_name, useNew ? newRatio ?? null : current.group_ratio,
-            useNew ? (newRatio == null ? null : detectedAt) : current.ratio_observed_at_ms, useNew ? (newRatio == null ? null : "group_catalog") : current.ratio_source,
-            effectiveFrom, effectiveTo, detectedAt, timingSource]);
-        await open(plan.windowStart, plan.windowEnd, false, "key_change_window");
-        await open(plan.windowEnd, null, true, "key_change");
-      }
-      const ruleActiveKey = plan.canonicalKey ?? `${plan.after.upstreamStationId}:${plan.after.tokenId}`;
-      await conn.query("UPDATE reconciliation_rules SET active_token_key = NULL WHERE id = ?", [ruleId]);
-      const sets = ["token_id = ?", "token_name = ?", "active_token_key = ?"], params = [plan.after.tokenId, plan.after.tokenName ?? rule.token_name, ruleActiveKey];
-      if (plan.canonicalKey !== undefined) { sets.push("canonical_key = ?"); params.push(plan.canonicalKey); }
-      if (plan.group !== undefined) { sets.push("fixed_group = ?"); params.push(plan.group); }
-      if (reopen) sets.push("enabled = 1", "archived_at = NULL", "archived_at_ms = NULL");
-      await conn.query(`UPDATE reconciliation_rules SET ${sets.join(", ")} WHERE id = ?`, [...params, ruleId]);
-      if (reopen) {
-        const [channels] = await conn.query("SELECT channel_id FROM reconciliation_rule_channels WHERE rule_id = ? FOR UPDATE", [ruleId]);
-        for (const channel of channels) await conn.query("UPDATE reconciliation_rule_channels SET active_channel_key = ? WHERE rule_id = ? AND channel_id = ?", [activeChannelKey({ enabled: true, ownStationId: rule.own_station_id }, channel.channel_id), ruleId, channel.channel_id]);
-        if (channels.length) await conn.query("DELETE FROM reconciliation_channel_optout WHERE own_station_id = ? AND channel_id IN (?)", [rule.own_station_id, channels.map((channel) => channel.channel_id)]);
-      }
-      await refreshSegmentKeys(conn, ruleId);
-      if (extra) await this.#applyKeyChangeExtra(conn, ruleId, extra);
-      await conn.commit();
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      if (err?.code === "ER_DUP_ENTRY" || Number(err?.errno) === 1062) return { conflict: true, stale: false };
-      throw err;
-    } finally { conn.release(); }
-    return { conflict: false, stale: false };
-  }
+  // 换 Key 只更新当前身份和目录信息；不写日历、不创建切换时段。
 
-  async #applyKeyChangeExtra(conn, ruleId, extra) {
-    const now = extra.now ?? Date.now();
-    const rowsOf = (rows) => (rows || []).filter((row) => row?.billDate && row.upstreamStationId != null && Number.isSafeInteger(Number(row.tokenId)));
-    const insertRows = async (rows, ignore) => {
-      const list = rowsOf(rows);
-      if (list.length) await conn.query(`INSERT ${ignore ? "IGNORE " : ""}INTO reconciliation_rule_day_keys (rule_id, bill_date, upstream_station_id, token_id, token_name, yielded) VALUES ?`,
-        [list.map((row) => [ruleId, row.billDate, row.upstreamStationId, Number(row.tokenId), row.tokenName ?? null, row.yielded ? 1 : 0])]);
-    };
-    await insertRows(extra.fillDayKeys, true);
-    const dates = [...new Set((extra.replaceDayKeys?.dates || []).filter(Boolean))];
-    if (dates.length) {
-      await conn.query("DELETE FROM reconciliation_rule_day_keys WHERE rule_id = ? AND bill_date IN (?)", [ruleId, dates]);
-      await insertRows((extra.replaceDayKeys.rows || []).filter((row) => dates.includes(row?.billDate)), false);
-    }
-    if (extra.resettleDates?.length) await this.requestResettle(ruleId, extra.resettleDates, { now }, conn);
-    for (const item of extra.recheckStates || []) await this.recordSettlementState(ruleId, item.billDate, item.state, now, { conn });
-  }
 
-  // 每个渠道（绑定）每天用过哪几把 Key（reconciliation_rule_day_keys）：平时一把，换 Key 那天两把。上游成本 = 这几把 Key 当天整天的用量之和。
-  // rows：[{ billDate, upstreamStationId, tokenId, tokenName }]，已经记过的忽略（先记的先有，不改写）
-  async recordDayKeys(ruleId, rows) {
-    const list = (rows || []).filter((row) => row?.billDate && row.upstreamStationId != null && Number.isSafeInteger(Number(row.tokenId)));
-    if (!list.length) return 0;
-    const [result] = await this.pool.query("INSERT IGNORE INTO reconciliation_rule_day_keys (rule_id, bill_date, upstream_station_id, token_id, token_name) VALUES ?",
-      [list.map((row) => [ruleId, row.billDate, row.upstreamStationId, Number(row.tokenId), row.tokenName ?? null])]);
-    return result.affectedRows;
-  }
-
-  // 这几天原来记的 Key 删掉，换成 rows 里的（手动选 Key：被「Key 没有用量」挡住的日子改成新 Key）；同一个事务
-  async replaceDayKeys(ruleId, billDates, rows) {
-    const dates = [...new Set((billDates || []).filter(Boolean))];
-    if (!dates.length) return 0;
-    const conn = await this.pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      await conn.query("DELETE FROM reconciliation_rule_day_keys WHERE rule_id = ? AND bill_date IN (?)", [ruleId, dates]);
-      const list = (rows || []).filter((row) => dates.includes(row?.billDate) && row.upstreamStationId != null && Number.isSafeInteger(Number(row.tokenId)));
-      if (list.length) await conn.query("INSERT INTO reconciliation_rule_day_keys (rule_id, bill_date, upstream_station_id, token_id, token_name, yielded) VALUES ?",
-        [list.map((row) => [ruleId, row.billDate, row.upstreamStationId, Number(row.tokenId), row.tokenName ?? null, row.yielded ? 1 : 0])]);
-      await conn.commit();
-      return list.length;
-    } catch (error) {
-      await conn.rollback().catch(() => {});
-      throw error;
-    } finally { conn.release(); }
-  }
-
-  // 一批绑定从 fromDate 到 toDate（含）每天的 Key：{ [ruleId]: { [billDate]: [{ upstreamStationId, tokenId, tokenName }] } }；没记过的天不出现
   async listDayKeys(ruleIds, fromDate, toDate) {
     const ids = [...new Set((ruleIds || []).map(String))];
     if (!ids.length) return {};
@@ -902,15 +681,23 @@ export class ReconciliationRepository {
     return result.affectedRows;
   }
 
-  async archiveRule(id, { now = Date.now(), optout = false } = {}) {
+  async closeStoppedRotation(id, endMs) {
+    const [result] = await this.pool.query(`UPDATE reconciliation_rules SET rotation_end_ms = ?
+      WHERE id = ? AND archived_at IS NOT NULL AND rotation_start_ms IS NOT NULL AND rotation_end_ms IS NULL`, [endMs, id]);
+    return result.affectedRows > 0;
+  }
+
+  async archiveRule(id, { now = Date.now(), optout = false, rotationEndMs = null, clearKeyIssue = false } = {}) {
     const conn = await this.pool.getConnection();
     let result;
     try {
       await conn.beginTransaction();
       await conn.query("SELECT id FROM reconciliation_rules WHERE id = ? AND archived_at IS NULL FOR UPDATE", [id]);
       [result] = await conn.query(
-        "UPDATE reconciliation_rules SET enabled = 0, active_token_key = NULL, archived_at = NOW(), archived_at_ms = ? WHERE id = ? AND archived_at IS NULL",
-        [now, id]
+        `UPDATE reconciliation_rules SET enabled = 0, active_token_key = NULL, archived_at = NOW(), archived_at_ms = ?
+         ${rotationEndMs == null ? "" : ", rotation_end_ms = ?"}
+         ${clearKeyIssue ? ", key_issue_code = NULL, key_issue_since_ms = NULL, key_issue_detail = NULL" : ""}
+         WHERE id = ? AND archived_at IS NULL`, rotationEndMs == null ? [now, id] : [now, rotationEndMs, id]
       );
       if (result.affectedRows) {
         await conn.query("UPDATE reconciliation_rule_channels SET active_channel_key = NULL WHERE rule_id = ?", [id]);
@@ -933,31 +720,7 @@ export class ReconciliationRepository {
 
   // 重新打开最近解绑的绑定（撤销解绑）：同一个事务里取消归档、重新占上 Key 和渠道的唯一键、清掉「用户停的」记号。
   // Key 或渠道已经被别的在算的绑定占了（唯一键冲突）：整体回滚，返回 { conflict: true }；这条没归档（或不存在）：RULE_NOT_FOUND
-  async reopenRule(id) {
-    const conn = await this.pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const [rows] = await conn.query("SELECT * FROM reconciliation_rules WHERE id = ? AND archived_at IS NOT NULL FOR UPDATE", [id]);
-      if (!rows.length) throw repositoryError("RULE_NOT_FOUND");
-      const rule = rows[0];
-      const [channels] = await conn.query("SELECT channel_id FROM reconciliation_rule_channels WHERE rule_id = ? FOR UPDATE", [id]);
-      const input = { enabled: true, canonicalKey: rule.canonical_key, upstreamStationId: rule.upstream_station_id, tokenId: rule.token_id, ownStationId: rule.own_station_id };
-      await conn.query("UPDATE reconciliation_rules SET enabled = 1, active_token_key = ?, archived_at = NULL, archived_at_ms = NULL WHERE id = ?", [activeTokenKey(input), id]);
-      for (const channel of channels) {
-        await conn.query("UPDATE reconciliation_rule_channels SET active_channel_key = ? WHERE rule_id = ? AND channel_id = ?", [activeChannelKey(input, channel.channel_id), id, channel.channel_id]);
-      }
-      await refreshSegmentKeys(conn, id);
-      if (channels.length) await conn.query("DELETE FROM reconciliation_channel_optout WHERE own_station_id = ? AND channel_id IN (?)", [rule.own_station_id, channels.map((channel) => channel.channel_id)]);
-      await conn.commit();
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      if (err?.code === "ER_DUP_ENTRY" || Number(err?.errno) === 1062) return { conflict: true };
-      throw err;
-    } finally {
-      conn.release();
-    }
-    return { conflict: false, rule: await this.getRule(id) };
-  }
+
 
   async saveSnapshot(snapshot, executor = this.pool) {
     await executor.query(
@@ -1079,10 +842,11 @@ export class ReconciliationRepository {
 
   // 一轮轮询的批量读：这些绑定的全部状态行（表有上限，正常时接近空），不按绑定逐条查
   // billDates：只读这几天的行（页面查询只要选的那几天，不读全部；主键前缀 rule_id、再 bill_date）
-  async listSettlementStates(ruleIds, { billDates = null } = {}) {
+  async listSettlementStates(ruleIds, { billDates = null, fromDate = null, toDate = null } = {}) {
     if (!ruleIds?.length || (billDates && !billDates.length)) return [];
-    const [rows] = await this.pool.query(`SELECT ${SETTLEMENT_STATE_SELECT} FROM reconciliation_settlement_state WHERE rule_id IN (?)${billDates ? " AND bill_date IN (?)" : ""}`,
-      billDates ? [ruleIds, billDates] : [ruleIds]);
+    const dated = fromDate != null && toDate != null;
+    const [rows] = await this.pool.query(`SELECT ${SETTLEMENT_STATE_SELECT} FROM reconciliation_settlement_state WHERE rule_id IN (?)${dated ? " AND bill_date BETWEEN ? AND ?" : billDates ? " AND bill_date IN (?)" : ""}`,
+      dated ? [ruleIds, fromDate, toDate] : billDates ? [ruleIds, billDates] : [ruleIds]);
     return rows.map(settlementStateFromRow);
   }
 
@@ -1090,9 +854,12 @@ export class ReconciliationRepository {
   async listLedgerDays(ruleIds, sinceDate) {
     if (!ruleIds?.length) return [];
     const [rows] = await this.pool.query(
-      "SELECT rule_id, DATE_FORMAT(bill_date, '%Y-%m-%d') AS bill_date FROM reconciliation_ledger WHERE rule_id IN (?) AND bill_date >= ? GROUP BY rule_id, bill_date",
+      `SELECT l.rule_id, DATE_FORMAT(l.bill_date, '%Y-%m-%d') AS bill_date,
+         JSON_UNQUOTE(JSON_EXTRACT(l.detail, '$.result.accounting.basis')) AS accounting_basis
+       FROM reconciliation_ledger l WHERE l.rule_id IN (?) AND l.bill_date >= ?
+         AND l.revision = (SELECT MAX(m.revision) FROM reconciliation_ledger m WHERE m.rule_id = l.rule_id AND m.bill_date = l.bill_date)`,
       [ruleIds, sinceDate]);
-    return rows.map((row) => ({ ruleId: row.rule_id, billDate: row.bill_date }));
+    return rows.map((row) => ({ ruleId: row.rule_id, billDate: row.bill_date, ...(row.accounting_basis == null ? {} : { accountingBasis: row.accounting_basis }) }));
   }
 
   // 应付成本补算（V1-b，总指挥 10-26 定）：这些绑定从 sinceDate 起、最新一版原因是 reason 的日子（固定时整站记录还没读到那天的）
@@ -1153,10 +920,36 @@ export class ReconciliationRepository {
   }
 
   // 每日利润页（#118 §9）：这些绑定在 [fromDate, toDate] 里每天最新一版的几列（不读 detail JSON）。一条语句，按 (rule_id, bill_date, revision) 主键走
+  // 只读目标业务日（精确窗口）的原版及已标明采购来源的版本。按规则／日期主键定位。
+  async listDayPurchaseEvidence(ruleIds, window) {
+    if (!ruleIds.length) return [];
+    const [rows] = await this.pool.query(
+      `SELECT rule_id, revision, cost_basis, cost_rate,
+        NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.cost.stationId')), 'null') AS billed_station,
+        NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.purchaseStationId')), 'null') AS purchase_station,
+        NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.result.accounting.includedInProfit')), 'null') AS included,
+        NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.ruleEvidence.canonicalKey')), 'null') AS canonical_key,
+        NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.scopePolicy.canonicalKey')), 'null') AS legacy_key,
+        NULLIF(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.ruleEvidence.tokenId')), 'null') AS token
+       FROM reconciliation_ledger FORCE INDEX (PRIMARY) WHERE rule_id IN (?) AND bill_date = ?
+         AND window_start_ms = ? AND window_end_ms = ?
+         AND (revision = 1 OR JSON_TYPE(JSON_EXTRACT(detail, '$.result.accounting.purchaseStationId')) = 'STRING')
+       ORDER BY settled_at DESC, revision DESC, rule_id`,
+      [ruleIds, billDayOf(window), window.startMs, window.endMs]);
+    return rows.map((row) => ({
+      ruleId: String(row.rule_id), revision: Number(row.revision), stationId: row.billed_station, purchaseStationId: row.purchase_station,
+      canonicalKey: row.canonical_key ?? row.legacy_key, tokenId: row.token == null ? null : Number(row.token),
+      included: row.included === "true" ? true : row.included === "false" ? false : null,
+      rate: row.cost_rate == null ? null : Number(row.cost_rate), basis: row.cost_basis,
+    }));
+  }
+
   async listLedgerDayFacts(ruleIds, fromDate, toDate) {
     if (!ruleIds?.length) return [];
     const [rows] = await this.pool.query(
-      `SELECT ${LEDGER_DAY_FACT_SELECT} FROM reconciliation_ledger l
+      `SELECT ${LEDGER_DAY_FACT_SELECT}, JSON_UNQUOTE(JSON_EXTRACT(l.detail, '$.result.accounting.basis')) AS accounting_basis,
+         JSON_UNQUOTE(JSON_EXTRACT(l.detail, '$.result.accounting.includedInProfit')) AS included_in_profit,
+         JSON_EXTRACT(l.detail, '$.result.downstream.adminUsageAmountUsd') AS admin_usage_usd FROM reconciliation_ledger l
        WHERE rule_id IN (?) AND bill_date >= ? AND bill_date <= ?
          AND revision = (SELECT MAX(revision) FROM reconciliation_ledger m WHERE m.rule_id = l.rule_id AND m.bill_date = l.bill_date)
        ORDER BY bill_date, rule_id`,

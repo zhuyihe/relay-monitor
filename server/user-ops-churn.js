@@ -4,7 +4,6 @@
 //   - 每位用户近 30 天主要用的模型：点读取才问自营站点的 /api/data/flow（和自营业务共用缓存，10 分钟）；
 //     额度紧、断路、读失败都不拦页面，「主要用的模型」写「—」，接口里 modelsError 说原因。
 import { businessTimeZone, dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
-import { QUOTA_PER_UNIT } from "../lib/providers.js";
 import { ownRequestState } from "../lib/own-request-budget.js";
 import { buildChurnView, queryChurn } from "../lib/user-ops-churn.js";
 import { dayGrid, filledFromOf } from "../lib/user-ops-view.js";
@@ -17,11 +16,10 @@ const SAME_LAG_MS = 10 * 60000; // 最近这一小时的数据看板还没落齐
 const SAME_DAYS = 7;
 const MODELS_TTL_MS = 10 * 60000;
 const MODELS_DAYS = 30;
-const toUsd = (quota) => quota / QUOTA_PER_UNIT;
 
 // 今天到现在，对比过去 7 天同一时段：每位用户 { today, usual（过去 7 天同一时段的平均）, usualDay（过去 7 天整天的平均）}；
 // 还算不了（过去 7 个整天没补全、刚过 0 点没满 1 小时、用户数据超过 30 分钟没读到）是 null；upTo 是「今天到几点」（上一个整点，毫秒），页面写「平时到 14:00 → 今天到 14:00」
-export async function sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, fresh = true }) {
+export async function sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, quotaPerUnit, fresh = true }) {
   // 用户数据超过 30 分钟没读到（页面上已经有「超过 30 分钟没读到」的提示）：今天的用量不全，拿它比「平时」会把所有人都标成少了，这一类先不判
   if (!fresh) return null;
   const N = grid.days, todayStart = grid.starts[N - 1];
@@ -34,7 +32,7 @@ export async function sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom,
     days.push(i);
   }
   // 过去几天每天每位用户的小时数：下标是这天的第几个小时。结束 6 小时以后的整天记在内存里；刚结束的昨天（最后几个小时的数还会改）每次重读
-  const cacheKey = `${own.id}|${tz}`;
+  const cacheKey = `${own.id}|${tz}|${quotaPerUnit}`;
   const cache = rt._userOpsHourCache?.key === cacheKey ? rt._userOpsHourCache : (rt._userOpsHourCache = { key: cacheKey, days: new Map() });
   const dayOf = (rows, i) => {
     const byUser = new Map();
@@ -43,7 +41,7 @@ export async function sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom,
       const hour = Math.min(24, Math.floor((row.hourMs - grid.starts[i]) / HOUR_MS));
       let list = byUser.get(row.username);
       if (!list) byUser.set(row.username, list = new Array(25).fill(0));
-      list[hour] += toUsd(row.quota);
+      list[hour] += row.quota / quotaPerUnit;
     }
     return byUser;
   };
@@ -63,7 +61,7 @@ export async function sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom,
   const todayRows = await store.listUsageHours(own.id, todayStart, upTo);
   const out = new Map();
   const entry = (name) => { let value = out.get(name); if (!value) out.set(name, value = { today: 0, usual: 0, usualDay: 0 }); return value; };
-  for (const row of todayRows) entry(row.username).today += toUsd(row.quota);
+  for (const row of todayRows) entry(row.username).today += row.quota / quotaPerUnit;
   for (const i of days) {
     for (const [name, hours] of byDay.get(i)) {
       const value = entry(name);
@@ -117,7 +115,7 @@ export async function churnResponse(rt, ops, store, params, { now = Date.now(), 
   const filledFrom = filledFromOf(page.backfill, now);
   const modelKey = [own.id, own.authVersion, grid.today].join("|");
   const [sameTime, requestedModels] = await Promise.all([
-    sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, fresh: page.fresh !== false }),
+    sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, quotaPerUnit: page.quotaPerUnit, fresh: page.fresh !== false }),
     readModels && !page.paused ? mainModels(rt, own, { now, tz }) : null,
   ]);
   if (requestedModels) rt._userOpsChurnModels = { key: modelKey, ...requestedModels };

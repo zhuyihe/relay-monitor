@@ -92,8 +92,8 @@ const COPY = Object.freeze({
   namePlaceholder: "例如：主力上游",
   // 开关和填写项
   inProfit: "算进利润",
-  inProfitFixed: "固定成本按天平摊，从净利里扣。只是看看、不属于这门生意的就关掉。",
-  inProfitDesc: "关了就只看余额，不算进上游成本",
+  inProfitFixed: "固定成本按天平摊，从净利里扣。关掉后，从当前业务日起停止计入这笔固定成本。",
+  inProfitDesc: "关掉后只看余额。从当前业务日起，这个上游绑定渠道的收入和对应成本都不算进利润。",
   fixedTitle: `固定成本不用${TEST_READ}`,
   fixedDesc: "只按固定成本记录按天平摊，不读取上游，也没有余额提醒。",
   rate: "采购系数",
@@ -146,6 +146,7 @@ const COPY = Object.freeze({
 function keyAgentIssueText(code: string | undefined) {
   if (code === "SECRET_TOO_SHORT") return "令牌至少 32 个字符，用「怎么装」里的命令生成一串";
   if (code === "SECRET_TOO_WEAK") return "令牌太弱，用「怎么装」里的命令生成一串";
+  if (code === "ENDPOINT_CHANGED_SECRET_REQUIRED") return "读取服务换了地址，请重新填读取令牌";
   if (code === "KEY_AGENT_URL_NOT_HTTPS") return KEY_AGENT_URL_INVALID_TEXT;
   if (code === "KEY_AGENT_URL_INVALID") return "找不到读取服务：地址写错了，或者那个地址上没有它";
   if (code === "KEY_AGENT_UNAUTHORIZED") return "读取服务说令牌不对：要和装读取服务时设的那个一样";

@@ -2,14 +2,14 @@
 // 挂在站点余额轮询上：名单、余额和今日消费按刷新间隔更新，历史统计和余额快照每 10 分钟更新。
 // 每 10 分钟：
 //   1. 本轮重新读用户列表，给每个非管理员用户记一条余额快照（变了才写，没变每天补一条）；
-//   2. 读 /api/data/users 最近 3 小时，按小时覆盖写进 user_usage_hours；
+//   2. 从连续成功水位所在小时追赶 /api/data/users，正常轮询重读最近 3 小时，按小时覆盖 user_usage_hours；
 //   3. 第一次往回补 90 天（页面趋势图要画近 30 天和前 30 天，月留存要再往前 30 天）：每轮最多 3 个请求，一天一个，从最近的天往前；补完才算「回补完成」；
 //   4. 算每个用户还能用几天（lib/user-balance.js）和重点用户（日均消费占全站八成），结果放在 rt._userOpsView 里（以后页面读）；
 //   5. 站长提醒：规则「重点用户余额用完」「重点用户快用完」（rules.onUserExhaust / onUserEta，告警中心「用户」一组）开着、数据新鲜、回补完成时，只推送重点用户，几位一起推一条。
-// 页面只读已采集的数据。手动首次同步只读名单和余额，不等历史回补。
-// 对用户自己 New API 的读取：每轮 1 个用户列表（每页 100 个）+ 1 个 data/users，回补期间再加最多 3 个；每个请求之前先问 lib/own-request-budget.js：
+// 页面只读已采集的数据。手动同步读名单、余额和当日用量。
+// 对用户自己 New API 的读取：每轮 1 个用户列表（每页 100 个）+ 1 个 data/users，回补期间再加最多 3 个，金额换算共用公开单位。发起采集前查询 lib/own-request-budget.js：
 // 断路、或者最近 180 秒已经发了太多就整轮不读。总开关：settings.userOpsEnabled（默认开），关了一个请求都不发。
-import { QUOTA_PER_UNIT, queryOwnData } from "../lib/providers.js";
+import { stationQuotaUnit, queryOwnData } from "../lib/providers.js";
 import { channelsForEvent } from "../lib/alerts.js";
 import { broadcast } from "../lib/notify.js";
 import { businessTimeZone, dayKeyInTz, dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
@@ -38,7 +38,6 @@ export const USER_OPS = Object.freeze({
 });
 
 export const ownStationOf = (rt) => rt.store?.list?.().find((station) => station.isOwn && station.type === "newapi" && !station.archivedAt) || null;
-const toUsd = (quota) => quota / QUOTA_PER_UNIT;
 
 // 站点彻底删除、或者自营站点换了地址（同一个 id 读另一个站）：快照、用量、进度、提醒状态全清，从头来。
 // 先把「代数」加一：正在跑的那一轮每次 await 回来都比一下代数，变了就不再写（不然迟到的写会把进度行写回来，回补目标是空的，一路往 1970 年读；
@@ -122,18 +121,34 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   const usageRows = (rows) => rows.map((row) => ({ username: row.key, hourMs: row.t, quota: row.quotaUnits, requests: row.requests }));
 
   async function syncUsage(ops, own, at) {
-    const start = Math.floor(at / HOUR_MS) * HOUR_MS - (USER_OPS.USAGE_LOOKBACK_HOURS - 1) * HOUR_MS;
-    const rows = await queryOwnData(own, start, at, "user", { includeQuotaUnits: true });
-    await ops.upsertUsageHours(own.id, usageRows(rows));
-    await ops.saveProgress(own.id, { usageSyncedMs: at }, at);
-    return rows.length;
+    const recent = Math.floor(at / HOUR_MS) * HOUR_MS - (USER_OPS.USAGE_LOOKBACK_HOURS - 1) * HOUR_MS;
+    const previous = (await ops.getProgress(own.id))?.usageSyncedMs;
+    let start = Math.min(recent, Math.floor((previous ?? recent) / HOUR_MS) * HOUR_MS);
+    start = Math.max(start, Math.floor((at - USER_OPS.USAGE_KEEP_MS) / HOUR_MS) * HOUR_MS);
+    const tz = businessTimeZone();
+    let written = 0, catchupSteps = 0;
+    while (start < at && budgetOk(own)) {
+      const behind = start < recent;
+      if (behind && catchupSteps >= USER_OPS.BACKFILL_PER_RUN) break;
+      const end = behind ? Math.min(at, dayStartInTz(shiftDayLabel(dayKeyInTz(start, tz), 1), tz)) : at;
+      const rows = await queryOwnData(own, start, end, "user", { includeQuotaUnits: true });
+      await ops.upsertUsageHours(own.id, usageRows(rows));
+      await ops.saveProgress(own.id, { usageSyncedMs: end }, at);
+      if (behind) {
+        catchupSteps += 1;
+        rt._userOpsDayCache = rt._userOpsHourCache = rt._userOpsPageCache = null;
+      }
+      start = end;
+      written += rows.length;
+    }
+    return { written, catchupSteps };
   }
 
-  const backfillView = (backfillState) => ({ done: backfillState.done, core: !!backfillState.core, days: Math.min(USER_OPS.BACKFILL_DAYS, Math.ceil((backfillState.startedMs - backfillState.cursor) / DAY_MS)), total: USER_OPS.BACKFILL_DAYS, cursorMs: backfillState.cursor });
+  const backfillView = (backfillState) => ({ done: backfillState.done, core: !!backfillState.core, days: Math.max(0, Math.min(USER_OPS.BACKFILL_DAYS, Math.ceil((backfillState.startedMs - backfillState.cursor) / DAY_MS))), total: USER_OPS.BACKFILL_DAYS, cursorMs: backfillState.cursor });
 
   // 回补：从「现在」往前一天一个请求，补到 90 天前的 0 点；每轮最多 BACKFILL_PER_RUN 个，每个之前问额度。
   // 目标从开始回补的那一天算起：以前只补 60 天的站，目标往前挪到 90 天，接着从补到的地方往前补（不重补）
-  async function backfill(ops, own, at) {
+  async function backfill(ops, own, at, maxSteps) {
     const tz = businessTimeZone();
     const targetOf = (startedMs, days) => dayStartInTz(shiftDayLabel(dayKeyInTz(startedMs, tz), -(days - 1)), tz);
     let progress = await ops.getProgress(own.id);
@@ -144,7 +159,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       progress = await ops.saveProgress(own.id, { backfillTargetMs: targetOf(progress.backfillStartedMs, USER_OPS.BACKFILL_DAYS) }, at);
     }
     let cursor = progress.backfillCursorMs, steps = 0;
-    while (cursor > progress.backfillTargetMs && steps < USER_OPS.BACKFILL_PER_RUN && budgetOk(own)) {
+    while (cursor > progress.backfillTargetMs && steps < maxSteps && budgetOk(own)) {
       const from = Math.max(progress.backfillTargetMs, dayStartInTz(dayKeyInTz(cursor - 1, tz), tz));
       let rows;
       try { rows = await queryOwnData(own, from, cursor, "user", { includeQuotaUnits: true }); } catch { break; }
@@ -158,6 +173,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   }
 
   async function evaluate(ops, own, at, { backfillState, fresh }) {
+    const quotaPerUnit = await stationQuotaUnit(own);
     const tz = businessTimeZone();
     const since = at - USER_OPS.EVAL_LOOKBACK_MS;
     const [pointsByUser, hourRows, progress] = await Promise.all([ops.listBalancePoints(own.id, since), ops.listUsageHours(own.id, since), ops.getProgress(own.id)]);
@@ -171,7 +187,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     for (const row of hourRows) {
       let hours = hoursByName.get(row.username);
       if (!hours) hoursByName.set(row.username, hours = new Map());
-      const usd = toUsd(row.quota);
+      const usd = row.quota / quotaPerUnit;
       hours.set(row.hourMs, usd);
       if (row.hourMs >= weekStart && row.hourMs < weekEnd) weekRows.push({ username: row.username, hourMs: row.hourMs, usd });
     }
@@ -201,7 +217,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       prepaidAgo = 0;
       for (const list of pointsByUser.values()) { let last = null; for (const [t, usd] of list) if (t <= weekAgo) last = usd; prepaidAgo += last ?? 0; }
     }
-    rt._userOpsView = { at, balanceAt: rt._userOpsDirectory?.at ?? at, stationId: own.id, users, bigIds, level1Days, pointsFirstMs, prepaidAgo, backfill: backfillView(backfillState), fresh, pushAllowed };
+    rt._userOpsView = { at, statsSyncedMs: state.usageSyncedMs, quotaPerUnit, balanceAt: rt._userOpsDirectory?.at ?? at, stationId: own.id, users, bigIds, level1Days, pointsFirstMs, prepaidAgo, backfill: backfillView(backfillState), fresh, pushAllowed };
     return rt._userOpsView;
   }
 
@@ -285,9 +301,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       const rows = await queryOwnData(own, start, at, "user", { includeQuotaUnits: true });
       check();
       await ops.upsertUsageHours(own.id, usageRows(rows));
-      await ops.saveProgress(own.id, { usageSyncedMs: at }, at);
-      rt._userOpsToday = { stationId: own.id, day, at, rows: usageRows(rows) };
-      state.usageSyncedMs = at;
+      rt._userOpsToday = { stationId: own.id, day, at, rows: usageRows(rows), quotaPerUnit: await stationQuotaUnit(own) };
       out.usageRows = rows.length;
     } catch (error) {
       if (error?.code === STALE) return { skipped: "changed" };
@@ -299,7 +313,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       const todayHours = new Map();
       if (rt._userOpsToday?.day === day) for (const row of rt._userOpsToday.rows) {
         if (!todayHours.has(row.username)) todayHours.set(row.username, []);
-        todayHours.get(row.username).push([row.hourMs, toUsd(row.quota)]);
+        todayHours.get(row.username).push([row.hourMs, row.quota / rt._userOpsToday.quotaPerUnit]);
       }
       for (const user of (state.lastUsers || []).filter((item) => item.role < 10 && item.status === 1)) {
         const id = Number(user.id), inputs = state.runwayInputs.get(id);
@@ -345,13 +359,23 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     try {
       try { out.snapshots = await snapshotBalances(ops, own, at); } catch (error) { note(out, "users", error); }
       alive();
-      if (budgetOk(own)) { try { out.usageRows = await syncUsage(ops, own, at); } catch (error) { note(out, "usage", error); } }
+      let remainingSteps = USER_OPS.BACKFILL_PER_RUN;
+      if (budgetOk(own)) {
+        try {
+          const { written, catchupSteps } = await syncUsage(ops, own, at);
+          out.usageRows = written;
+          remainingSteps -= catchupSteps;
+        } catch (error) { note(out, "usage", error); remainingSteps = 0; }
+      }
       alive();
       let backfillState = { done: false, core: false, steps: 0, cursor: at, target: at, startedMs: at };
-      try { backfillState = await backfill(ops, own, at); } catch (error) { note(out, "backfill", error); }
+      try { backfillState = await backfill(ops, own, at, remainingSteps); } catch (error) { note(out, "backfill", error); }
       try {
         const progress = await ops.getProgress(own.id);
         const fresh = progress?.balanceSyncedMs != null && progress?.usageSyncedMs != null && at - progress.balanceSyncedMs <= USER_BALANCE.FRESH_MS && at - progress.usageSyncedMs <= USER_BALANCE.FRESH_MS;
+        if (progress?.usageSyncedMs == null || progress.usageSyncedMs < at - USER_BALANCE.FRESH_MS) {
+          backfillState = { ...backfillState, done: false, core: false, cursor: at };
+        }
         const view = await evaluate(ops, own, at, { backfillState, fresh });
         alive();
         try { await usersPage(rt, api, ops, { now: at }); } catch (error) { note(out, "page", error); }

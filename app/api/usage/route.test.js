@@ -17,7 +17,7 @@ async function usageRoute() {
 
 test("手动刷新绕过服务端缓存，普通读取复用最近一次真实结果", async (t) => {
   let cost = 1, reads = 0;
-  t.mock.method(globalThis, "fetch", async () => { reads++; return Response.json({ success: true, data: [{ created_at: Math.floor(Date.now() / 1000) - 1, quota: cost * 500000, model_name: "m", token_used: 1, count: 1 }] }); });
+  t.mock.method(globalThis, "fetch", async (input) => { if (new URL(input).pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } }); reads++; return Response.json({ success: true, data: [{ created_at: Math.floor(Date.now() / 1000) - 1, quota: cost * 500000, model_name: "m", token_used: 1, count: 1 }] }); });
   const rt = { store: { list: () => [{ id: "up", type: "newapi", baseUrl: "https://usage.test", accessToken: "test" }], save: async () => {} } };
   const { GET, POST } = await usageRoute();
   const url = "https://local.test/api/usage?range=today&tz=Asia%2FShanghai";
@@ -47,7 +47,9 @@ for (const [name, range, tz, nowIso, startIso] of [
     ];
     const calls = [];
     t.mock.method(globalThis, "fetch", async (input) => {
-      const url = new URL(input); calls.push(url);
+      const url = new URL(input);
+      if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+      calls.push(url);
       assert.equal(url.pathname, "/api/data/self");
       const from = Number(url.searchParams.get("start_timestamp")), to = Number(url.searchParams.get("end_timestamp"));
       return Response.json({ success: true, data: rows.filter((row) => row.created_at >= from && row.created_at <= to) });

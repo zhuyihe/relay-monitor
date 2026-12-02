@@ -68,6 +68,7 @@ export function useProfitPage() {
 
   // 首屏：先读配置（有没有自营站点、绑定在不在），再由页面按链接里的处理目标定初始范围
   const initialize = async (pickWindow: (config: any) => ProfitWindow) => {
+    setLoading(true);
     try {
       const current = await api("/api/reconciliation/configuration?includeArchived=true");
       setConfig(current);

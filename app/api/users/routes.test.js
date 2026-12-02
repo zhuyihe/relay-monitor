@@ -57,7 +57,7 @@ test("后台还没读到过数：整页是 starting（页面写数据补全中�
 
 test("打开概览或流失不采集，手动同步批量读取普通用户余额和今天消费", async (t) => {
   const rt = fresh();
-  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+  const fetch = t.mock.method(globalThis, "fetch", async (input) => new URL(input).pathname === "/api/status" ? Response.json({ data: { quota_per_unit: 500000 } }) : new URL(input).pathname === "/api/data/users" ? Response.json({ success: true, data: [] }) : Response.json({
     success: true, data: { items: [{ id: 7, username: "alice", role: 1, status: 1, quota: 625000 }], total: 1 },
   }));
   await list(request("/api/users"), rt);
@@ -68,13 +68,13 @@ test("打开概览或流失不采集，手动同步批量读取普通用户余�
   const page = await response.json();
   assert.equal(page.basicOnly, true);
   assert.deepEqual(page.list.rows.map(({ username, balanceUsd }) => [username, balanceUsd]), [["alice", 1.25]]);
-  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(fetch.mock.calls.filter(call => new URL(call.arguments[0]).pathname !== "/api/status").length, 2);
   assert.equal(new URL(fetch.mock.calls[0].arguments[0]).pathname, "/api/user/");
 });
 
 test("核对最新余额只发一次单用户请求，返回余额和读取时间，保留真实的零", async (t) => {
   const rt = fresh();
-  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+  const fetch = t.mock.method(globalThis, "fetch", async (input) => new URL(input).pathname === "/api/status" ? Response.json({ data: { quota_per_unit: 500000 } }) : Response.json({
     success: true, data: { id: 7, role: 1, quota: 0, email: "private@example.test", access_token: "fixture-secret" },
   }));
   const response = await balance(request("/api/users/7/balance"), rt, { id: "7" });
@@ -82,7 +82,7 @@ test("核对最新余额只发一次单用户请求，返回余额和读取时�
   const data = await response.json();
   assert.ok(data.readMs > 0);
   assert.deepEqual(data, { balanceUsd: 0, readMs: data.readMs });
-  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(fetch.mock.calls.filter(call => new URL(call.arguments[0]).pathname === "/api/user/7").length, 1);
   assert.equal(new URL(fetch.mock.calls[0].arguments[0]).pathname, "/api/user/7");
   assert.equal(rt._userOpsStore.calls.addBalancePoints, 0, "手动查余额不改告警快照");
 });

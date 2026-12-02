@@ -105,7 +105,7 @@ export type ProfitKeyRow = {
   costUsd: number | null; rawUsd: number | null; incomeUsd: number | null;
   // 人民币：范围里每天按那天的汇率换了再加；没有汇率是 null（页面退回按这一行现在的汇率换）
   costCny?: number | null; incomeCny?: number | null; costMain?: number | null;
-  incomeBasis: "single" | "raw" | "cost" | null;
+  incomeBasis: "single" | "period" | "raw" | "cost" | null;
   grossProfitUsd: number | null; grossMarginRate: number | null;
   // 范围里有几天这把 Key 的收入份额没分（这天还没固定、只有一边固定）：数不进 incomeUsd，成本照进 costUsd
   pendingDays: number;
@@ -145,14 +145,16 @@ export type ProfitPageResponse = {
   fixedCostMain?: number | null;
   coverage?: { knownChannelCount: number; accountedChannelCount: number; catalogueState: string; wholeSiteState: string; channels: { channelId: number; name: string; status: string }[] };
   timing?: { incomeThroughMs: number | null; costThroughMs: number | null; provisional: boolean };
+  legacyInclusionDays?: string[];
   historicalRatePreview?: { entries: number; days: string[]; costBefore: number; costAfter: number };
   accountingTotals?: { income: number | null; actual: number | null; gross: number | null; fixedCost: number | null; net: number | null };
+  financialSummary?: { incomeUnconfirmed?: { errorCode: string; error?: string }; incomeCny: number | null; upstreamCostCny: number | null; fixedCostCny: number | null; grossProfitCny: number | null; netProfitCny: number | null };
   ownIncomeUnavailable: { code: string } | null; unlinkedChannelCount: number; notCountedDays?: { count: number }; unsupportedChannels?: { channelId: number; name: string; reason: string; upstreamNames: string[] }[];
   rateUnset: { id: string; name: string }[]; fixedOffProfitStations: { id: string; name: string }[];
   // 每天的实付成本合计（成本估算「每天的上游成本」用）：美元原值和按各行汇率折的人民币
   dailyCost?: { day: string; actualCostUsd: number; actualCostCny?: number; actualCostMain?: number }[];
 };
-export type ProfitDetailModel = { model: string; upstreamModel?: string | null; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; pricesPerMillion?: { input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null } | null; beforeRatioUsd: number; usd: number };
+export type ProfitDetailModel = { model: string; upstreamModel?: string | null; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; pricesPerMillion?: { input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null } | null; beforeRatioUsd: number | null; usd: number | null };
 export type ProfitDetailResponse = {
   day: string; settled: boolean;
   // 这天的汇率（已固定的是结账那天记下的，今天是现在的；这天几块用的不一样或没记是 null，页面退回按这一行现在的汇率）；income.cny / actual.cny 是按每块各自的汇率换好的人民币数
@@ -170,7 +172,7 @@ export type ProfitDetailResponse = {
   settingUnreadable?: boolean;
   // 这一天按 Key 分开的数；split 是收入怎么分的（pending：这天还没固定或没法分），swappedUpstream 这天用了不同上游的 Key，keyChangeRatioDiffers 这天几把 Key 倍率不一样
   keys?: ProfitDetailKey[];
-  split?: { basis: "single" | "raw" | "cost" | "pending"; shares: { tokenId: number; percent: number }[] };
+  split?: { basis: "single" | "period" | "raw" | "cost" | "pending"; shares: { stationId?: string; tokenId: number; percent: number }[] };
   swappedUpstream?: boolean; keyChangeRatioDiffers?: boolean;
 };
 export type WorkflowAction = {

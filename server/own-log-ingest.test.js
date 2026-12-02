@@ -21,8 +21,9 @@ async function fakeSite(t, logs, controls = {}) {
   const requests = [];
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://x");
-    requests.push({ path: url.pathname, p: Number(url.searchParams.get("p") || 1), start: Number(url.searchParams.get("start_timestamp") || 0), end: Number(url.searchParams.get("end_timestamp") || 0) });
     const send = (status, body) => { response.writeHead(status, { "Content-Type": "application/json" }); response.end(JSON.stringify(body)); };
+    if (url.pathname === "/api/status") return send(200, { data: { quota_per_unit: 500000 } });
+    requests.push({ path: url.pathname, p: Number(url.searchParams.get("p") || 1), start: Number(url.searchParams.get("start_timestamp") || 0), end: Number(url.searchParams.get("end_timestamp") || 0) });
     if (url.pathname === "/api/user/") return send(200, { success: true, data: { items: USERS, total: USERS.length } });
     if (url.pathname === "/api/option/" && controls.options) return controls.options(send);
     if (url.pathname !== "/api/log/") return send(404, { success: false });

@@ -623,6 +623,7 @@ export default function StationsPage() {
     reloadToken: accountsToken,
     openEditor: (station) => openEditor(station, null),
     openTrend: setTrendStation,
+    openSwapKey,
   });
 
   // 行内的账号待办：本页能处理的直接打开对应抽屉或区块，不整页刷新
@@ -1253,7 +1254,7 @@ export default function StationsPage() {
         onBind={() => setBinding(true)} onUnbind={setUnbinding} onSwap={setSwapping} />
       {ownStation ? <>
         <BindChannelModal upstream={binding ? channelsOf : null} ownStationId={ownStation.id} options={channelOptions.options} onClose={() => setBinding(false)} onDone={afterChannelChange} />
-        <SwapKeyModal channel={swapping} upstream={channelsOf} ownStationId={ownStation.id} options={channelOptions.options} onClose={() => setSwapping(null)} onDone={afterChannelChange} />
+        <SwapKeyModal key={swapping ? `${swapping.channelId}-${swapping.ruleId}` : "closed"} channel={swapping} upstream={channelsOf} ownStationId={ownStation.id} options={channelOptions.options} tz={tz} onClose={() => setSwapping(null)} onDone={afterChannelChange} />
         <UnbindModal channel={unbinding} upstreamName={channelsOf?.name ?? ""} ownStationId={ownStation.id} onClose={() => setUnbinding(null)} onDone={afterChannelChange} />
       </> : null}
       {merge.overlay}

@@ -1,5 +1,4 @@
 // ---- 「我的站点」下游分析（分时段 / 分模型 / 分用户 + 消费预测）------------------
-import { consumeLogOffOverlap, consumeLogStillOff } from "../../../../lib/consume-log.js";
 import { withAuth, json } from "../../../../lib/api.js";
 import { ownStationErrorCode } from "../../../../lib/error-copy.js";
 import { OWN_STATION_UNSET } from "../../../../lib/format.js";
@@ -7,7 +6,7 @@ import { readOwnRows } from "../../../../server/own-raw-rows.js";
 import { dayKeyInTz, dayStartInTz, shiftDayLabel, zonedParts } from "../../../../lib/business-time.js";
 import { forecastDaily, forecastHourly } from "../../../../lib/forecast.js";
 import {
-  ownCache, readOwnIncomeOrUnconfirmed, unconfirmedIncomeProfit, computeProfit, computeFlowBreakdown, joinPrev, resolveOwnWindow,
+  ownCache, readOwnAnalysisDirectory, computeProfit, computeFlowBreakdown, joinPrev, resolveOwnWindow,
 } from "../../../../server/own-helpers.js";
 
 // 只在当前请求内比较，不写入缓存键、数据库或响应。
@@ -25,6 +24,7 @@ export const GET = withAuth(async (request, rt) => {
     return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   }
   const ownVersion = ownFinancialVersion(own);
+  const accountingGeneration = rt._reconciliationBillingGeneration || 0;
   const sp = new URL(request.url).searchParams;
   // 展示窗口 + 上一等长窗口（环比用来抓「昨天 $11、今天 $152」这类跳变）
   const { range, tz, now, todayLabel, midnight, startMs, spanDays, prevStart, prevEnd } = resolveOwnWindow(sp);
@@ -36,7 +36,7 @@ export const GET = withAuth(async (request, rt) => {
   const cacheKey = `${range}|${tz}`;
   const hit = cache.get(cacheKey);
   const refresh = request.method === "POST";
-  if (!refresh && hit && Date.now() - hit.at < 60000) return json(hit.payload);
+  if (!refresh && hit && hit.accountingGeneration === accountingGeneration && Date.now() - hit.at < 60000) return json(hit.payload);
 
   try {
     // 模型行一次拉 35 天（窗口展示 + 日消费预测共用）；用户行只拉展示窗口。
@@ -87,15 +87,7 @@ export const GET = withAuth(async (request, rt) => {
         daily.push({ t, cost: Math.round((dmap.get(t) || 0) * 10000) / 10000 });
       }
     }
-    // 收入确认不了时不整页报错（§8.1）：收入、毛利、净利是 null，profit.incomeUnconfirmed 说原因，成本、消费、用户照常；
-    // 用户列表也读不到时 usersUnavailable 说原因，没有预收、管理员标不出
-    const income = await readOwnIncomeOrUnconfirmed(rt, own, userRows, { startMs, endMs: now, tz, since: refresh ? now : null });
-    // 自营站点现在关着收费记录：消费日志不全，按用户消费算出来的收入是少的，不当收入说（用语规范 §8.1「自营站点不记收费记录了」），按钮「重新检查」
-    const logOff = consumeLogStillOff(own.consumeLogOffPeriods);
-    const { users: ownUsers, adminSet, usersUnavailable } = income;
-    const { incomeUsd, adminUsageUsd, resold, incomeDaily, unconfirmed } = logOff
-      ? { incomeUsd: null, adminUsageUsd: null, resold: null, incomeDaily: null, unconfirmed: Object.assign(new Error("自营站点不记收费记录了"), { code: "OWN_CONSUME_LOG_OFF" }) }
-      : income;
+    const { users: ownUsers, adminSet, usersUnavailable } = await readOwnAnalysisDirectory(rt, own, { freshSince: refresh ? now : null });
 
     // 小时级序列（近 28 天，缺时补 0，不含当前未完小时）→ 未来 24 小时预测
     // modelRows 本就拉了 35 天：更长的序列让画像与 conformal 校准都有足够原点
@@ -134,9 +126,7 @@ export const GET = withAuth(async (request, rt) => {
       ? modelRows.filter((r) => r.t >= prevStart && r.t < prevEnd)
       : (prevModelFetched || []);
     const [profit, flow] = await Promise.all([
-      unconfirmed
-        ? unconfirmedIncomeProfit(rt, own, unconfirmed, { startMs, now, tz, range })
-        : computeProfit(rt, own, incomeUsd, adminUsageUsd, { startMs, now, tz, range, resold, incomeDays: income.incomeDays }),
+      computeProfit(rt, own, { startMs, now, refreshToday: refresh }),
       // 分组 / 渠道口径：模型行里看不出「哪个分组涨了」「换到了哪个上游渠道」
       computeFlowBreakdown(rt, own, {
         startMs, endMs: now, prevStartMs: prevStart, prevEndMs: prevEnd,
@@ -167,16 +157,16 @@ export const GET = withAuth(async (request, rt) => {
       forecast: forecastDaily(daily, 7),
       hourly: hourlyForecast,
       // 按实际用户身份和转售消费分日，客户端不再用含管理员自用的模型消费猜收入形状。
-      incomeDaily: profit.incomeDaily ?? incomeDaily,
+      incomeDaily: profit.incomeDaily ?? [],
       incomeDailyApprox: false,
       // 所选范围碰到已经开回来的「没记收费记录」那一段：等式下面写一句灰字（还关着的那种上面已经按「收入确认不了」说了）
-      profit: !unconfirmed && consumeLogOffOverlap(own.consumeLogOffPeriods, { startMs, endMs: now }).closed ? { ...profit, consumeLogGap: true } : profit,
+      profit,
       generatedAt: new Date().toISOString(),
     };
     // 编辑配置会清缓存；较早开始的请求可以返回自己的快照，但不能把旧口径重新填回缓存。
     // 收入确认不了的那份不缓存：用户点「刷新」时要真的重新读
-    if (!unconfirmed && ownFinancialVersion(store.list().find((s) => s.isOwn && s.type === "newapi")) === ownVersion) {
-      cache.set(cacheKey, { at: Date.now(), payload });
+    if (!profit.incomeUnconfirmed && !profit.error && (rt._reconciliationBillingGeneration || 0) === accountingGeneration && ownFinancialVersion(store.list().find((s) => s.isOwn && s.type === "newapi")) === ownVersion) {
+      cache.set(cacheKey, { at: Date.now(), payload, accountingGeneration });
     }
     return json(payload);
   } catch (err) {

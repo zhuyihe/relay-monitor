@@ -13,16 +13,16 @@ import { applyScopePolicy, isScopedBillingPolicy, serializeRuleSourceBinding } f
 import { billDayOf } from "../../lib/business-time.js";
 import { RESETTLE_KEPT_REASONS, RESETTLE_REASON_TRANSITION, resettleRequestPlan } from "../../lib/reconciliation-settlement.js";
 import { sameReconciliationWindow } from "../../lib/reconciliation-contract.js";
-import { LEDGER_DECIMAL_SCALE, RECONCILIATION_LEDGER_COLUMNS, encodeLedgerCursor, fixedCostDayFromRow, ledgerDayFactFromRow, ledgerDecimal, ledgerEntryFromRow, ledgerHistoryRecord, ledgerInsertValues,
+import { LEDGER_DECIMAL_SCALE, RECONCILIATION_LEDGER_COLUMNS, encodeLedgerCursor, fixedCostDayFromRow, ledgerDayFactFromRow, ledgerDecimal, ledgerEntryFromRow, ledgerHistoryRecord, ledgerPurchaseEvidence, ledgerInsertValues,
   ledgerWriteDecision, LEDGER_KEY_COLUMNS, LEDGER_KEY_DECIMAL_SCALE, ledgerKeyFromRow, ledgerKeyValues } from "../../lib/reconciliation-ledger.js";
 import {
-  uid, reconciliationOwnerRuleState, asJson, activeTokenKey, activeChannelKey, ruleFromRow, archivedLedgerAllowed, attachSegmentKeys, segmentFromRow, keyChangeIsStale, dayKeysFromRows,
+  uid, reconciliationOwnerRuleState, asJson, activeTokenKey, activeChannelKey, ruleFromRow, archivedLedgerAllowed, attachSegmentKeys, segmentFromRow, dayKeysFromRows,
   snapshotLogicalEnd, snapshotGeneratedAt, selectLatestRecord, normalizeConfirmedHistoryOptions, repositoryError,
-  SETTLEMENT_STATE_WRITE_COLUMNS, settlementStateFromRow, settlementStateValues,
+  SETTLEMENT_STATE_WRITE_COLUMNS, settlementStateFromRow, settlementStateValues, keyIssueDetail, regroupInTransaction,
 } from "../reconciliation-repository.js";
 import { BILLING_CAPABILITY_IDENTITY_SCHEME, LEGACY_BILLING_CAPABILITY_IDENTITY_SCHEME } from "../../lib/billing-capability-storage.js";
 
-const JSON_COLUMNS = new Set(["source_binding", "source", "capability", "detail", "last_detail"]);
+const JSON_COLUMNS = new Set(["source_binding", "source", "capability", "detail", "last_detail", "key_name_history", "key_issue_detail"]);
 
 const TABLE_NAMES = {
   rules: "reconciliation_rules",
@@ -219,7 +219,7 @@ export class MemoryReconciliationRepository {
     return row ? { ruleId: row.id, tokenName: row.token_name, fixedGroup: row.fixed_group } : null;
   }
 
-  async createRule(input, { guard = null } = {}) {
+  async createRule(input, { guard = null, rotationStartMs = null } = {}) {
     const requested = input;
     const id = uid("rr");
     const tokenKey = activeTokenKey(input);
@@ -235,6 +235,7 @@ export class MemoryReconciliationRepository {
         enabled: input.enabled === false ? 0 : 1, active_token_key: tokenKey ?? null, archived_at: null, archived_at_ms: null,
         billing_policy: input.billingPolicy || "legacy-v3", scope_version: bigint(input.scopeVersion || 1),
         billing_effective_from_ms: bigint(input.billingEffectiveFrom), cost_coverage: input.costCoverage || "unknown",
+        rotation_start_ms: rotationStartMs, history_from_ms: rotationStartMs,
         provider: input.provider || null, canonical_key: input.canonicalKey || null,
         source_binding: JSON.stringify(serializeRuleSourceBinding(input)), created_at: createdAt, updated_at: createdAt,
       });
@@ -242,7 +243,7 @@ export class MemoryReconciliationRepository {
       this.#insert(tx, "segments", {
         id: uid("rs"), rule_id: id, group_name: input.fixedGroup ?? null, group_ratio: bigint(input.initialRatio),
         ratio_observed_at_ms: input.initialRatio == null ? null : Date.now(), ratio_source: input.initialRatio == null ? null : "group_catalog",
-        effective_from_ms: Number(input.initialEffectiveFromMs ?? (isScopedBillingPolicy(input.billingPolicy) ? 0 : Date.now())),
+        effective_from_ms: Number(rotationStartMs ?? input.initialEffectiveFromMs ?? (isScopedBillingPolicy(input.billingPolicy) ? 0 : Date.now())),
         effective_to_ms: null, detected_at_ms: Date.now(), timing_source: "operator_confirmed", created_at: createdAt, updated_at: createdAt,
       });
       this.#refreshSegmentKeys(tx, id);
@@ -289,7 +290,7 @@ export class MemoryReconciliationRepository {
     await this.#transaction("extendHistory", async (tx) => {
       await this.#lock(tx, `rule:${id}`);
       const entry = this.#ruleEntry(tx, id);
-      if (entry && entry.row.enabled && entry.row.archived_at == null) {
+      if (entry && entry.row.enabled && entry.row.archived_at == null && entry.row.rotation_start_ms == null) {
         this.#update(tx, "rules", [entry], { history_from_ms: Math.min(Number(entry.row.history_from_ms ?? fromMs), fromMs) });
       }
     });
@@ -298,6 +299,24 @@ export class MemoryReconciliationRepository {
 
   async appendChannels(id, channels, confirmation = {}, { guard = null } = {}) {
     return this.updateRule(id, { channels, ...confirmation }, { append: true, guard });
+  }
+
+  async recordKeyVerification(rule, keyVerification) {
+    const row = this.tables.rules.find(row => row.id === rule.id && row.archived_at == null);
+    if (row) row.source_binding = JSON.stringify(serializeRuleSourceBinding({ ...rule, keyVerification }));
+  }
+
+  async regroupRules(previous, groups, options = {}) {
+    const working = new MemoryReconciliationRepository({ ...structuredClone(this.tables), now: this.now });
+    const saved = await regroupInTransaction(working, previous, groups, options);
+    await this.hooks.beforeCommit?.({ name: "regroupRules" });
+    for (const [name, rows] of Object.entries(working.tables)) {
+      const primary = SCHEMA[name].keys.PRIMARY;
+      const key = row => primary.map(column => String(row[column])).join("|");
+      const old = new Map(this.tables[name].map(row => [key(row), row]));
+      this.tables[name].splice(0, this.tables[name].length, ...rows.map(row => old.has(key(row)) ? Object.assign(old.get(key(row)), row) : row));
+    }
+    return saved;
   }
 
   async anchorRuleIdentity(id, { provider, canonicalKey, ownSource }, { expectedScopeFingerprint, allowInitialAnchoring = false } = {}) {
@@ -373,119 +392,16 @@ export class MemoryReconciliationRepository {
     }
   }
 
-  async backfillMissingSegmentRatios(ruleId, groups, observedAt = Date.now(), segments = null) {
-    const knownRatios = new Map(Object.entries(groups || {}).flatMap(([name, group]) => {
-      const ratio = Number(group?.ratio);
-      return group?.ratio != null && Number.isFinite(ratio) ? [[name, ratio]] : [];
-    }));
-    const existing = segments || await this.listSegments(ruleId);
-    if (!existing.some((segment) => segment.ratio == null && knownRatios.has(segment.group))) return 0;
-    return this.#transaction("backfillMissingSegmentRatios", async (tx) => {
+  async observeKeyName(ruleId, { canonicalKey, tokenId, previousName, tokenName, keyNameHistory }) {
+    return this.#transaction("observeKeyName", async (tx) => {
       await this.#lock(tx, `rule:${ruleId}`);
-      let updated = 0;
-      for (const { row } of this.#segmentsOf(tx, ruleId)) {
-        const ratio = knownRatios.get(row.group_name);
-        if (row.group_ratio != null || ratio == null || !Number.isFinite(ratio)) continue;
-        updated += this.#backfillRatio(tx, ruleId, row.id, ratio, observedAt);
-      }
-      return updated;
+      const entry = this.#ruleEntry(tx, ruleId);
+      const row = entry?.row;
+      if (!row || row.archived_at || !canonicalKey || row.canonical_key !== canonicalKey || Number(row.token_id) !== Number(tokenId)
+        || row.token_name !== previousName) return false;
+      this.#update(tx, "rules", [entry], { token_name: tokenName, key_name_history: keyNameHistory });
+      return true;
     });
-  }
-
-  async observeSource(ruleId, { groups, group, ratio, tokenName, detectedAt = Date.now() }) {
-    const knownRatios = new Map(Object.entries(groups || {}).flatMap(([name, item]) => {
-      const value = Number(item?.ratio);
-      return item?.ratio != null && Number.isFinite(value) ? [[name, value]] : [];
-    }));
-    const outcome = await this.#transaction("observeSource", async (tx) => {
-      await this.#lock(tx, `rule:${ruleId}`);
-      const rule = this.#ruleEntry(tx, ruleId);
-      if (!rule) throw repositoryError("RULE_NOT_FOUND");
-      const rows = this.#segmentsOf(tx, ruleId).map(({ row }) => ({ ...row }));
-      let ratioBackfilled = false;
-      for (const row of rows) {
-        const knownRatio = knownRatios.get(row.group_name);
-        if (row.group_ratio != null || knownRatio == null) continue;
-        const affected = this.#backfillRatio(tx, ruleId, row.id, knownRatio, detectedAt);
-        ratioBackfilled ||= affected > 0;
-        if (affected) row.group_ratio = knownRatio;
-      }
-      const current = rows.find((row) => row.effective_to_ms == null);
-      if (!current) throw repositoryError("CURRENT_SEGMENT_MISSING");
-      const currentRatio = current.group_ratio == null ? null : Number(current.group_ratio);
-      const nextRatio = ratio == null ? null : Number(ratio);
-      const sameGroup = current.group_name === group;
-      const observedCurrentRatio = knownRatios.get(current.group_name) ?? null;
-      const ratioToBackfill = sameGroup ? nextRatio : observedCurrentRatio;
-      if (currentRatio == null && ratioToBackfill != null) {
-        const affected = this.#backfillRatio(tx, ruleId, current.id, ratioToBackfill, detectedAt);
-        ratioBackfilled ||= affected > 0;
-        if (affected) current.group_ratio = ratioToBackfill;
-      }
-      const ratioChanged = sameGroup && currentRatio != null && nextRatio != null && currentRatio !== nextRatio;
-      const transitioned = !sameGroup || ratioChanged;
-      if (transitioned) {
-        this.#splitSegment(tx, ruleId, current, { group, ratio, nextRatio, detectedAt });
-        this.#update(tx, "rules", [this.#ruleEntry(tx, ruleId)].filter(Boolean), { token_name: tokenName ?? null, fixed_group: group ?? null });
-      }
-      return { transitioned, ratioBackfilled };
-    });
-    const segments = await this.listSegments(ruleId);
-    return { ...outcome, segments, currentSegment: segments[segments.length - 1] || null };
-  }
-
-  async reconcileCurrentSegment(ruleId, { group, ratio, currentSegmentRatio = null, detectedAt = Date.now() }) {
-    const outcome = await this.#transaction("reconcileCurrentSegment", async (tx) => {
-      await this.#lock(tx, `rule:${ruleId}`);
-      const current = this.#segmentsOf(tx, ruleId).map(({ row }) => ({ ...row })).find((row) => row.effective_to_ms == null);
-      if (!current) throw repositoryError("CURRENT_SEGMENT_MISSING");
-      const currentRatio = current.group_ratio == null ? null : Number(current.group_ratio);
-      const nextRatio = ratio == null ? null : Number(ratio);
-      const sameGroup = current.group_name === group;
-      const observedCurrentSegmentRatio = currentSegmentRatio == null ? null : Number(currentSegmentRatio);
-      const ratioToBackfill = sameGroup ? nextRatio : observedCurrentSegmentRatio;
-      const ratioBackfilled = currentRatio == null && ratioToBackfill != null;
-      const ratioChanged = sameGroup && currentRatio != null && nextRatio != null && currentRatio !== nextRatio;
-      if (ratioBackfilled) {
-        this.#backfillRatio(tx, ruleId, current.id, ratioToBackfill, detectedAt);
-        current.group_ratio = ratioToBackfill;
-      }
-      if (!sameGroup || ratioChanged) this.#splitSegment(tx, ruleId, current, { group, ratio, nextRatio, detectedAt });
-      return { transitioned: !sameGroup || ratioChanged, ratioBackfilled };
-    });
-    const segments = await this.listSegments(ruleId);
-    return { ...outcome, segments, currentSegment: segments[segments.length - 1] || null };
-  }
-
-  async transitionSegment(ruleId, input) {
-    return (await this.reconcileCurrentSegment(ruleId, input)).segments;
-  }
-
-  // 同 MySQL 版：改分段和给 [旧时间, 新时间) 落到的每个已结束的业务日写重结请求在同一个事务里
-  async correctTransition(ruleId, segmentId, effectiveAt, { now = Date.now(), onPlan = null } = {}) {
-    const at = Number(effectiveAt);
-    await this.#transaction("correctTransition", async (tx) => {
-      await this.#lock(tx, `rule:${ruleId}`);
-      const ruleRow = this.#rows("rules", tx).find(({ row }) => sameText(row.id, ruleId))?.row;
-      if (!ruleRow || ruleRow.archived_at != null) throw repositoryError("RULE_NOT_FOUND");
-      const entries = this.#segmentsOf(tx, ruleId);
-      const index = entries.findIndex(({ row }) => row.id === segmentId);
-      if (index <= 0) throw repositoryError("RESOURCE_CHANGED");
-      const previous = entries[index - 1], next = entries[index + 1];
-      if (Number.isSafeInteger(at) && at > now) throw repositoryError("TRANSITION_TIME_IN_FUTURE");
-      if (!Number.isSafeInteger(at) || at <= Number(previous.row.effective_from_ms) || (next && at >= Number(next.row.effective_from_ms))) {
-        throw repositoryError("TRANSITION_TIME_OUT_OF_RANGE");
-      }
-      const oldAt = Number(entries[index].row.effective_from_ms);
-      this.#update(tx, "segments", [previous], { effective_to_ms: at });
-      this.#update(tx, "segments", [entries[index]], { effective_from_ms: at, timing_source: "operator_confirmed" });
-      const plan = resettleRequestPlan(ruleFromRow(ruleRow), oldAt, at, now);
-      onPlan?.(plan);
-      await this.hooks.beforeRequestWrite?.(plan);
-      this.#requestResettle(tx, ruleId, plan.recent, { reason: RESETTLE_REASON_TRANSITION, now });
-      this.#requestResettle(tx, ruleId, plan.tooOld, { reason: RESETTLE_REASON_TRANSITION, now, manualReason: "RESETTLE_TOO_OLD" });
-    });
-    return this.listSegments(ruleId);
   }
 
   // 同 MySQL 版的 requestResettle：请求时刻取比原来大的，重试和要人处理的记录清掉
@@ -525,7 +441,8 @@ export class MemoryReconciliationRepository {
     await this.#transaction("markKeyIssue", async (tx) => {
       const entry = this.#ruleEntry(tx, ruleId);
       if (!entry) return;
-      this.#update(tx, "rules", [entry], { key_issue_code: issue?.code ?? null, key_issue_since_ms: issue ? bigint(issue.sinceMs) : null });
+      this.#update(tx, "rules", [entry], { key_issue_code: issue?.code ?? null, key_issue_since_ms: issue ? bigint(issue.sinceMs) : null,
+        key_issue_detail: keyIssueDetail(issue) });
     });
   }
 
@@ -539,95 +456,7 @@ export class MemoryReconciliationRepository {
   }
 
   // 对应 MySQL 版 changeRuleKey
-  async changeRuleKey(ruleId, plan, { detectedAt = Date.now(), extra = null, reopen = false } = {}) {
-    try {
-      await this.#transaction("changeRuleKey", async (tx) => {
-        await this.#lock(tx, `rule:${ruleId}`);
-        const entry = this.#ruleEntry(tx, ruleId, { archived: reopen });
-        if (!entry || (reopen && entry.row.archived_at == null)) throw repositoryError("RULE_NOT_FOUND");
-        const current = this.#segmentsOf(tx, ruleId).map(({ row }) => row).find((row) => row.effective_to_ms == null);
-        if (!current) throw repositoryError("CURRENT_SEGMENT_MISSING");
-        if (keyChangeIsStale(plan, entry.row, current)) throw Object.assign(new Error("stale key change"), { stalePlan: true });
-        const newGroup = plan.group ?? current.group_name, newRatio = plan.ratio !== undefined ? plan.ratio : current.group_ratio;
-        const cut = plan.group !== undefined && (plan.group !== current.group_name || (newRatio ?? null) !== (current.group_ratio == null ? null : Number(current.group_ratio)));
-        if (cut) {
-          this.#update(tx, "segments", this.#rows("segments", tx).filter(({ row }) => sameText(row.id, current.id)), { effective_to_ms: bigint(plan.windowStart) });
-          const open = (effectiveFrom, effectiveTo, useNew, timingSource) => {
-            const createdAt = this.#timestamp();
-            this.#insert(tx, "segments", { id: uid("rs"), rule_id: ruleId, group_name: useNew ? newGroup : current.group_name, group_ratio: useNew ? (newRatio ?? null) : current.group_ratio,
-              ratio_observed_at_ms: useNew ? (newRatio == null ? null : bigint(detectedAt)) : current.ratio_observed_at_ms, ratio_source: useNew ? (newRatio == null ? null : "group_catalog") : current.ratio_source,
-              effective_from_ms: bigint(effectiveFrom), effective_to_ms: effectiveTo == null ? null : bigint(effectiveTo), detected_at_ms: bigint(detectedAt), timing_source: timingSource, created_at: createdAt, updated_at: createdAt });
-          };
-          open(plan.windowStart, plan.windowEnd, false, "key_change_window");
-          open(plan.windowEnd, null, true, "key_change");
-        }
-        const ruleActiveKey = plan.canonicalKey ?? `${plan.after.upstreamStationId}:${plan.after.tokenId}`;
-        this.#update(tx, "rules", [this.#ruleEntry(tx, ruleId, { archived: reopen })], { active_token_key: null });
-        this.#update(tx, "rules", [this.#ruleEntry(tx, ruleId, { archived: reopen })], { token_id: bigint(plan.after.tokenId), token_name: plan.after.tokenName ?? entry.row.token_name, active_token_key: ruleActiveKey,
-          ...(plan.canonicalKey !== undefined ? { canonical_key: plan.canonicalKey } : {}), ...(plan.group !== undefined ? { fixed_group: plan.group } : {}) });
-        if (reopen) {
-          this.#update(tx, "rules", [this.#ruleEntry(tx, ruleId, { archived: true })], { enabled: 1, archived_at: null, archived_at_ms: null });
-          const channels = this.#rows("channels", tx).filter(({ row }) => sameText(row.rule_id, ruleId));
-          for (const channel of channels) this.#update(tx, "channels", [channel], { active_channel_key: activeChannelKey({ enabled: true, ownStationId: entry.row.own_station_id }, channel.row.channel_id) ?? null });
-          const ids = new Set(channels.map(({ row }) => Number(row.channel_id)));
-          this.#delete(tx, "optouts", this.#rows("optouts", tx).filter(({ row }) => sameText(row.own_station_id, entry.row.own_station_id) && ids.has(Number(row.channel_id))));
-        }
-        this.#refreshSegmentKeys(tx, ruleId);
-        if (extra) this.#applyKeyChangeExtra(tx, ruleId, extra);
-      });
-    } catch (err) {
-      if (err?.code === "ER_DUP_ENTRY") return { conflict: true, stale: false };
-      if (err?.stalePlan) return { conflict: false, stale: true };
-      throw err;
-    }
-    return { conflict: false, stale: false };
-  }
 
-  // 对应 MySQL 版 #applyKeyChangeExtra：换 Key 的这一批写操作和换 Key 同一个事务
-  #applyKeyChangeExtra(tx, ruleId, extra) {
-    const now = extra.now ?? Date.now();
-    const valid = (rows) => (rows || []).filter((row) => row?.billDate && row.upstreamStationId != null && Number.isSafeInteger(Number(row.tokenId)));
-    const insert = (row) => this.#insert(tx, "dayKeys", { rule_id: ruleId, bill_date: row.billDate, upstream_station_id: row.upstreamStationId, token_id: bigint(row.tokenId), token_name: row.tokenName ?? null, yielded: row.yielded ? 1 : 0 });
-    const has = (row) => this.#rows("dayKeys", tx).some(({ row: item }) => item.rule_id === ruleId && item.bill_date === row.billDate && item.upstream_station_id === row.upstreamStationId && Number(item.token_id) === Number(row.tokenId));
-    for (const row of valid(extra.fillDayKeys)) if (!has(row)) insert(row);
-    const dates = new Set((extra.replaceDayKeys?.dates || []).filter(Boolean));
-    if (dates.size) {
-      this.#delete(tx, "dayKeys", this.#rows("dayKeys", tx).filter(({ row }) => row.rule_id === ruleId && dates.has(row.bill_date)));
-      for (const row of valid(extra.replaceDayKeys.rows).filter((item) => dates.has(item.billDate))) insert(row);
-    }
-    if (extra.resettleDates?.length) this.#requestResettle(tx, ruleId, extra.resettleDates, { reason: RESETTLE_REASON_TRANSITION, now });
-    for (const item of extra.recheckStates || []) this.#recordState(tx, ruleId, item.billDate, item.state, now, null);
-  }
-
-  // 对应 MySQL 版 recordDayKeys / listDayKeys
-  async recordDayKeys(ruleId, rows) {
-    const list = (rows || []).filter((row) => row?.billDate && row.upstreamStationId != null && Number.isSafeInteger(Number(row.tokenId)));
-    return this.#transaction("recordDayKeys", async (tx) => {
-      let added = 0;
-      for (const row of list) {
-        if (this.#rows("dayKeys", tx).some(({ row: item }) => item.rule_id === ruleId && item.bill_date === row.billDate && item.upstream_station_id === row.upstreamStationId && Number(item.token_id) === Number(row.tokenId))) continue;
-        this.#insert(tx, "dayKeys", { rule_id: ruleId, bill_date: row.billDate, upstream_station_id: row.upstreamStationId, token_id: bigint(row.tokenId), token_name: row.tokenName ?? null, yielded: 0 });
-        added += 1;
-      }
-      return added;
-    });
-  }
-
-  // 对应 MySQL 版 replaceDayKeys：这几天原来记的 Key 删掉，换成 rows 里的
-  async replaceDayKeys(ruleId, billDates, rows) {
-    const dates = new Set((billDates || []).filter(Boolean));
-    if (!dates.size) return 0;
-    return this.#transaction("replaceDayKeys", async (tx) => {
-      this.#delete(tx, "dayKeys", this.#rows("dayKeys", tx).filter(({ row }) => row.rule_id === ruleId && dates.has(row.bill_date)));
-      let added = 0;
-      for (const row of rows || []) {
-        if (!dates.has(row?.billDate) || row.upstreamStationId == null || !Number.isSafeInteger(Number(row.tokenId))) continue;
-        this.#insert(tx, "dayKeys", { rule_id: ruleId, bill_date: row.billDate, upstream_station_id: row.upstreamStationId, token_id: bigint(row.tokenId), token_name: row.tokenName ?? null, yielded: row.yielded ? 1 : 0 });
-        added += 1;
-      }
-      return added;
-    });
-  }
 
   async listDayKeys(ruleIds, fromDate, toDate) {
     const ids = new Set((ruleIds || []).map(String));
@@ -665,11 +494,23 @@ export class MemoryReconciliationRepository {
     });
   }
 
-  async archiveRule(id, { now = this.now(), optout = false } = {}) {
+  async closeStoppedRotation(id, endMs) {
+    return this.#transaction("closeStoppedRotation", async (tx) => {
+      await this.#lock(tx, `rule:${id}`);
+      const entry = this.#ruleEntry(tx, id, { archived: true });
+      if (!entry?.row.archived_at || entry.row.rotation_start_ms == null || entry.row.rotation_end_ms != null) return false;
+      this.#update(tx, "rules", [entry], { rotation_end_ms: endMs });
+      return true;
+    });
+  }
+
+  async archiveRule(id, { now = this.now(), optout = false, rotationEndMs = null, clearKeyIssue = false } = {}) {
     return this.#transaction("archiveRule", async (tx) => {
       await this.#lock(tx, `rule:${id}`);
       const entry = this.#ruleEntry(tx, id);
-      const affected = entry ? this.#update(tx, "rules", [entry], { enabled: 0, active_token_key: null, archived_at: this.#timestamp(), archived_at_ms: bigint(now) }) : 0;
+      const affected = entry ? this.#update(tx, "rules", [entry], { enabled: 0, active_token_key: null, archived_at: this.#timestamp(), archived_at_ms: bigint(now),
+        ...(rotationEndMs == null ? {} : { rotation_end_ms: rotationEndMs }),
+        ...(clearKeyIssue ? { key_issue_code: null, key_issue_since_ms: null, key_issue_detail: null } : {}) }) : 0;
       if (affected) {
         this.#update(tx, "channels", this.#rows("channels", tx).filter(({ row }) => sameText(row.rule_id, id)), { active_channel_key: null });
         this.#refreshSegmentKeys(tx, id);
@@ -685,26 +526,7 @@ export class MemoryReconciliationRepository {
   }
 
   // 重新打开最近解绑的绑定（同 MySQL 版）：Key、渠道被别的在算的绑定占了就整体不改，返回 { conflict: true }
-  async reopenRule(id) {
-    try {
-      await this.#transaction("reopenRule", async (tx) => {
-        await this.#lock(tx, `rule:${id}`);
-        const entry = this.#ruleEntry(tx, id, { archived: true });
-        if (!entry || entry.row.archived_at == null) throw repositoryError("RULE_NOT_FOUND");
-        const row = entry.row, channels = this.#rows("channels", tx).filter(({ row: channel }) => sameText(channel.rule_id, id));
-        const input = { enabled: true, canonicalKey: row.canonical_key, upstreamStationId: row.upstream_station_id, tokenId: row.token_id, ownStationId: row.own_station_id };
-        this.#update(tx, "rules", [entry], { enabled: 1, active_token_key: activeTokenKey(input) ?? null, archived_at: null, archived_at_ms: null });
-        for (const channel of channels) this.#update(tx, "channels", [channel], { active_channel_key: activeChannelKey(input, channel.row.channel_id) ?? null });
-        this.#refreshSegmentKeys(tx, id);
-        const ids = new Set(channels.map(({ row: channel }) => Number(channel.channel_id)));
-        this.#delete(tx, "optouts", this.#rows("optouts", tx).filter(({ row: item }) => sameText(item.own_station_id, row.own_station_id) && ids.has(Number(item.channel_id))));
-      });
-    } catch (err) {
-      if (err?.code === "ER_DUP_ENTRY") return { conflict: true };
-      throw err;
-    }
-    return { conflict: false, rule: await this.getRule(id) };
-  }
+
 
   async saveSnapshot(snapshot) {
     return this.#saveSnapshot(snapshot, null);
@@ -841,12 +663,12 @@ export class MemoryReconciliationRepository {
 
   // ---- 结账状态（计划 C2a），和 MySQL 仓库同一套语义 ----
 
-  async listSettlementStates(ruleIds, { billDates = null } = {}) {
+  async listSettlementStates(ruleIds, { billDates = null, fromDate = null, toDate = null } = {}) {
     if (!ruleIds?.length || (billDates && !billDates.length)) return [];
     this.log.settlementReads = (this.log.settlementReads || 0) + 1;
     await this.#read("listSettlementStates", [ruleIds]);
     const wanted = new Set(ruleIds.map(String));
-    return this.#rows("settlementState").map(({ row }) => row).filter((row) => wanted.has(String(row.rule_id)) && (!billDates || billDates.includes(row.bill_date))).map((row) => settlementStateFromRow(fresh(row)));
+    return this.#rows("settlementState").map(({ row }) => row).filter((row) => wanted.has(String(row.rule_id)) && (!fromDate || row.bill_date >= fromDate && row.bill_date <= toDate) && (!billDates || billDates.includes(row.bill_date))).map((row) => settlementStateFromRow(fresh(row)));
   }
 
   // MySQL 那边必须带 rule_id IN 走主键前缀；这里记下收到的条件，契约测试钉住
@@ -856,7 +678,11 @@ export class MemoryReconciliationRepository {
     await this.#read("listLedgerDays", [ruleIds, sinceDate]);
     const wanted = new Set(ruleIds.map(String)), days = new Map();
     for (const { row } of this.#rows("ledger")) {
-      if (wanted.has(String(row.rule_id)) && row.bill_date >= sinceDate) days.set(`${row.rule_id}|${row.bill_date}`, { ruleId: row.rule_id, billDate: row.bill_date });
+      const key = `${row.rule_id}|${row.bill_date}`;
+      if (!wanted.has(String(row.rule_id)) || row.bill_date < sinceDate || days.has(key)) continue;
+      const latest = this.#ledgerOf(null, row.rule_id, row.bill_date)[0];
+      const basis = ledgerEntryFromRow(ledgerRead(latest)).accountingBasis;
+      days.set(key, { ruleId: row.rule_id, billDate: row.bill_date, ...(basis == null ? {} : { accountingBasis: basis }) });
     }
     return [...days.values()];
   }
@@ -955,6 +781,15 @@ export class MemoryReconciliationRepository {
     await this.#read("earliestLedgerDate", []);
     const dates = this.#plain("ledger").map((row) => row.bill_date).sort(compare);
     return dates[0] ?? null;
+  }
+
+  async listDayPurchaseEvidence(ruleIds, window) {
+    const ids = new Set(ruleIds);
+    return this.#plain("ledger").filter((row) => ids.has(String(row.rule_id)) && row.bill_date === billDayOf(window)
+      && Number(row.window_start_ms) === window.startMs && Number(row.window_end_ms) === window.endMs)
+      .sort((a, b) => compare(b.settled_at, a.settled_at) || Number(b.revision) - Number(a.revision) || compareText(a.rule_id, b.rule_id))
+      .map((row) => ledgerPurchaseEvidence(ledgerEntryFromRow(ledgerRead(row))))
+      .filter((evidence) => evidence.revision === 1 || evidence.purchaseStationId != null);
   }
 
   async listLedgerDayFacts(ruleIds, fromDate, toDate) {

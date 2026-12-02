@@ -329,13 +329,13 @@ test("合并重复上游（换过 Key 以后）：所有指着被合掉那个上
   t.after(() => pool.end());
   const { ids, rt } = await seedFixture(pool);
   const reconciliation = new ReconciliationRepository(pool);
-  // r_b（上游 b）换过一次 Key：5 → 55，新 Key 的分组、倍率不一样，开出 [a,b) 过渡段和新段
-  const oldRef = { upstreamStationId: ids.b, tokenId: 5, tokenName: "Key 5" }, newRef = { upstreamStationId: ids.b, tokenId: 55, tokenName: "Key 55" };
-  const windowStart = Date.now() - 3600000, windowEnd = windowStart + 120000;
-  assert.deepEqual(await reconciliation.changeRuleKey("r_b", { before: oldRef, after: newRef, group: "换 Key 后的分组", ratio: 2, windowStart, windowEnd }), { conflict: false, stale: false });
+  // 更正当前 Key，不再制造操作时刻分段；既有段仍作为审计数据随上游合并。
+  const current = await reconciliation.getRule("r_b");
+  const segmentCount = (await reconciliation.listSegments("r_b")).length;
+  await reconciliation.regroupRules([current], [{ ...current, tokenId: 55, tokenName: "Key 55", fixedGroup: "换 Key 后的分组", canonicalKey: `${ids.b}:55` }]);
   const keysOf = async (ruleId) => (await reconciliation.listSegments(ruleId)).map((segment) => segment.keys.map((key) => [key.upstreamStationId, key.tokenId, key.matchSource, key.active]));
   const beforeKeys = await keysOf("r_b");
-  assert.equal(beforeKeys.length, 3, "旧段、过渡段、新段");
+  assert.equal(beforeKeys.length, segmentCount, "更正当前 Key 不切操作时段");
   const before = await dumpAll(pool);
 
   await applyUpstreamMerge(rt, { retainedId: ids.a, mergedIds: [ids.b, ids.c] });

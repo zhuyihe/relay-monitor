@@ -24,6 +24,7 @@ function makeSite(t, users, { rules = {}, settings = {}, channels = [{ id: "c1",
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = new URL(String(input));
     if (url.host !== "own.test") return { status: 404, text: async () => "{}" };
+    if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: QUOTA_PER_UNIT } });
     site.requests.push(`${url.pathname}${url.pathname === "/api/data/users" ? `?${Number(url.searchParams.get("end_timestamp")) - Number(url.searchParams.get("start_timestamp")) > 4 * 3600 ? "day" : "recent"}` : ""}`);
     if (site.gate) await site.gate;
     if (site.hard) return { status: 500, text: async () => "{}" };
@@ -36,6 +37,7 @@ function makeSite(t, users, { rules = {}, settings = {}, channels = [{ id: "c1",
     if (url.pathname === "/api/data/users") {
       const start = Number(url.searchParams.get("start_timestamp")), end = Number(url.searchParams.get("end_timestamp"));
       const isDay = end - start > 4 * 3600;
+      if (site.invalidUsage) return reply({ items: [] });
       if (site.soft || site.softUsage || (isDay && site.softBackfill)) return soft;
       const rows = [];
       for (const user of site.users) {
@@ -972,4 +974,63 @@ test("流失页：用户数据超过 30 分钟没读到时，今天明显少了�
   const back = await churnPage(f);
   assert.equal(back.ready.today, true);
   assert.equal(back.list.rows.find((row) => row.username === "drop")?.status, "todayLow");
+});
+
+test("停机跨两个业务日：手动刷新只更新今天，坏响应不越过缺口；重启后补齐每个小时且重复采集不叠加", async (t) => {
+  const f = makeSite(t, [{ id: 1, username: "before", balance: 5000, burn: 1 }]);
+  await f.stepsTo(6);
+  const watermark = (await f.store.getProgress(own.id)).usageSyncedMs;
+  f.clock.now += 48 * H;
+  const live = await f.ops.refreshLive();
+  assert.equal(live.errors.length, 0);
+  assert.equal((await f.store.getProgress(own.id)).usageSyncedMs, watermark);
+  f.site.invalidUsage = true;
+  const failed = await f.step();
+  assert.ok(failed.errors.includes("usage:UPSTREAM_RESPONSE_INVALID"));
+  assert.equal((await f.store.getProgress(own.id)).usageSyncedMs, watermark);
+  assert.equal(f.ops.getView().backfill.core, false);
+  f.site.invalidUsage = false;
+  f.ops = f.newOps();
+  await f.step();
+  assert.equal((await f.store.getProgress(own.id)).usageSyncedMs, f.clock.now);
+  const first = Math.floor(watermark / H) * H;
+  const end = first + 48 * H;
+  const rows = () => f.store.listUserUsageHours(own.id, "before", first, end);
+  const expected = Array.from({ length: 48 }, (_, i) => ({ hourMs: first + i * H, quota: QUOTA_PER_UNIT }));
+  assert.deepEqual(await rows(), expected);
+  await f.step();
+  assert.deepEqual(await rows(), expected);
+});
+
+test("确认没有用量的合法空数组可以推进历史进度", async (t) => {
+  const f = makeSite(t, [{ id: 1, username: "idle", balance: 10, burn: 0 }]);
+  const result = await f.step();
+  assert.deepEqual(result.errors, []);
+  assert.equal((await f.store.getProgress(own.id)).usageSyncedMs, f.clock.now);
+});
+
+test("停机一周后按每轮三段追赶，进程重启从已提交的日期继续", async (t) => {
+  const f = makeSite(t, [{ id: 1, username: "active", balance: 5000, burn: 1 }]);
+  await f.stepsTo(6);
+  const previous = (await f.store.getProgress(own.id)).usageSyncedMs;
+  f.clock.now += 7 * 24 * H;
+  let start = f.count("/api/data/users");
+  await f.step();
+  const partial = (await f.store.getProgress(own.id)).usageSyncedMs;
+  assert.ok(previous < partial && partial < f.clock.now);
+  assert.equal(f.count("/api/data/users") - start, 3);
+  assert.equal(f.ops.getView().backfill.core, false);
+  assert.equal((await usersPage(f.rt, f.ops, f.store, { now: f.clock.now })).statsSyncedMs, partial);
+  f.ops = f.newOps();
+  start = f.count("/api/data/users");
+  await f.step();
+  assert.equal(f.count("/api/data/users") - start, 3);
+  const next = (await f.store.getProgress(own.id)).usageSyncedMs;
+  assert.ok(next > partial && next < f.clock.now);
+  await f.step();
+  assert.equal((await f.store.getProgress(own.id)).usageSyncedMs, f.clock.now);
+  const first = Math.floor(previous / H) * H;
+  const rows = await f.store.listUserUsageHours(own.id, "active", first, first + 7 * 24 * H);
+  assert.equal(rows.length, 7 * 24);
+  assert.ok(rows.every((row, i) => row.hourMs === first + i * H && row.quota === QUOTA_PER_UNIT));
 });

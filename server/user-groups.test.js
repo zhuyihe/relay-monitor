@@ -5,7 +5,7 @@ import { resetOwnRequestBudget } from "../lib/own-request-budget.js";
 
 const now = Date.parse("2026-11-24T08:00:00Z"), startMs = Date.parse("2026-11-23T16:00:00Z");
 const directory = [{ id: 1, username: "alice", role: 1, status: 1, quotaUsd: 88, group: "vip" }, { id: 2, username: "bob", role: 1, status: 1, quotaUsd: 9, group: "standard" }, { id: 3, username: "root", role: 100, status: 1, quotaUsd: 999 }];
-const input = (patch = {}) => ({ directory, ready: true, live: false, startMs, endMs: now, asOf: now, balanceAt: now, rate: 1, intervalMs: 60000, tz: "Asia/Shanghai", preset: "today",
+const input = (patch = {}) => ({ directory, quotaPerUnit: 500000, ready: true, live: false, startMs, endMs: now, asOf: now, balanceAt: now, rate: 1, intervalMs: 60000, tz: "Asia/Shanghai", preset: "today",
   usage: [{ key: "alice", quotaUnits: 5000000, requests: 10 }, { key: "bob", quotaUnits: 500000, requests: 1 }, { key: "root", quotaUnits: 50000000, requests: 100 }],
   flow: [{ user: "alice", group: "AWSB全模型-不带F-Coding", model: "model-a", channelId: 1, quotaUnits: 2000000, requests: 4 }, { user: "alice", group: "AWSB全模型-不带F-Coding", model: "model-b", channelId: 2, quotaUnits: 1500000, requests: 3 }, { user: "alice", group: "A社官转不带F", model: "model-a", channelId: 1, quotaUnits: 1000000, requests: 2 }, { user: "bob", group: "A社官转不带F", quotaUnits: 500000, requests: 1 }], ...patch });
 
@@ -65,6 +65,12 @@ test("近7天含今天、昨天为完整自然日；自定义拒绝伪秒级历�
   for (const request of [{ preset: "bad" }, { preset: "custom", startMs, endMs: now + 1000 }, { preset: "custom", startMs: startMs + 1000, endMs: now }, { preset: "custom", startMs: startMs - 32 * 86400000, endMs: now }]) assert.throws(() => resolveUserGroupsWindow(request, now), { code: "USER_GROUPS_RANGE_INVALID" });
 });
 
+test("消费和分组使用自营站点公布的额度单位", () => {
+  const page = buildUserGroupPage(input({ quotaPerUnit: 1000000 }), { user: "1" });
+  assert.equal(page.selectedUser.total, 5);
+  assert.equal(page.selectedUser.groups.find(group => group.name === "A社官转不带F").amount, 1);
+});
+
 function runtime() {
   resetOwnRequestBudget();
   const own = { id: "own", baseUrl: "https://own.test", userId: 1, accessToken: "test", authVersion: 1 };
@@ -72,7 +78,7 @@ function runtime() {
   const calls = { live: 0, user: 0, flow: 0, ratios: 0 };
   let fail = false;
   const ops = { async refreshLive() { calls.live++; rt._userOpsToday = { stationId: "own", day: "2026-11-24", at: now, rows: [{ username: "alice", hourMs: startMs, quota: 500000, requests: 1 }] }; return {}; } };
-  const readers = { ratios: async () => { calls.ratios++; return { base: { "AWSB全模型-不带F-Coding": 3.8 }, overrides: { vip: { "AWSB全模型-不带F-Coding": 2.8 } } }; }, user: async () => { calls.user++; return [{ key: "alice", quotaUnits: 1000000, requests: 2 }]; }, flow: async () => { calls.flow++; if (fail) throw Object.assign(new Error("private provider text"), { code: "UPSTREAM_REQUEST_FAILED" }); return [{ user: "alice", group: "AWSB全模型-不带F-Coding", quotaUnits: 500000, requests: 1 }]; } };
+  const readers = { unit: async () => 500000, ratios: async () => { calls.ratios++; return { base: { "AWSB全模型-不带F-Coding": 3.8 }, overrides: { vip: { "AWSB全模型-不带F-Coding": 2.8 } } }; }, user: async () => { calls.user++; return [{ key: "alice", quotaUnits: 1000000, requests: 2 }]; }, flow: async () => { calls.flow++; if (fail) throw Object.assign(new Error("private provider text"), { code: "UPSTREAM_REQUEST_FAILED" }); return [{ user: "alice", group: "AWSB全模型-不带F-Coding", quotaUnits: 500000, requests: 1 }]; } };
   const page = { rate: 1, paused: false, users: [], balanceSyncedMs: now };
   const read = (input = {}, patch = {}) => userGroupsPage(rt, { own, page, directory: rt._userOpsDirectory, ops, readers, now, input, ...patch });
   return { rt, own, page, calls, read, setFail: value => { fail = value; } };
@@ -92,6 +98,7 @@ test("同一今天窗口所有筛选和并发请求共用一轮读取，余额�
 test("倍率读取失败不影响消费与余额，不把旧倍率冒充为当前设置", async () => {
   const f = runtime(); const before = await f.read();
   const failed = await f.read({}, { refresh: true, readers: {
+    unit: async () => 500000,
     user: async () => [], flow: async () => [{ user: "alice", group: "AWSB全模型-不带F-Coding", quotaUnits: 500000, requests: 1 }],
     ratios: async () => { throw new Error("private setting"); },
   } });

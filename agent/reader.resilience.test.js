@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
@@ -122,7 +123,7 @@ test("SIGTERM：有只发了半截请求头的连接时，进程也在几秒内�
   await db.reset();
   await db.seed([{ id: 1, key: `sk-${"a".repeat(30)}` }]);
   const port = await freePort();
-  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", new URL("./server.js", import.meta.url).pathname],
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", fileURLToPath(new URL("./server.js", import.meta.url))],
     { env: { PATH: process.env.PATH, RELAY_KEY_AGENT_SECRET: "sigterm-Zq3v9LmX2rT7wYk1NcB8dHfJ5sGaP4uE", PORT: String(port), HOST: "127.0.0.1", ...db.env }, stdio: "ignore" });
   for (let i = 0; i < 100; i += 1) {
     const up = await new Promise((resolve) => { const s = net.connect(port, "127.0.0.1", () => { s.destroy(); resolve(true); }); s.on("error", () => resolve(false)); });
@@ -146,7 +147,7 @@ test("--dry-run（真进程）：读一次、打印渠道数和耗时、不起�
   t.after(() => db.close());
   await db.reset();
   await db.seed([{ id: 1, key: `sk-${"a".repeat(30)}KEYBODYSECRET` }, { id: 2, key: `sk-${"b".repeat(30)}` }]);
-  const agent = new URL("./server.js", import.meta.url).pathname;
+  const agent = fileURLToPath(new URL("./server.js", import.meta.url));
   const run = async (env, args = ["--dry-run"]) => {
     const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", agent, ...args],
       { env: { PATH: process.env.PATH, RELAY_KEY_AGENT_SECRET: "dryRun-Kd83LmQwRtYx9zPa5vBn7cJf4hGs2", PORT: "1", ...env }, stdio: ["ignore", "pipe", "pipe"] });

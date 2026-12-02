@@ -89,10 +89,12 @@ export const COPY = Object.freeze({
     // 原因码 → 字（§5.7；码见 lib/expected-cost-day.js 顶部注释和 lib/profit-page.js）
     reason: Object.freeze({
       UPSTREAM_PRICE_UNSUPPORTED: "Sub2API 上游读不到价格",
+      UPSTREAM_RESPONSE_INVALID: "上游未返回有效的额度换算单位",
       MODEL_PRICE_UNREADABLE: "读不到上游的模型价格",
       CACHE_FIELDS_UNKNOWN: "自营站点的记录看不出缓存用了多少",
       KEY_SHARED: "这把 Key 别处也在用",
       GROUP_AUTO: "这把 Key 的分组会自动换",
+      GROUP_DATA_UNAVAILABLE: "这段用量的上游分组倍率读不到",
       NOT_STARTED: "还没开始算",
       // 这天在整站日志第一次开始读之前（总指挥 10-26 定第三轮：和「这个渠道还没开始算利润」不是同一回事，字也不一样）
       EXPECTED_COST_NOT_RECORDED: "这天在开始算应付成本以前，没算",
@@ -197,6 +199,8 @@ export const COPY = Object.freeze({
   // 页顶的提示条、表下面那一行（设计稿 §6、用语规范 §8.1、§5.4）
   notice: Object.freeze({
     unlinked: (n: number) => `还有 ${n} 个渠道没绑定上游，没算进来。`,
+    legacyInclusion: (n: number) => `有 ${n} 天的「算进利润」设置待核`,
+    legacyAmounts: "这些日期的账单没有记录当时的上游开关。利润合计沿用当时已固定的金额。",
     notCounted: (n: number) => `有 ${n} 天还没固定，没算进来`,
     // 这种接法这一版还不算利润：只提示，没有按钮（用语规范 §5.6）；最多点三个名，再多写「等 N 个渠道」
     unsupported: (items: string[], total: number) => `这一版还不算利润的渠道：${items.join("；")}${total > items.length ? `；等 ${total} 个渠道` : ""}`,

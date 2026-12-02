@@ -75,13 +75,13 @@ export function createSnapshotSource({ reader, db, fingerprintKeyBytes, now = Da
     return current;
   };
   return {
-    async get() {
+    async get({ fresh = false } = {}) {
       if (paused) return failureSnapshot(new ReadFailure("PAUSED", "PAUSED"), now());
       const t = now();
       // 时钟往回拨时（age 为负、停到的时刻比最长还远）缓存的年龄说不清，重读一次，不让它一直当新的
       const age = current ? t - current.readAt : -1;
       if (pausedUntil - t > BREAKER_MAX_MS) pausedUntil = 0;
-      if (current && age >= 0 && age < minGapMs && failures === 0) return serve(t);
+      if (!fresh && current && age >= 0 && age < minGapMs && failures === 0) return serve(t);
       if (current && failures > 0 && t < pausedUntil) return serve(t);
       inflight ??= (async () => {
         try {

@@ -97,7 +97,7 @@ export function totalsNote(v: OwnView, here: "users" | "models"): string | undef
     (u) => u.cost,
   );
   const notes: string[] = [];
-  // 管理员 Key 转售出去的消费在概览里算收入（服务端 computeResold），只有自用部分不计入
+  // 管理员 Key 转售出去的消费在概览里算收入（来自统一核算结果），只有自用部分不计入
   const resold = Number(v.profit?.resoldCny) || 0;
   if (here === "users" && v.d.usersUnavailable) {
     // 用户列表读不到：谁是管理员标不出，合计也拆不开（§8.1）

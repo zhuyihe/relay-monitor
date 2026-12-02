@@ -11,8 +11,9 @@ import type { ProfitPageResponse, ProfitRow, WorkflowDestination } from "../../.
 import { DESTINATION_CHANGED, workflowActionMeta } from "../../../lib/workflow-actions";
 import { reconciliationAccountingStart, sameReconciliationWindow } from "../../../lib/reconciliation-contract";
 import { INCOME_UNREAD, OWN_STATION_UNSET, formatZonedTime, formatZonedWindow } from "../../../lib/format";
-import { describeError, failureSentence } from "../../../lib/error-copy";
+import { describeError, failureSentence, NO_INCLUDED_GROUPS_TEXT } from "../../../lib/error-copy";
 import { ErrorState, PanelSkeleton, RefreshFailedBanner } from "../../components/data-state";
+import { More } from "../../components/more";
 import { Sym } from "../../components/icons";
 import { useShellPage } from "../../components/shell-context";
 import { useDrawerEscape } from "../../components/drawer-escape";
@@ -64,11 +65,11 @@ export default function ReconciliationPage() {
   const asOf = data?.asOf ? Date.parse(data.asOf) : NaN;
 
   // 首屏：读链接里要处理的那条（来自提醒或上游账单），按它决定初始日期；没有就是今天
-  useEffect(() => {
+  const initialize = () => {
     const target = readWorkflowDestination(window.location.search, "reconciliation");
     const initialPreset = new URLSearchParams(window.location.search).get("preset") === "yesterday" ? "yesterday" : "today";
     setDestination(target);
-    void state.initialize((current: any): ProfitWindow => {
+    return state.initialize((current: any): ProfitWindow => {
       const rule = current?.rules?.find((item: any) => item.id === target?.ruleId);
       if (target?.error) setWorkflowError(target.error);
       else if (target && (!rule || !rule.enabled || rule.archivedAt)) setWorkflowError(REMOVED);
@@ -76,7 +77,10 @@ export default function ReconciliationPage() {
         ? { preset: "custom", startMs: target.window.startMs, endMs: target.window.endMs }
         : { preset: initialPreset };
     });
-  // 仅首屏初始化；后续查询由时间范围、刷新和定时器驱动
+  };
+  // 首次配置读取失败时，「重新读取」也重走这一入口。
+  useEffect(() => {
+    void initialize();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -121,7 +125,7 @@ export default function ReconciliationPage() {
   }
   if (!data && error) {
     return <div className="jy-page jy-profit-page">
-      <ErrorState center what={COPY.notice.readFailed} error={error} onRetry={() => void state.load(activeWindow)} retrying={querying} />
+      <ErrorState center what={COPY.notice.readFailed} error={error} onRetry={() => void (config ? state.load(activeWindow) : initialize())} retrying={querying} />
     </div>;
   }
 
@@ -172,6 +176,7 @@ export default function ReconciliationPage() {
 
     {page.rows.length ? <section className={`jy-profit-summary-block${switching ? " jy-profit-switching" : ""}`} aria-label="渠道利润汇总">
       <ProfitSummary page={page} ctx={ctx} />
+      {page.financialSummary?.incomeUnconfirmed?.errorCode === "NO_INCLUDED_GROUPS" && <p className="jy-caption">{NO_INCLUDED_GROUPS_TEXT}</p>}
       {scopeNote ? <p className="jy-profit-scope"><span>计入渠道</span>{scopeNote.text}</p> : null}
     </section> : null}
     {page.rows.length ? <div className={`jy-profit-chart-wrap${switching ? " jy-profit-switching" : ""}`}><ProfitChart page={page} ctx={ctx} compact={compact} /></div> : null}
@@ -183,6 +188,10 @@ export default function ReconciliationPage() {
       revealRuleId={destination?.ruleId}
     />
 
+    {!switching && !!page.legacyInclusionDays?.length && <More label={COPY.notice.legacyInclusion(page.legacyInclusionDays.length)}>
+      <p>{COPY.notice.legacyAmounts}</p>
+      <p className="jy-caption">{page.legacyInclusionDays.join("、")}</p>
+    </More>}
     {otherNotes.length && page.rows.length ? <p className="jy-caption jy-profit-notes">
       {otherNotes.map((note) => <span key={note.key}>{note.text}{note.link ? <> <a className="jy-link" href={note.link.href}>{note.link.text}</a></> : null}</span>)}
     </p> : null}

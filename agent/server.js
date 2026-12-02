@@ -123,7 +123,7 @@ export function createAgentServer({ config, reader, now = Date.now, log = defaul
       return sendJson(req, res, 401, { error: "unauthorized" });
     }
     if (req.method !== "GET" && req.method !== "HEAD") return sendJson(req, res, 405, { error: "method_not_allowed" });
-    const snapshot = await source.get();
+    const snapshot = await source.get({ fresh: req.headers["cache-control"] === "no-cache" });
     if (!snapshot.ok) {
       if (lastFailureLog.code !== snapshot.code || now() - lastFailureLog.at >= FAILURE_LOG_REPEAT_MS) {
         lastFailureLog = { code: snapshot.code, at: now() };

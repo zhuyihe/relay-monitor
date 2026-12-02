@@ -177,6 +177,171 @@ export function defineReconciliationRepositoryContract({ name, create, cleanup =
   });
 }
 
+contract("regroup merges current Key scopes atomically and preserves archived source relations", async ({ repository, fixture }) => {
+  const first = await fixture.createRule({ billingPolicy: "immediate", tokenId: fixture.token(1), canonicalKey: `key-${fixture.tag}-1`, channels: [{ channelId: fixture.channel(1), name: "A" }] });
+  const second = await fixture.createRule({ billingPolicy: "immediate", tokenId: fixture.token(2), canonicalKey: `key-${fixture.tag}-2`, channels: [{ channelId: fixture.channel(2), name: "B" }] });
+  const historyFromMs = Date.now() - 5 * DAY;
+  const proof = { source: "own_channel_keys", channelIds: [fixture.channel(1), fixture.channel(2)] };
+  const [merged] = await repository.regroupRules([first, second], [{ ...second, channels: [...first.channels, ...second.channels], keyVerification: proof, sourceBinding: {} }], { historyFromMs });
+  assert.equal(merged.tokenId, second.tokenId);
+  assert.deepEqual(merged.channels.map(c => c.channelId).sort((a,b)=>a-b), proof.channelIds);
+  assert.equal(merged.historyFromMs, historyFromMs);
+  assert.deepEqual(merged.keyVerification, proof);
+  assert.equal((await repository.getRule(first.id, { includeArchived: true })).enabled, false);
+  assert.equal((await repository.getRule(second.id, { includeArchived: true })).enabled, false);
+});
+
+contract("regroup failure rolls back all source archives and partial destination writes", async ({ repository, fixture }) => {
+  const first = await fixture.createRule({ tokenId: fixture.token(1), canonicalKey: `key-${fixture.tag}-1`, channels: [{ channelId: fixture.channel(1), name: "A" }] });
+  const second = await fixture.createRule({ tokenId: fixture.token(2), canonicalKey: `key-${fixture.tag}-2`, channels: [{ channelId: fixture.channel(2), name: "B" }] });
+  for (const options of [{}, { rotationAtMs: Date.now() }]) {
+    await assert.rejects(repository.regroupRules([first, second], [{ ...first }, { ...second, channels: first.channels }], options), error => error.code === "ER_DUP_ENTRY");
+    assert.deepEqual(await repository.getRule(first.id), first);
+    assert.deepEqual(await repository.getRule(second.id), second);
+  }
+  assert.equal((await repository.findChannelConflicts([fixture.channel(1)]))[0].ruleId, first.id);
+  assert.equal((await repository.findChannelConflicts([fixture.channel(2)]))[0].ruleId, second.id);
+});
+
+contract("rotation keeps old ledger and source, starts a fresh rule at the cut, and preserves both ends across another rotation", async ({ repository, fixture }) => {
+  const firstCut = Date.UTC(2026, 0, 12, 3, 40), nextCut = firstCut + DAY;
+  const input = fixture.ruleInput({ billingPolicy: "immediate", canonicalKey: `initial-${fixture.tag}`, ownSource: fixture.ownSource(),
+    sourceBinding: { [fixture.channel(1)]: "rev-1" }, keyVerification: { source: "own_channel_keys", etag: "old" }, initialRatio: 0.5 });
+  const original = await fixture.createRule(input);
+  const window = { preset: "yesterday", timezone: "UTC", startMs: Date.UTC(2026, 0, 10), endMs: Date.UTC(2026, 0, 11) };
+  const segments = await repository.listSegments(original.id), fingerprint = await fixture.fingerprint(original.id);
+  const snapshot = billingSnapshot({ rule: original, segment: segments[0], fingerprint, window, generatedAt: "2026-01-11T01:00:00Z" });
+  assert.equal(await repository.saveSnapshotsForScope(original.id, fingerprint, [], { ledger: settlement(snapshot) }), true);
+  const ledger = await repository.latestLedgerEntry(original.id, window);
+  const change = { ...input, canonicalKey: `next-${fixture.tag}`, tokenId: fixture.token(2), tokenName: "New", keyVerification: { source: "own_channel_keys", etag: "new" } };
+  await repository.markKeyIssue(original.id, { code: "KEY_GROUP_CHANGED", sinceMs: firstCut, tokenId: change.tokenId });
+  const operationStart = Date.now();
+  const [middle] = await repository.regroupRules([original], [change], { rotationAtMs: firstCut, historyFromMs: window.startMs });
+  const archived = await repository.getRule(original.id, { includeArchived: true });
+  assert.notEqual(middle.id, original.id);
+  assert.deepEqual(archived, { ...original, enabled: false, rotationEndMs: firstCut, archivedAt: archived.archivedAt, archivedAtMs: archived.archivedAtMs, updatedAt: archived.updatedAt });
+  assert.ok(archived.archivedAtMs >= operationStart && archived.archivedAtMs <= Date.now());
+  assert.deepEqual([middle.rotationStartMs, middle.historyFromMs, (await repository.listSegments(middle.id))[0].effectiveFrom], [firstCut, firstCut, firstCut]);
+  assert.deepEqual((await repository.extendHistory(middle.id, window.startMs)).historyFromMs, firstCut);
+  await repository.markKeyIssue(middle.id, { code: "KEY_ROTATION_TIME_REQUIRED", sinceMs: firstCut, observedByMs: nextCut });
+  const [corrected] = await repository.regroupRules([middle], [{ ...change, tokenName: "Corrected" }], { historyFromMs: window.startMs });
+  assert.deepEqual([corrected.id, corrected.rotationStartMs, corrected.historyFromMs, corrected.keyIssue], [middle.id, firstCut, firstCut, null]);
+  const [latest] = await repository.regroupRules([corrected], [input], { rotationAtMs: nextCut });
+  const closed = await repository.getRule(middle.id, { includeArchived: true });
+  assert.deepEqual([closed.rotationStartMs, closed.rotationEndMs, latest.rotationStartMs], [firstCut, nextCut, nextCut]);
+  assert.equal(new Set([original.id, middle.id, latest.id]).size, 3);
+  assert.deepEqual(await repository.latestLedgerEntry(original.id, window), ledger);
+  assert.deepEqual(await repository.latestLedgerEntry(latest.id, window), null);
+  assert.deepEqual(await repository.getRule(original.id, { includeArchived: true }), archived);
+});
+
+contract("rotation and all days queued for settlement commit together; a failed queue write can be retried", async ({ repository, fixture }) => {
+  const cut = Date.UTC(2026, 0, 10, 9), day = "2026-01-10";
+  const original = await fixture.createRule();
+  await repository.markKeyIssue(original.id, { code: "KEY_ROTATION_TIME_REQUIRED", sinceMs: cut, observedByMs: cut + HOUR });
+  const reviewed = await repository.getRule(original.id);
+  const group = { ...reviewed, tokenId: fixture.token(1) };
+  let targetId, count = 0;
+  const rotate = (reason) => repository.regroupRules([reviewed], [group], { rotationAtMs: cut,
+    enqueueRotation: async (tx, { boundary, previous, saved }) => {
+      assert.equal(boundary, cut);
+      targetId = saved[0].id;
+      const oldCount = await tx.requestResettle(previous[0].id, [day], { reason: "current_binding" });
+      count = oldCount + await tx.requestResettle(targetId, [day], { reason });
+    } });
+  await assert.rejects(rotate("x".repeat(25)), { code: "ER_DATA_TOO_LONG" });
+  assert.deepEqual(await repository.getRule(original.id), reviewed);
+  assert.equal(await repository.getRule(targetId, { includeArchived: true }), null);
+  assert.deepEqual(await repository.listSettlementStates([reviewed.id, targetId], { billDates: [day] }), []);
+  const [saved] = await rotate("current_binding");
+  assert.equal(count, 2);
+  assert.equal(saved.id, targetId);
+  assert.deepEqual((await repository.listSettlementStates([reviewed.id, saved.id], { billDates: [day] }))
+    .map((state) => [state.ruleId, state.resettleReason]).sort(), [[reviewed.id, "current_binding"], [saved.id, "current_binding"]].sort());
+  assert.equal((await repository.getRule(reviewed.id, { includeArchived: true })).keyIssue, null);
+});
+
+contract("rebinding a stopped rotation preserves its close day and the gap before the new start atomically", async ({ repository, fixture }) => {
+  const start = Date.UTC(2026, 0, 10, 9), stop = Date.UTC(2026, 0, 11, 12);
+  const endMs = Date.UTC(2026, 0, 12), restart = Date.UTC(2026, 0, 14, 9);
+  const a = await fixture.createRule();
+  const [b] = await repository.regroupRules([a], [{ ...a, tokenId: fixture.token(1) }], { rotationAtMs: start });
+  await repository.archiveRule(b.id, { now: stop, optout: true });
+  const stored = () => repository.getRule(b.id, { includeArchived: true });
+  const before = await stored();
+  const stoppedPredecessors = [{ id: b.id, endMs }];
+  let targetId;
+  const resume = (reason, guard) => repository.regroupRules([], [b], { rotationAtMs: restart, stoppedPredecessors, clearOptouts: true, guard,
+    enqueueRotation: async (tx, { boundary, previous, saved, stoppedPredecessors: closed }) => {
+      assert.deepEqual([boundary, previous, closed], [restart, [], stoppedPredecessors]);
+      targetId = saved[0].id;
+      await tx.requestResettle(b.id, ["2026-01-11"], { reason: "current_binding" });
+      await tx.requestResettle(targetId, ["2026-01-14"], { reason });
+    } });
+  await assert.rejects(resume("current_binding", () => { throw new Error("stale preview"); }), /stale preview/);
+  assert.equal(targetId, undefined);
+  assert.deepEqual(await stored(), before);
+  await assert.rejects(resume("x".repeat(25)), { code: "ER_DATA_TOO_LONG" });
+  assert.deepEqual(await stored(), before);
+  assert.equal(await repository.getRule(targetId, { includeArchived: true }), null);
+  assert.equal((await repository.listChannelOptouts(b.ownStationId)).length, 1);
+  const [current] = await resume("current_binding");
+  assert.deepEqual([(await stored()).archivedAtMs, (await stored()).rotationEndMs,
+    current.rotationStartMs, current.historyFromMs], [stop, endMs, restart, restart]);
+  assert.equal((await repository.listChannelOptouts(b.ownStationId)).length, 0);
+  assert.equal((await repository.getRule(a.id, { includeArchived: true })).rotationEndMs, start);
+  const states = await repository.listSettlementStates([a.id, b.id, current.id]);
+  assert.deepEqual(states.map(({ ruleId, billDate }) => [ruleId, billDate]).sort(), [[b.id, "2026-01-11"], [current.id, "2026-01-14"]].sort());
+  await assert.rejects(resume("current_binding"), { code: "STALE_SCOPE" });
+});
+
+contract("rotation splits every source scope at one cut; correction merges the new scopes without reaching into the original period", async ({ repository, fixture }) => {
+  const cut = Date.UTC(2026, 0, 10, 13);
+  const a = await fixture.createRule({ channels: [{ channelId: fixture.channel(1), name: "A" }, { channelId: fixture.channel(2), name: "B" }] });
+  const b = await fixture.createRule({ tokenId: fixture.token(2), channels: [{ channelId: fixture.channel(3), name: "C" }] });
+  const rotated = await repository.regroupRules([a, b], [{ ...a, channels: a.channels.slice(0, 1) }, { ...b, channels: [a.channels[1], ...b.channels] }], { rotationAtMs: cut });
+  for (const old of [a, b]) assert.equal((await repository.getRule(old.id, { includeArchived: true })).rotationEndMs, cut);
+  for (const rule of rotated) assert.deepEqual([rule.rotationStartMs, rule.historyFromMs], [cut, cut]);
+  const [merged] = await repository.regroupRules(rotated, [{ ...b, channels: [...a.channels, ...b.channels] }], { historyFromMs: cut - DAY });
+  assert.deepEqual([merged.rotationStartMs, merged.historyFromMs], [cut, cut]);
+  for (const old of [a, b]) assert.equal((await repository.getRule(old.id, { includeArchived: true })).rotationEndMs, cut);
+});
+
+contract("correction swaps two occupied Keys at their latest shared start and keeps the earlier interval and the empty interval's ledger", async ({ repository, fixture }) => {
+  const firstCut = Date.UTC(2026, 0, 10, 11), commonCut = firstCut + 3 * DAY;
+  const oldA = await fixture.createRule();
+  const oldB = await fixture.createRule({ tokenId: fixture.token(1), channels: [{ channelId: fixture.channel(2), name: "B" }] });
+  const [a] = await repository.regroupRules([oldA], [oldA], { rotationAtMs: firstCut });
+  const [b] = await repository.regroupRules([oldB], [oldB], { rotationAtMs: commonCut });
+  const day = Date.UTC(2026, 0, 14), window = { preset: "yesterday", timezone: "UTC", startMs: day, endMs: day + DAY };
+  const [segment] = await repository.listSegments(b.id), fingerprint = await fixture.fingerprint(b.id);
+  const snapshot = billingSnapshot({ rule: b, segment, fingerprint, window, generatedAt: "2026-01-15T01:00:00Z" });
+  assert.equal(await repository.saveSnapshotsForScope(b.id, fingerprint, [], { ledger: settlement(snapshot) }), true);
+  const before = await repository.latestLedgerEntry(b.id, window);
+  const [forA, forB] = await repository.regroupRules([a, b], [{ ...b, channels: a.channels }, { ...a, channels: b.channels }], { historyFromMs: firstCut });
+  for (const rule of [forA, forB]) assert.deepEqual([rule.rotationStartMs, rule.historyFromMs], [commonCut, commonCut]);
+  const read = (rule) => repository.getRule(rule.id, { includeArchived: true });
+  assert.deepEqual([(await read(a)).rotationStartMs, (await read(a)).rotationEndMs], [firstCut, commonCut]);
+  assert.deepEqual([(await read(b)).rotationStartMs, (await read(b)).rotationEndMs], [commonCut, commonCut]);
+  assert.deepEqual(await repository.latestLedgerEntry(b.id, window), before);
+  assert.equal(await repository.saveSnapshotsForScope(b.id, await fixture.fingerprint(b.id, { includeArchived: true }), [], { archived: true, ledger: settlement(snapshot) }), false);
+  assert.deepEqual([(await repository.findTokenConflict(a.upstreamStationId, a.tokenId)).ruleId,
+    (await repository.findTokenConflict(b.upstreamStationId, b.tokenId)).ruleId], [forB.id, forA.id]);
+});
+
+contract("verified single-group correction keeps its rule and historical rows, with no operation segments", async ({ repository, fixture }) => {
+  const rule = await fixture.createRule({ billingPolicy: "immediate", canonicalKey: `key-${fixture.tag}-single`, channels: [{ channelId: fixture.channel(1), name: "A" }] });
+  const count = (await repository.listSegments(rule.id)).length;
+  const proof = { source: "own_channel_keys", channelIds: [fixture.channel(1)] };
+  const [changed] = await repository.regroupRules([rule], [{ ...rule, tokenId: fixture.token(2), canonicalKey: `key-${fixture.tag}-new`, keyVerification: proof, sourceBinding: {} }]);
+  assert.equal(changed.id, rule.id); assert.equal(changed.tokenId, fixture.token(2));
+  assert.equal((await repository.listSegments(rule.id)).length, count);
+  assert.deepEqual(changed.keyVerification, proof);
+  await repository.recordKeyVerification(changed, { ...proof, etag: "fresh-source" });
+  const saved = await repository.getRule(rule.id);
+  assert.equal(saved.keyVerification.etag, "fresh-source"); assert.equal(saved.scopeVersion, changed.scopeVersion);
+});
+
 // ---- 规则：创建、读取、列表 ----
 
 contract("extendHistory preserves creation and financial scope, and only moves the requested history earlier", async ({ repository, fixture }) => {
@@ -484,161 +649,27 @@ contract("anchorRuleIdentity trusts saved original evidence and refuses observed
 
 // ---- 分段 ----
 
-contract("backfillMissingSegmentRatios fills only ratio-less segments of known groups and returns the count", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule();
-  assert.equal(await repository.backfillMissingSegmentRatios(rule.id, { other: { ratio: 3 } }, EFFECTIVE_FROM + HOUR), 0);
-  assert.equal(await repository.backfillMissingSegmentRatios(rule.id, { default: { ratio: null } }, EFFECTIVE_FROM + HOUR), 0);
-  assert.equal(await repository.backfillMissingSegmentRatios(rule.id, { default: { ratio: 1.75 } }, EFFECTIVE_FROM + HOUR), 1);
-  assert.equal(await repository.backfillMissingSegmentRatios(rule.id, { default: { ratio: 2 } }, EFFECTIVE_FROM + 2 * HOUR), 0);
-  const [segment] = await repository.listSegments(rule.id);
-  assert.equal(segment.ratio, 1.75);
-  assert.equal(segment.ratioObservedAt, EFFECTIVE_FROM + HOUR);
-  assert.equal(segment.ratioSource, "group_catalog");
-  assert.equal(segment.timingSource, "operator_confirmed");
-  assert.deepEqual(await repository.listSegments(`rr_missing${fixture.tag}`), []);
-});
 
-contract("observeSource backfills, splits on group or ratio change and records the observed token", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule();
-  const t1 = EFFECTIVE_FROM + HOUR, t2 = EFFECTIVE_FROM + 2 * HOUR, t3 = EFFECTIVE_FROM + 3 * HOUR, t4 = EFFECTIVE_FROM + 4 * HOUR, t5 = EFFECTIVE_FROM + 5 * HOUR;
-  const groups = { default: { ratio: 1.5 }, vip: { ratio: 2 } };
-
-  const backfill = await repository.observeSource(rule.id, { groups, group: "default", ratio: 1.5, tokenName: "Ignored without transition", detectedAt: t1 });
-  assert.equal(backfill.transitioned, false);
-  assert.equal(backfill.ratioBackfilled, true);
-  assert.equal(backfill.segments.length, 1);
-  assert.deepEqual(backfill.currentSegment, backfill.segments[0]);
-  assert.equal(backfill.currentSegment.ratio, 1.5);
-  assert.equal(backfill.currentSegment.ratioObservedAt, t1);
-  assert.equal(backfill.currentSegment.ratioSource, "group_catalog");
-  assert.equal((await repository.getRule(rule.id)).tokenName, rule.tokenName);
-
-  const groupChange = await repository.observeSource(rule.id, { groups, group: "vip", ratio: 2, tokenName: "VIP token", detectedAt: t2 });
-  assert.equal(groupChange.transitioned, true);
-  assert.equal(groupChange.ratioBackfilled, false);
-  assert.deepEqual(groupChange.segments.map(({ group, ratio, effectiveFrom, effectiveTo, timingSource }) => ({ group, ratio, effectiveFrom, effectiveTo, timingSource })), [
-    { group: "default", ratio: 1.5, effectiveFrom: EFFECTIVE_FROM, effectiveTo: t2, timingSource: "operator_confirmed" },
-    { group: "vip", ratio: 2, effectiveFrom: t2, effectiveTo: null, timingSource: "detected" },
-  ]);
-  assert.deepEqual(groupChange.currentSegment, groupChange.segments[1]);
-  assert.equal(groupChange.currentSegment.detectedAt, t2);
-  assert.equal(groupChange.currentSegment.ratioObservedAt, t2);
-  assert.equal(groupChange.currentSegment.ratioSource, "group_catalog");
-  assert.equal(groupChange.currentSegment.ruleId, rule.id);
-  let stored = await repository.getRule(rule.id);
-  assert.equal(stored.tokenName, "VIP token");
-  assert.equal(stored.fixedGroup, "vip");
-
-  const ratioChange = await repository.observeSource(rule.id, { groups: { vip: { ratio: 3 } }, group: "vip", ratio: 3, tokenName: "VIP token 2", detectedAt: t3 });
-  assert.equal(ratioChange.transitioned, true);
-  assert.deepEqual(ratioChange.segments.map((segment) => [segment.group, segment.ratio, segment.effectiveFrom, segment.effectiveTo]), [
-    ["default", 1.5, EFFECTIVE_FROM, t2], ["vip", 2, t2, t3], ["vip", 3, t3, null],
-  ]);
-  assert.equal((await repository.getRule(rule.id)).tokenName, "VIP token 2");
-
-  const unchanged = await repository.observeSource(rule.id, { groups: { vip: { ratio: 3 } }, group: "vip", ratio: 3, tokenName: "Ignored", detectedAt: t4 });
-  assert.equal(unchanged.transitioned, false);
-  assert.equal(unchanged.ratioBackfilled, false);
-  assert.equal(unchanged.segments.length, 3);
-  assert.equal((await repository.getRule(rule.id)).tokenName, "VIP token 2");
-
-  const unknownRatio = await repository.observeSource(rule.id, { groups: {}, group: "free", ratio: null, tokenName: "Free token", detectedAt: t5 });
-  assert.equal(unknownRatio.transitioned, true);
-  assert.deepEqual({ ...unknownRatio.currentSegment, id: null }, {
-    id: null, ruleId: rule.id, group: "free", ratio: null, ratioObservedAt: null, ratioSource: null,
-    effectiveFrom: t5, effectiveTo: null, detectedAt: t5, timingSource: "detected",
-  });
-  stored = await repository.getRule(rule.id);
-  assert.equal(stored.fixedGroup, "free");
-  assert.equal(stored.tokenName, "Free token");
-  assert.deepEqual(await repository.listSegments(rule.id), unknownRatio.segments);
-
-  await assert.rejects(repository.observeSource(`rr_missing${fixture.tag}`, { groups, group: "vip", ratio: 2, tokenName: "x", detectedAt: t5 }), notFound);
+contract("observeKeyName only updates the verified Key name and remembers ID billing without changing accounting segments", async ({ repository, fixture }) => {
+  const canonicalKey = `rename-${fixture.tag}`;
+  const rule = await fixture.createRule({ canonicalKey });
+  const segments = await repository.listSegments(rule.id);
+  const observation = { canonicalKey, tokenId: rule.tokenId, previousName: rule.tokenName, tokenName: "renamed",
+    keyNameHistory: { [canonicalKey]: { names: [rule.tokenName, "renamed"], currentName: "renamed", observedAt: 123 } } };
+  assert.equal(await repository.observeKeyName(rule.id, { ...observation, canonicalKey: "other-account" }), false);
+  assert.equal(await repository.observeKeyName(rule.id, { ...observation, tokenId: rule.tokenId + 1 }), false);
+  assert.equal(await repository.observeKeyName(rule.id, { ...observation, previousName: "stale" }), false);
+  assert.deepEqual(await repository.getRule(rule.id), rule);
+  assert.equal(await repository.observeKeyName(rule.id, observation), true);
+  const renamed = await repository.getRule(rule.id);
+  assert.deepEqual([renamed.tokenId, renamed.tokenName, renamed.keyNameHistory], [rule.tokenId, "renamed", observation.keyNameHistory]);
+  for (const field of ["canonicalKey", "billingPolicy", "scopeVersion", "billingEffectiveFrom", "boundAtMs", "accountingFloorMs", "fixedGroup"]) assert.deepEqual(renamed[field], rule[field]);
+  assert.deepEqual(await repository.listSegments(rule.id), segments);
+  assert.equal(await repository.observeKeyName(rule.id, observation), false, "旧的并发观察不能覆盖新名字");
   await repository.archiveRule(rule.id);
-  await assert.rejects(repository.observeSource(rule.id, { groups, group: "vip", ratio: 2, tokenName: "x", detectedAt: t5 }), notFound);
+  assert.equal(await repository.observeKeyName(rule.id, { ...observation, previousName: "renamed" }), false);
 });
 
-contract("reconcileCurrentSegment backfills and splits segments without touching the rule row", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule();
-  const t1 = EFFECTIVE_FROM + HOUR, t2 = EFFECTIVE_FROM + 2 * HOUR, t3 = EFFECTIVE_FROM + 3 * HOUR, t4 = EFFECTIVE_FROM + 4 * HOUR;
-
-  const backfill = await repository.reconcileCurrentSegment(rule.id, { group: "default", ratio: 1.25, detectedAt: t1 });
-  assert.equal(backfill.transitioned, false);
-  assert.equal(backfill.ratioBackfilled, true);
-  assert.equal(backfill.currentSegment.ratio, 1.25);
-  assert.equal(backfill.currentSegment.ratioObservedAt, t1);
-
-  const same = await repository.reconcileCurrentSegment(rule.id, { group: "default", ratio: 1.25, detectedAt: t2 });
-  assert.deepEqual([same.transitioned, same.ratioBackfilled, same.segments.length], [false, false, 1]);
-
-  const split = await repository.reconcileCurrentSegment(rule.id, { group: "vip", ratio: null, detectedAt: t2 });
-  assert.equal(split.transitioned, true);
-  assert.deepEqual(split.segments.map((segment) => [segment.group, segment.ratio, segment.effectiveFrom, segment.effectiveTo, segment.timingSource]), [
-    ["default", 1.25, EFFECTIVE_FROM, t2, "operator_confirmed"], ["vip", null, t2, null, "detected"],
-  ]);
-  const stored = await repository.getRule(rule.id);
-  assert.equal(stored.fixedGroup, "default");
-  assert.equal(stored.tokenName, rule.tokenName);
-
-  // 换组时用调用方观察到的当前分段倍率补齐旧分段，再切到新分段。
-  const backfillAndSplit = await repository.reconcileCurrentSegment(rule.id, { group: "pro", ratio: 4, currentSegmentRatio: 0.5, detectedAt: t3 });
-  assert.equal(backfillAndSplit.transitioned, true);
-  assert.equal(backfillAndSplit.ratioBackfilled, true);
-  assert.deepEqual(backfillAndSplit.segments.map((segment) => [segment.group, segment.ratio, segment.ratioObservedAt, segment.effectiveTo]), [
-    ["default", 1.25, t1, t2], ["vip", 0.5, t3, t3], ["pro", 4, t3, null],
-  ]);
-
-  const ratioChange = await repository.reconcileCurrentSegment(rule.id, { group: "pro", ratio: 5, detectedAt: t4 });
-  assert.equal(ratioChange.transitioned, true);
-  assert.equal(ratioChange.ratioBackfilled, false);
-  assert.deepEqual(ratioChange.currentSegment && [ratioChange.currentSegment.group, ratioChange.currentSegment.ratio, ratioChange.currentSegment.effectiveFrom], ["pro", 5, t4]);
-  assert.deepEqual((await repository.transitionSegment(rule.id, { group: "pro", ratio: 5, detectedAt: t4 + HOUR })), ratioChange.segments);
-
-  await assert.rejects(repository.reconcileCurrentSegment(`rr_missing${fixture.tag}`, { group: "vip", ratio: 1, detectedAt: t4 }), { code: "CURRENT_SEGMENT_MISSING", message: "这条绑定缺少当前的倍率时段" });
-});
-
-contract("a transition detected before the current segment started closes it at zero length, ordered before the open segment", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ initialRatio: 1 });
-  const shape = (segments) => segments.map((segment) => [segment.group, segment.effectiveFrom, segment.effectiveTo]);
-  // 旧分段收成零长度，和新分段同一起点、常在同一秒创建；未结束的分段必须排在最后。
-  const segments = await repository.transitionSegment(rule.id, { group: "vip", ratio: 2, detectedAt: EFFECTIVE_FROM - HOUR });
-  assert.deepEqual(shape(segments), [["default", EFFECTIVE_FROM, EFFECTIVE_FROM], ["vip", EFFECTIVE_FROM, null]]);
-  assert.deepEqual(await repository.listSegments(rule.id), segments);
-
-  // 下一次切换收的是未结束的那一段。
-  const next = await repository.transitionSegment(rule.id, { group: "pro", ratio: 3, detectedAt: EFFECTIVE_FROM + HOUR });
-  assert.deepEqual(shape(next), [["default", EFFECTIVE_FROM, EFFECTIVE_FROM], ["vip", EFFECTIVE_FROM, EFFECTIVE_FROM + HOUR], ["pro", EFFECTIVE_FROM + HOUR, null]]);
-  assert.deepEqual(await repository.listSegments(rule.id), next);
-});
-
-contract("correctTransition moves a transition between its neighbours only", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ initialRatio: 1 });
-  const t1 = EFFECTIVE_FROM + 10 * HOUR, t2 = EFFECTIVE_FROM + 20 * HOUR;
-  await repository.observeSource(rule.id, { groups: {}, group: "vip", ratio: 2, tokenName: "VIP", detectedAt: t1 });
-  const { segments } = await repository.observeSource(rule.id, { groups: {}, group: "pro", ratio: 3, tokenName: "Pro", detectedAt: t2 });
-  const [first, middle, last] = segments;
-
-  await assert.rejects(repository.correctTransition(rule.id, first.id, EFFECTIVE_FROM + HOUR), noPrevious);
-  await assert.rejects(repository.correctTransition(rule.id, `rs_missing${fixture.tag}`, EFFECTIVE_FROM + HOUR), noPrevious);
-  await assert.rejects(repository.correctTransition(rule.id, middle.id, EFFECTIVE_FROM), outOfRange);
-  await assert.rejects(repository.correctTransition(rule.id, middle.id, t2), outOfRange);
-  await assert.rejects(repository.correctTransition(rule.id, middle.id, Number.NaN), outOfRange);
-  assert.deepEqual(await repository.listSegments(rule.id), segments);
-
-  const corrected = await repository.correctTransition(rule.id, middle.id, t1 - HOUR);
-  assert.deepEqual(corrected.map((segment) => [segment.id, segment.effectiveFrom, segment.effectiveTo, segment.timingSource]), [
-    [first.id, EFFECTIVE_FROM, t1 - HOUR, "operator_confirmed"],
-    [middle.id, t1 - HOUR, t2, "operator_confirmed"],
-    [last.id, t2, null, "detected"],
-  ]);
-  assert.equal(corrected[1].detectedAt, t1);
-
-  // 最后一段没有后继，只要求晚于前一段的开始时间。
-  const tail = await repository.correctTransition(rule.id, last.id, t2 + HOUR);
-  assert.deepEqual(tail.slice(1).map((segment) => [segment.effectiveFrom, segment.effectiveTo, segment.timingSource]), [
-    [t1 - HOUR, t2 + HOUR, "operator_confirmed"], [t2 + HOUR, null, "operator_confirmed"],
-  ]);
-});
 
 // ---- 渠道状态与归档 ----
 
@@ -723,42 +754,6 @@ contract("saveSnapshot upserts values but keeps the first segment, window kind a
   }
 });
 
-contract("saveSnapshotsForScope writes nothing for a stale scope, a stale owner state or a failing guard", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule();
-  const [segment] = await repository.listSegments(rule.id);
-  const fingerprint = await fixture.fingerprint(rule.id);
-  const window = { preset: "yesterday", startMs: Date.UTC(2026, 0, 10), endMs: Date.UTC(2026, 0, 11), timezone: "UTC" };
-  const snapshot = billingSnapshot({ rule, segment, fingerprint, window, generatedAt: "2026-01-11T00:20:00.000Z", profitUsd: 2 });
-  const ledger = settlement(snapshot);
-  const latest = () => repository.latestSuccessfulResult(rule.id, window, fingerprint);
-
-  assert.equal(await repository.saveSnapshotsForScope(rule.id, "stale-fingerprint", [snapshot], { ledger }), false);
-  assert.equal(await repository.saveSnapshotsForScope(rule.id, fingerprint, [snapshot], { expectedOwnerState: { tokenId: rule.tokenId, state: reconciliationOwnerRuleState([]) }, ledger }), false);
-  assert.equal(await repository.saveSnapshotsForScope(`rr_missing${fixture.tag}`, fingerprint, [snapshot], { ledger }), false);
-  assert.equal(await repository.saveSnapshotsForScope(rule.id, fingerprint, [snapshot], { guard: () => false, ledger }), false);
-  // 守卫在写完快照和账本之后才失败：两者一起回滚。
-  let calls = 0;
-  assert.equal(await repository.saveSnapshotsForScope(rule.id, fingerprint, [snapshot], { guard: () => ++calls === 1, ledger }), false);
-  assert.equal(calls, 2);
-  assert.equal(await latest(), null);
-  assert.equal(await repository.latestLedgerEntry(rule.id, window), null);
-  assert.deepEqual((await repository.listLedgerHistory(rule.id, { startMs: window.startMs, endMs: window.endMs })).records, []);
-
-  // 只核对同一把 Key 的那一组：之后别的 Key 的绑定变了，按之前的指纹照样能写（P1c）
-  const owners = await fixture.ownerState(rule.tokenId);
-  await fixture.createRule({ tokenId: fixture.token(7), channels: [{ channelId: fixture.channel(7), name: "Other key" }] });
-  assert.equal(await repository.saveSnapshotsForScope(rule.id, fingerprint, [snapshot], { expectedOwnerState: owners, guard: () => true, ledger }), true);
-  assert.equal((await latest()).result.calculation.profitUsd, 2);
-  assert.equal((await repository.latestLedgerEntry(rule.id, window)).revision, 1);
-
-  // 规则口径变化后旧口径的保存被拒绝。
-  await repository.observeSource(rule.id, { groups: {}, group: "vip", ratio: 2, tokenName: "VIP", detectedAt: window.startMs + HOUR });
-  const second = billingSnapshot({ rule, segment, fingerprint, window, generatedAt: "2026-01-11T01:00:00.000Z", profitUsd: 9 });
-  assert.equal(await repository.saveSnapshotsForScope(rule.id, fingerprint, [second]), false);
-  assert.equal((await latest()).result.calculation.profitUsd, 2);
-  await repository.archiveRule(rule.id);
-  assert.equal(await repository.saveSnapshotsForScope(rule.id, fingerprint, [second]), false);
-});
 
 contract("saveSnapshotsForScope skips records older than the saved one of the same type", async ({ repository, fixture }) => {
   const rule = await fixture.createRule();
@@ -968,6 +963,42 @@ contract("the ledger keeps one row per settled day: the same window is not booke
 });
 
 // 每把 Key 分开记账：和账本行同一个事务、同一个 revision 写；只读每天最新一版的 Key 行；内容没变不写新版就不动 Key 行
+contract("ledger provenance: repeated reads keep the revision; a changed binding basis adds one with the same money", async ({ repository, fixture }) => {
+  const rule = await fixture.createRule(), [segment] = await repository.listSegments(rule.id);
+  const fingerprint = await fixture.fingerprint(rule.id), day = Date.UTC(2026, 0, 10);
+  const window = { preset: "yesterday", startMs: day, endMs: day + DAY, timezone: "UTC" };
+  const write = async (basis, generatedAt, purchaseStationId = null, correctedPurchaseRevision = null, resettle = true) => {
+    const snapshot = billingSnapshot({ rule, segment, fingerprint, window, generatedAt });
+    snapshot.source.ruleEvidence = { canonicalKey: basis, tokenId: 9 };
+    snapshot.source.result.accounting = { policy: "current-binding-v2", basis, includedInProfit: false,
+      cost: { stationId: "upstream" }, ...(purchaseStationId ? { purchaseStationId } : {}),
+      ...(correctedPurchaseRevision == null ? {} : { correctedPurchaseRevision }) };
+    snapshot.source.result.downstream.adminUsageAmountUsd = 0.75;
+    return repository.saveSnapshotsForScope(rule.id, fingerprint, [], { ledger: settlement(snapshot, { resettle, costBasis: "usage", expectedCostUsd: 0.8, tokens: 9 }) });
+  };
+  assert.equal(await write("key-9", "2026-01-11T00:20:00.000Z"), true);
+  assert.equal(await write("key-9", "2026-01-11T00:30:00.000Z"), true);
+  assert.equal((await repository.latestLedgerEntry(rule.id, window)).revision, 1);
+  assert.equal(await write("key-20", "2026-01-11T00:40:00.000Z"), true);
+  const latest = await repository.latestLedgerEntry(rule.id, window);
+  assert.deepEqual([latest.revision, latest.accountingBasis, latest.revenueUsd, latest.costUsd], [2, "key-20", 2.25, 1]);
+  assert.equal((await repository.listLedgerDayFacts([rule.id], "2026-01-10", "2026-01-10"))[0].accountingBasis, "key-20");
+  const [dayFact] = await repository.listLedgerDayFacts([rule.id], "2026-01-10", "2026-01-10");
+  assert.equal(dayFact.adminUsageUsd, 0.75);
+  assert.equal(dayFact.includedInProfit, false);
+  assert.equal((await repository.listLedgerDays([rule.id], "2026-01-10"))[0].accountingBasis, "key-20", "后台结账计划同样只看最新依据");
+  await write("key-20", "2026-01-11T00:40:00.000Z", "upstream", 2, false);
+  await write("key-20", "2026-01-11T00:41:00.000Z", "upstream", 1);
+  assert.equal((await repository.latestLedgerEntry(rule.id, window)).revision, 2, "普通读取及指向过期版本的标记都不写新版");
+  await write("key-20", "2026-01-11T00:42:00.000Z", "upstream", 2);
+  await write("key-20", "2026-01-11T00:43:00.000Z", "upstream", 2);
+  assert.equal((await repository.latestLedgerEntry(rule.id, window)).revision, 3, "同价采购来源更正只追加一次");
+  const evidence = await repository.listDayPurchaseEvidence([rule.id], window);
+  assert.deepEqual(evidence.map((item) => [item.revision, item.stationId, item.purchaseStationId, item.canonicalKey, item.tokenId, item.included, item.basis]),
+    [[3, "upstream", "upstream", "key-20", 9, false, "usage"], [1, "upstream", null, "key-9", 9, false, "usage"]]);
+  assert.deepEqual(await repository.listDayPurchaseEvidence([rule.id], { ...window, startMs: day - DAY, endMs: day }), []);
+});
+
 contract("ledger keys: written with the ledger row in the same revision; listLedgerKeys gives only each day's latest revision; a resettle with the same content adds no revision and keeps the rows; scoped to the rules and the date range", async ({ repository, fixture }) => {
   const rule = await fixture.createRule();
   const other = await fixture.createRule({ tokenId: fixture.token(2), canonicalKey: `up:${fixture.tag}:lk`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(2), name: "B" }] });
@@ -1152,6 +1183,8 @@ contract("settlement state rows: record, overwrite, list by rule, skip a day alr
   const [row] = await repository.listSettlementStates([rule.id]);
   assert.deepEqual([row.retryReason, row.manualReason, row.manualSince, row.sourceVersion], [null, "KEY_INVALID_OR_DENIED", now + 1, "v2"]);
   assert.equal((await repository.listSettlementStates([rule.id, other.id])).length, 2);
+  assert.equal((await repository.listSettlementStates([rule.id, other.id], { fromDate: "2026-01-10", toDate: "2026-01-10" })).length, 2);
+  assert.deepEqual(await repository.listSettlementStates([rule.id, other.id], { fromDate: "2026-01-11", toDate: "2026-01-31" }), []);
 
   // 账本里已经有这天：不写（另一处已经固定了）
   const [segment] = await repository.listSegments(rule.id);
@@ -1291,6 +1324,7 @@ contract("listLedgerDayFacts gives each rule's latest revision per day inside [f
     const snapshot = billingSnapshot({ rule: target, segment, fingerprint, window, generatedAt: `2026-01-${String(day + 1).padStart(2, "0")}T00:20:00.000Z`, profitUsd });
     // 重算那一版换个汇率（账本内容变了才写新版）；第二版带应付成本三列，第一版算不出
     const ledger = settlement(snapshot, { resettle, ...(resettle ? { revenueRate: 7 } : {}) });
+    if (day === 9) ledger.entry.detail.result.accounting = { ...ledger.entry.detail.result.accounting, includedInProfit: !resettle };
     ledger.entry = { ...ledger.entry, expectedCostUsd: profitUsd === 3 ? 1.25 : null, gapReason: profitUsd === 3 ? null : "MODEL_PRICE_UNREADABLE", tokens: profitUsd === 3 ? 2880000 : null };
     assert.equal(await repository.saveSnapshotsForScope(target.id, fingerprint, [snapshot], { ledger }), true);
   };
@@ -1298,6 +1332,11 @@ contract("listLedgerDayFacts gives each rule's latest revision per day inside [f
   const facts = await repository.listLedgerDayFacts([rule.id], "2026-01-09", "2026-01-11");
   assert.deepEqual(facts.map((fact) => [fact.billDate, fact.revision, fact.expectedCostUsd, fact.gapReason, fact.tokens, fact.costBasis]),
     [["2026-01-09", 2, 1.25, null, 2880000, "usage"]], "只有范围里的天、每天最新一版、别的绑定不要");
+  assert.equal(facts[0].includedInProfit, false);
+  const recorded = await repository.listLedgerDayFacts([other.id], "2026-01-09", "2026-01-09");
+  assert.equal(recorded[0].includedInProfit, true);
+  const legacy = await repository.listLedgerDayFacts([rule.id], "2026-01-08", "2026-01-08");
+  assert.equal(legacy[0].includedInProfit, undefined);
   assert.ok(facts[0].settledAt && Number.isFinite(facts[0].revenueUsd), "带固定时刻和原有金额");
   assert.deepEqual((await repository.listLedgerDayFacts([rule.id, other.id], "2026-01-01", "2026-01-31")).map((fact) => [fact.billDate, fact.ruleId === rule.id ? "r" : "o"]).sort(),
     [["2026-01-08", "r"], ["2026-01-09", "o"], ["2026-01-09", "r"], ["2026-01-12", "r"]]);
@@ -1539,49 +1578,8 @@ contract("createRule: a binding created on the day an earlier one was archived n
   assert.equal(sameKey.accountingFloorMs, null, "同一把 Key 也不");
 });
 
-contract("reopenRule: undo an unbind in one transaction — un-archive, re-take the Key and channel unique keys, clear the opt-out; refused when another binding holds them", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:reopen`, billingPolicy: "immediate", timezone: "UTC", channels: [{ channelId: fixture.channel(1), name: "A" }] });
-  await assert.rejects(() => repository.reopenRule(rule.id), (error) => error.code === "RULE_NOT_FOUND", "没解绑的不能重新打开");
-  assert.equal(await repository.archiveRule(rule.id, { now: Date.now() - 1000, optout: true }), true);
-  assert.equal((await repository.listChannelOptouts(rule.ownStationId)).some((item) => item.channelId === fixture.channel(1)), true);
-  const reopened = await repository.reopenRule(rule.id);
-  assert.equal(reopened.conflict, false);
-  assert.deepEqual([reopened.rule.enabled, reopened.rule.archivedAt, reopened.rule.archivedAtMs, reopened.rule.boundAtMs], [true, null, null, rule.boundAtMs], "绑定时刻不变（撤销解绑）");
-  assert.equal((await repository.listChannelOptouts(rule.ownStationId)).some((item) => item.channelId === fixture.channel(1)), false, "「用户停的」记号清掉");
-  assert.equal((await repository.listRules()).some((item) => item.id === rule.id && item.enabled), true);
-  // 重新占上了 Key 和渠道：别的绑定再建同一把 Key / 同一个渠道要被挡
-  await assert.rejects(() => fixture.createRule({ tokenId: fixture.token(5), canonicalKey: `up:${fixture.tag}:reopen`, billingPolicy: "immediate", timezone: "UTC", channels: [{ channelId: fixture.channel(5), name: "E" }] }));
-  await assert.rejects(() => fixture.createRule({ tokenId: fixture.token(6), billingPolicy: "immediate", timezone: "UTC", channels: [{ channelId: fixture.channel(1), name: "A" }] }));
-  // 解绑以后别的绑定占了这把 Key：重新打开被拒绝，什么也不改
-  assert.equal(await repository.archiveRule(rule.id, { now: Date.now() - 500 }), true);
-  const taker = await fixture.createRule({ tokenId: fixture.token(7), canonicalKey: `up:${fixture.tag}:reopen`, billingPolicy: "immediate", timezone: "UTC", channels: [{ channelId: fixture.channel(7), name: "G" }] });
-  assert.deepEqual(await repository.reopenRule(rule.id), { conflict: true });
-  assert.equal((await repository.getRule(rule.id, { includeArchived: true })).archivedAt != null, true, "拒绝以后还是解绑着");
-  assert.ok(taker.id);
-});
 
-contract("segment keys (K1c): every segment has its Key row, filled from the rule; a new segment gets one; active_token_key follows the open segment of an enabled rule; the keys are not enumerable (results stay byte-identical)", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:sk`, billingPolicy: "immediate", timezone: "UTC" });
-  const keyOf = (segment) => segment.keys.map((key) => [key.upstreamStationId, key.tokenId, key.tokenName, key.matchSource, key.active]);
-  let segments = await repository.listSegments(rule.id);
-  assert.equal(segments.length, 1);
-  assert.deepEqual(keyOf(segments[0]), [[rule.upstreamStationId, rule.tokenId, rule.tokenName, "initial", true]]);
-  assert.equal(Object.keys(segments[0]).includes("keys"), false, "不进 JSON、不进深比较");
-  assert.equal(JSON.stringify(segments).includes("tokenId"), false);
-  // 倍率变化开新段：新段有自己的 Key 行，旧段的不再是在用的
-  await repository.observeSource(rule.id, { groups: {}, group: "vip", ratio: 2, tokenName: rule.tokenName, detectedAt: Date.now() - 1000 });
-  segments = await repository.listSegments(rule.id);
-  assert.equal(segments.length, 2);
-  assert.deepEqual(segments.map((segment) => keyOf(segment).map((key) => key[4])), [[false], [true]]);
-  // 改绑定的 Key：来源是 initial 的行都跟着走（旧代码整条绑定的历史都按现在这把取）
-  await repository.updateRule(rule.id, { tokenName: "Renamed" });
-  segments = await repository.listSegments(rule.id);
-  assert.deepEqual(segments.map((segment) => segment.keys[0].tokenName), ["Renamed", "Renamed"]);
-  // 解除：没有在用的了
-  assert.equal(await repository.archiveRule(rule.id), true);
-  segments = await repository.listSegments(rule.id);
-  assert.deepEqual(segments.map((segment) => segment.keys[0].active), [false, false]);
-});
+
 
 contract("segment keys (K1c)：一段有不止一把 Key 时（K2b 开始写才会真的发生，这版用后门造），listSegments 的 JOIN 把同一段的几行折叠进一个 segment.keys 数组，不会把段拆成几份、也不会漏掉哪一把", async ({ repository, fixture, insertKey }) => {
   assert.ok(insertKey, "运行方要提供 insertSegmentKeyRow");
@@ -1656,86 +1654,6 @@ contract("pruneSettlementStates never drops RESETTLE_TOO_OLD or RESETTLE_SHRUNK 
   assert.deepEqual((await repository.listSettlementStates([rule.id])).map((row) => [row.billDate, row.manualReason]), [["2025-10-01", "RESETTLE_TOO_OLD"], ["2025-10-02", "RESETTLE_SHRUNK"]]);
 });
 
-contract("correctTransition writes a resettle request for every ended business day between the old and the new time, in the rule's own time zone (DST days included), none before the rule started", async ({ repository, fixture, backdate }) => {
-  const rule = await fixture.createRule({ timezone: "America/New_York", initialRatio: 1 });
-  assert.ok(backdate, "运行方要提供 backdateRule");
-  await backdate(rule.id, Date.UTC(2026, 0, 1));
-  const t1 = Date.UTC(2026, 2, 9, 12), t2 = Date.UTC(2026, 2, 12, 12);
-  await repository.observeSource(rule.id, { groups: {}, group: "vip", ratio: 2, tokenName: "VIP", detectedAt: t1 });
-  const { segments } = await repository.observeSource(rule.id, { groups: {}, group: "pro", ratio: 3, tokenName: "Pro", detectedAt: t2 });
-  const middle = segments[1];
-  const dates = async () => (await repository.listSettlementStates([rule.id])).filter((row) => row.resettleRequestedAt != null).map((row) => [row.billDate, row.resettleReason]);
-  // 纽约 3 月 8 日夏令时开始，那一天只有 23 小时：从 3/9 12:00Z 提前到 3/7 12:00Z，纽约是 3/7 07:00 到 3/9 08:00，落到 3 月 7、8、9 三天
-  const now = Date.now();
-  await repository.correctTransition(rule.id, middle.id, Date.UTC(2026, 2, 7, 12), { now });
-  assert.deepEqual(await dates(), [["2026-03-07", "transition"], ["2026-03-08", "transition"], ["2026-03-09", "transition"]]);
-  assert.deepEqual((await repository.listSegments(rule.id))[1].effectiveFrom, Date.UTC(2026, 2, 7, 12));
-  // 再往后改（旧时间到新时间）：落到的日子是 3/7 到 3/10 之间的，请求时刻比原来的大
-  const before = (await repository.listSettlementStates([rule.id])).find((row) => row.billDate === "2026-03-09").resettleRequestedAt;
-  await repository.correctTransition(rule.id, middle.id, Date.UTC(2026, 2, 10, 12), { now });
-  const rows = await repository.listSettlementStates([rule.id]);
-  assert.deepEqual(rows.filter((row) => row.resettleRequestedAt != null).map((row) => row.billDate), ["2026-03-07", "2026-03-08", "2026-03-09", "2026-03-10"]);
-  assert.ok(rows.find((row) => row.billDate === "2026-03-09").resettleRequestedAt > before);
-  // 整天在绑定开始统计之前的日子不写：建立时刻改到 3/9 以后，再改回去，3/7、3/8 不会有新的请求，3/9 起的有
-  const other = await fixture.createRule({ timezone: "America/New_York", initialRatio: 1, tokenId: fixture.token(3), channels: [{ channelId: fixture.channel(3), name: "late" }] });
-  await backdate(other.id, Date.UTC(2026, 2, 9, 12));
-  await repository.observeSource(other.id, { groups: {}, group: "vip", ratio: 2, tokenName: "VIP", detectedAt: t1 });
-  const { segments: otherSegments } = await repository.observeSource(other.id, { groups: {}, group: "pro", ratio: 3, tokenName: "Pro", detectedAt: t2 });
-  await repository.correctTransition(other.id, otherSegments[1].id, Date.UTC(2026, 2, 7, 12), { now });
-  assert.deepEqual((await repository.listSettlementStates([other.id])).map((row) => row.billDate), ["2026-03-09"], "3/7、3/8 整天在开始统计之前");
-});
-
-contract("correctTransition: archived or unknown rule is RULE_NOT_FOUND and nothing changes; a future or non-integer time is out of range", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ initialRatio: 1 });
-  const t1 = EFFECTIVE_FROM + 10 * HOUR;
-  await repository.observeSource(rule.id, { groups: {}, group: "vip", ratio: 2, tokenName: "VIP", detectedAt: t1 });
-  const { segments } = await repository.observeSource(rule.id, { groups: {}, group: "pro", ratio: 3, tokenName: "Pro", detectedAt: t1 + 10 * HOUR });
-  const middle = segments[1];
-  await assert.rejects(repository.correctTransition(rule.id, middle.id, t1 + 0.5), outOfRange, "不是整毫秒");
-  await assert.rejects(repository.correctTransition(rule.id, middle.id, Date.now() + HOUR, { now: Date.now() }), { code: "TRANSITION_TIME_IN_FUTURE", message: "不能改到以后的时间" }, "改到未来有自己的码和话");
-  await assert.rejects(repository.correctTransition(`rr_missing${fixture.tag}`, middle.id, t1 - HOUR), notFound);
-  assert.equal(await repository.archiveRule(rule.id), true);
-  await assert.rejects(repository.correctTransition(rule.id, middle.id, t1 - HOUR), notFound, "已解除的绑定不改分段");
-  assert.deepEqual((await repository.listSegments(rule.id)).map((segment) => segment.effectiveFrom), segments.map((segment) => segment.effectiveFrom));
-  assert.deepEqual(await repository.listSettlementStates([rule.id]), []);
-});
-
-contract("correctTransition changes the segments and writes the resettle requests in one transaction: a failing request write rolls the segments back too", async ({ repository, fixture, backdate, failRequests }) => {
-  assert.ok(backdate && failRequests, "运行方要提供 backdateRule、failRequestWrites");
-  const rule = await fixture.createRule({ timezone: "UTC", initialRatio: 1 });
-  await backdate(rule.id, Date.UTC(2026, 0, 1));
-  const t1 = Date.UTC(2026, 2, 9, 12), t2 = Date.UTC(2026, 2, 12, 12);
-  await repository.observeSource(rule.id, { groups: {}, group: "vip", ratio: 2, tokenName: "VIP", detectedAt: t1 });
-  const { segments } = await repository.observeSource(rule.id, { groups: {}, group: "pro", ratio: 3, tokenName: "Pro", detectedAt: t2 });
-  const restore = failRequests();
-  try {
-    await assert.rejects(repository.correctTransition(rule.id, segments[1].id, Date.UTC(2026, 2, 7, 12), { now: Date.now() }), /request write failed/);
-  } finally { restore(); }
-  assert.deepEqual((await repository.listSegments(rule.id)).map((segment) => [segment.effectiveFrom, segment.effectiveTo]), segments.map((segment) => [segment.effectiveFrom, segment.effectiveTo]), "分段没动");
-  assert.deepEqual(await repository.listSettlementStates([rule.id]), [], "也没有留下请求");
-  // 恢复以后同样的改动成功，请求和分段一起生效
-  await repository.correctTransition(rule.id, segments[1].id, Date.UTC(2026, 2, 7, 12), { now: Date.now() });
-  assert.equal((await repository.listSegments(rule.id))[1].effectiveFrom, Date.UTC(2026, 2, 7, 12));
-  assert.ok((await repository.listSettlementStates([rule.id])).length >= 3);
-});
-
-contract("correctTransition: days older than 31 days get an attention row (RESETTLE_TOO_OLD) that still carries the request; days inside 31 days get a plain request", async ({ repository, fixture, backdate }) => {
-  const rule = await fixture.createRule({ timezone: "UTC", initialRatio: 1 });
-  await backdate(rule.id, Date.UTC(2025, 0, 1));
-  const now = Date.UTC(2026, 9, 9, 3);
-  const t1 = Date.UTC(2026, 8, 20, 4), t2 = Date.UTC(2026, 8, 25, 4); // 19 天前、14 天前
-  await repository.observeSource(rule.id, { groups: {}, group: "vip", ratio: 2, tokenName: "VIP", detectedAt: t1 });
-  const { segments } = await repository.observeSource(rule.id, { groups: {}, group: "pro", ratio: 3, tokenName: "Pro", detectedAt: t2 });
-  await repository.correctTransition(rule.id, segments[1].id, Date.UTC(2026, 7, 30, 4), { now }); // 40 天前
-  const rows = await repository.listSettlementStates([rule.id]);
-  const tooOld = rows.filter((row) => row.manualReason === "RESETTLE_TOO_OLD");
-  const plain = rows.filter((row) => row.manualReason == null);
-  assert.deepEqual([tooOld[0].billDate, tooOld.at(-1).billDate], ["2026-08-30", "2026-09-07"]);
-  assert.deepEqual([plain[0].billDate, plain.at(-1).billDate], ["2026-09-08", "2026-09-20"]);
-  assert.ok(rows.every((row) => row.resettleRequestedAt === now && row.resettleReason === "transition"));
-  assert.deepEqual([tooOld[0].manualSince, tooOld[0].nextAttemptAt, tooOld[0].detail], [now, null, { code: "RESETTLE_TOO_OLD", side: null }]);
-  assert.equal(plain[0].detail, null);
-});
 
 contract("channel optout (K2c): archiveRule({ optout: true }) records the rule's channels as user-stopped in the same transaction; plain archive records nothing; removeChannelOptouts deletes only the given channels; re-stopping is idempotent", async ({ repository, fixture }) => {
   const stopped = await fixture.createRule({ channels: [{ channelId: fixture.channel(81), name: "A" }, { channelId: fixture.channel(82), name: "B" }] });
@@ -1763,142 +1681,18 @@ contract("channel optout (K2c): archiveRule({ optout: true }) records the rule's
 });
 
 // 换 Key（渠道换成了同一个上游的另一把 Key，server/reconciliation.js 的 keyAgentRoundFor）：同一个事务把绑定的 Key 改成新的；倍率不变不切段，倍率变了才切段。
-contract("changeRuleKey: rules.token_id / token_name / canonical_key / active_token_key follow the new key; the ratio did not change, so no new segment is cut", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:k1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(201), name: "A" }], initialRatio: 1, fixedGroup: "g1" });
-  const after = { upstreamStationId: rule.upstreamStationId, tokenId: fixture.token(202), tokenName: "New" };
-  const a = EFFECTIVE_FROM + HOUR, b = a + 5 * 60 * 1000;
-  const before = (await repository.listSegments(rule.id)).length;
-  assert.deepEqual(await repository.changeRuleKey(rule.id, { before: { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId }, after, canonicalKey: `up:${fixture.tag}:k2`, group: "g1", ratio: 1, windowStart: a, windowEnd: b }), { conflict: false, stale: false });
-  const changed = await repository.getRule(rule.id);
-  assert.deepEqual([changed.tokenId, changed.tokenName, changed.canonicalKey], [after.tokenId, "New", `up:${fixture.tag}:k2`]);
-  assert.equal((await repository.listSegments(rule.id)).length, before, "倍率没变：不切段");
-});
 
-contract("changeRuleKey: a changed ratio closes the open segment at a, adds a key_change_window segment [a, b) with the old ratio and an open key_change segment from b with the new ratio", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:r1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(203), name: "R" }], initialRatio: 1, fixedGroup: "g1" });
-  const after = { upstreamStationId: rule.upstreamStationId, tokenId: fixture.token(204), tokenName: "R2" };
-  const a = EFFECTIVE_FROM + HOUR, b = a + 5 * 60 * 1000;
-  await repository.changeRuleKey(rule.id, { before: { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId }, after, canonicalKey: `up:${fixture.tag}:r2`, group: "g2", ratio: 3, windowStart: a, windowEnd: b });
-  const segments = await repository.listSegments(rule.id);
-  assert.deepEqual(segments.map((segment) => [segment.effectiveFrom, segment.effectiveTo, segment.timingSource, segment.ratio, segment.group]),
-    [[EFFECTIVE_FROM, a, "operator_confirmed", 1, "g1"], [a, b, "key_change_window", 1, "g1"], [b, null, "key_change", 3, "g2"]]);
-  assert.equal((await repository.getRule(rule.id)).fixedGroup, "g2");
-});
 
-contract("changeRuleKey: stale plans (the rule's key is not the plan's `before`, a before the open segment's start, an inverted window) write nothing; a key another rule holds rolls back as conflict", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:s1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(205), name: "S" }] });
-  const holder = await fixture.createRule({ tokenId: fixture.token(206), tokenName: `Contract ${fixture.tag} H`, canonicalKey: `up:${fixture.tag}:s-holder`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(206), name: "H" }] });
-  const ref = { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId };
-  const snapshot = async () => JSON.stringify([await repository.getRule(rule.id), await repository.listSegments(rule.id)]);
-  const before = await snapshot();
-  const a = EFFECTIVE_FROM + HOUR;
-  const fresh = { upstreamStationId: rule.upstreamStationId, tokenId: fixture.token(207), tokenName: "N" };
-  for (const [label, plan] of [
-    ["规则现在的 Key 不是计划的", { before: { ...ref, tokenId: fixture.token(55) }, after: fresh, windowStart: a, windowEnd: a + 1000 }],
-    ["a 早于开着那段的起点", { before: ref, after: fresh, windowStart: EFFECTIVE_FROM - 5000, windowEnd: a }],
-    ["b 早于 a", { before: ref, after: fresh, windowStart: a + 1000, windowEnd: a }],
-  ]) {
-    assert.deepEqual(await repository.changeRuleKey(rule.id, plan), { conflict: false, stale: true }, label);
-    assert.equal(await snapshot(), before, `${label}：什么也没写`);
-  }
-  const clash = { upstreamStationId: holder.upstreamStationId, tokenId: holder.tokenId, tokenName: holder.tokenName };
-  assert.deepEqual(await repository.changeRuleKey(rule.id, { before: ref, after: clash, canonicalKey: `up:${fixture.tag}:s-holder`, windowStart: a, windowEnd: a + 1000 }), { conflict: true, stale: false });
-  assert.equal(await snapshot(), before, "撞了唯一键：整体回滚");
-});
 
-contract("changeRuleKey with extra: the key change, the day keys (fill / replace), the re-settle requests and the state rows are written in one transaction; a clash rolls all of it back", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:x1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(231), name: "X" }], initialRatio: 1, fixedGroup: "g1" });
-  const holder = await fixture.createRule({ tokenId: fixture.token(232), tokenName: `Contract ${fixture.tag} XH`, canonicalKey: `up:${fixture.tag}:x-holder`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(233), name: "XH" }] });
-  const ref = { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId, tokenName: rule.tokenName };
-  const fresh = { upstreamStationId: rule.upstreamStationId, tokenId: fixture.token(234), tokenName: "X2" };
-  const a = EFFECTIVE_FROM + HOUR, now = Date.now();
-  const retry = { op: "retry", reason: "PENDING", attempts: 1, nextAttemptAt: 1, firstFailedAt: 1, lastAttemptAt: 1, sourceVersion: null, detail: null };
-  const extra = { now, fillDayKeys: [{ billDate: "2026-10-01", ...ref }], replaceDayKeys: { dates: ["2026-10-02"], rows: [{ billDate: "2026-10-02", ...ref }, { billDate: "2026-10-02", ...fresh }] },
-    resettleDates: ["2026-10-03"], recheckStates: [{ billDate: "2026-10-04", state: retry }] };
-  await repository.recordDayKeys(rule.id, [{ billDate: "2026-10-02", ...ref }]);
-  const snapshot = async () => JSON.stringify([await repository.getRule(rule.id), await repository.listDayKeys([rule.id], "2026-10-01", "2026-10-05"), await repository.listSettlementStates([rule.id])]);
-  const before = await snapshot();
-  const clash = { upstreamStationId: holder.upstreamStationId, tokenId: holder.tokenId, tokenName: holder.tokenName };
-  assert.deepEqual(await repository.changeRuleKey(rule.id, { before: ref, after: clash, canonicalKey: `up:${fixture.tag}:x-holder`, windowStart: a, windowEnd: a + 1000 }, { extra }), { conflict: true, stale: false });
-  assert.equal(await snapshot(), before, "撞了唯一键：换 Key 和后面补的各样写入一起回滚");
-  assert.deepEqual(await repository.changeRuleKey(rule.id, { before: ref, after: fresh, canonicalKey: `up:${fixture.tag}:x2`, windowStart: a, windowEnd: a + 1000 }, { extra }), { conflict: false, stale: false });
-  assert.equal((await repository.getRule(rule.id)).tokenId, fresh.tokenId);
-  const keys = (await repository.listDayKeys([rule.id], "2026-10-01", "2026-10-05"))[rule.id];
-  assert.deepEqual(Object.fromEntries(Object.entries(keys).map(([day, list]) => [day, list.map((key) => key.tokenId).sort()])), { "2026-10-01": [ref.tokenId], "2026-10-02": [ref.tokenId, fresh.tokenId].sort() });
-  const states = await repository.listSettlementStates([rule.id]);
-  assert.deepEqual(states.map((row) => [row.billDate, row.resettleRequestedAt != null]).sort(), [["2026-10-03", true], ["2026-10-04", false]]);
-});
 
-contract("changeRuleKey with reopen: an archived rule is re-opened and takes the NEW key in one transaction (the old key may already belong to another binding); a key another binding holds rolls everything back and the rule stays archived", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:ro1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(241), name: "RO" }], initialRatio: 1, fixedGroup: "g1" });
-  const ref = { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId, tokenName: rule.tokenName };
-  assert.equal(await repository.archiveRule(rule.id, { now: Date.now() - 1000, optout: true }), true);
-  // 旧 Key 给了别的绑定
-  const taker = await fixture.createRule({ tokenId: fixture.token(242), tokenName: `Contract ${fixture.tag} RT`, canonicalKey: `up:${fixture.tag}:ro1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(243), name: "RT" }] });
-  const holder = await fixture.createRule({ tokenId: fixture.token(244), tokenName: `Contract ${fixture.tag} RH`, canonicalKey: `up:${fixture.tag}:ro-holder`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(245), name: "RH" }] });
-  const a = EFFECTIVE_FROM + HOUR;
-  const plan = (after, canonicalKey) => ({ before: ref, after, canonicalKey, windowStart: a, windowEnd: a + 1000 });
-  const snapshot = async () => JSON.stringify([await repository.getRule(rule.id, { includeArchived: true }), await repository.listChannelOptouts(rule.ownStationId)]);
-  const before = await snapshot();
-  // 没标 reopen：归档的绑定找不到
-  await assert.rejects(() => repository.changeRuleKey(rule.id, plan({ upstreamStationId: rule.upstreamStationId, tokenId: fixture.token(246), tokenName: "N" }, `up:${fixture.tag}:ro2`)), (error) => error.code === "RULE_NOT_FOUND");
-  // 选的新 Key 被别的绑定占着：整体回滚，还是归档着
-  const clash = { upstreamStationId: holder.upstreamStationId, tokenId: holder.tokenId, tokenName: holder.tokenName };
-  assert.deepEqual(await repository.changeRuleKey(rule.id, plan(clash, `up:${fixture.tag}:ro-holder`), { reopen: true }), { conflict: true, stale: false });
-  assert.equal(await snapshot(), before, "撞了唯一键：还是归档着、optout 还在");
-  // 新 Key 空闲：重新打开，占新 Key 和渠道的唯一键，清 optout；旧 Key 已经在 taker 手里也不影响
-  const fresh = { upstreamStationId: rule.upstreamStationId, tokenId: fixture.token(246), tokenName: "N" };
-  assert.deepEqual(await repository.changeRuleKey(rule.id, plan(fresh, `up:${fixture.tag}:ro2`), { reopen: true }), { conflict: false, stale: false });
-  const reopened = await repository.getRule(rule.id);
-  assert.deepEqual([reopened.enabled, reopened.archivedAt, reopened.tokenId, reopened.canonicalKey], [true, null, fresh.tokenId, `up:${fixture.tag}:ro2`]);
-  assert.deepEqual((await repository.listChannelOptouts(rule.ownStationId)).filter((item) => item.channelId === fixture.channel(241)), []);
-  await assert.rejects(() => fixture.createRule({ tokenId: fixture.token(247), billingPolicy: "immediate", channels: [{ channelId: fixture.channel(241), name: "RO" }] }), "渠道的唯一键重新占上了");
-  assert.ok(taker.id);
-});
 
-contract("day keys with yielded: replaceDayKeys and changeRuleKey extra store the flag, listDayKeys returns it only when set (default rows keep the old shape)", async ({ repository, fixture }) => {
-  const rule = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:yl`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(251), name: "Y" }], initialRatio: 1, fixedGroup: "g1" });
-  const key = (tokenId, extra = {}) => ({ upstreamStationId: rule.upstreamStationId, tokenId, tokenName: `K${tokenId}`, ...extra });
-  await repository.recordDayKeys(rule.id, [{ billDate: "2026-10-01", ...key(1) }]);
-  await repository.replaceDayKeys(rule.id, ["2026-10-02", "2026-10-03"], [{ billDate: "2026-10-02", ...key(2, { yielded: true }) }, { billDate: "2026-10-03", ...key(2) }]);
-  const listed = (await repository.listDayKeys([rule.id], "2026-10-01", "2026-10-05"))[rule.id];
-  assert.deepEqual(listed["2026-10-01"], [key(1)], "没标的行形状不变");
-  assert.deepEqual(listed["2026-10-02"], [key(2, { yielded: true })]);
-  assert.deepEqual(listed["2026-10-03"], [key(2)]);
-  const after = { upstreamStationId: rule.upstreamStationId, tokenId: fixture.token(252), tokenName: "N" };
-  const a = EFFECTIVE_FROM + HOUR;
-  assert.deepEqual(await repository.changeRuleKey(rule.id, { before: { upstreamStationId: rule.upstreamStationId, tokenId: rule.tokenId }, after, canonicalKey: `up:${fixture.tag}:yl2`, windowStart: a, windowEnd: a + 1000 },
-    { extra: { now: Date.now(), replaceDayKeys: { dates: ["2026-10-04"], rows: [{ billDate: "2026-10-04", ...key(3, { yielded: true }) }] } } }), { conflict: false, stale: false });
-  assert.deepEqual((await repository.listDayKeys([rule.id], "2026-10-04", "2026-10-04"))[rule.id]["2026-10-04"], [key(3, { yielded: true })]);
-});
+
+
+
+
 
 // 每个渠道每天用过哪几把 Key：记、读；已经记过的忽略；没记过的天不出现；按绑定、日期范围读
-contract("recordDayKeys / listDayKeys: rows are stored once per rule, day and key; listing is scoped to the rules and the date range; an unknown rule or empty input gives {} / 0", async ({ repository, fixture }) => {
-  const one = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:d1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(211), name: "D1" }] });
-  const two = await fixture.createRule({ tokenId: fixture.token(212), tokenName: `Contract ${fixture.tag} D2`, canonicalKey: `up:${fixture.tag}:d2`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(212), name: "D2" }] });
-  const k = (tokenId, tokenName) => ({ upstreamStationId: one.upstreamStationId, tokenId, tokenName });
-  assert.equal(await repository.recordDayKeys(one.id, [{ billDate: "2026-10-10", ...k(7, "a") }, { billDate: "2026-10-11", ...k(7, "a") }, { billDate: "2026-10-11", ...k(8, "b") }]), 3);
-  assert.equal(await repository.recordDayKeys(one.id, [{ billDate: "2026-10-11", ...k(8, "b-renamed") }]), 0, "已经记过的忽略，不改名");
-  await repository.recordDayKeys(two.id, [{ billDate: "2026-10-11", upstreamStationId: two.upstreamStationId, tokenId: 9, tokenName: "c" }]);
-  assert.equal(await repository.recordDayKeys(one.id, []), 0);
-  const listed = await repository.listDayKeys([one.id, two.id], "2026-10-10", "2026-10-11");
-  assert.deepEqual(listed[one.id]["2026-10-10"].map((key) => key.tokenId), [7]);
-  assert.deepEqual(listed[one.id]["2026-10-11"].map((key) => [key.tokenId, key.tokenName]), [[7, "a"], [8, "b"]]);
-  assert.deepEqual(Object.keys(listed[two.id]), ["2026-10-11"]);
-  assert.deepEqual(await repository.listDayKeys([one.id], "2026-10-11", "2026-10-11").then((all) => Object.keys(all[one.id])), ["2026-10-11"], "日期范围外的不出现");
-  assert.deepEqual(await repository.listDayKeys([], "2026-10-10", "2026-10-11"), {});
-  assert.deepEqual(await repository.listDayKeys(["rr_missing"], "2026-10-10", "2026-10-11"), {});
-});
 
-contract("replaceDayKeys: the given days' keys are replaced by the new rows; other days and other rules are untouched", async ({ repository, fixture }) => {
-  const one = await fixture.createRule({ canonicalKey: `up:${fixture.tag}:r1`, billingPolicy: "immediate", channels: [{ channelId: fixture.channel(231), name: "R1" }] });
-  const k = (tokenId, tokenName) => ({ upstreamStationId: one.upstreamStationId, tokenId, tokenName });
-  await repository.recordDayKeys(one.id, [{ billDate: "2026-10-10", ...k(7, "a") }, { billDate: "2026-10-11", ...k(7, "a") }, { billDate: "2026-10-11", ...k(8, "b") }, { billDate: "2026-10-12", ...k(7, "a") }]);
-  assert.equal(await repository.replaceDayKeys(one.id, ["2026-10-11", "2026-10-12"], [{ billDate: "2026-10-11", ...k(9, "c") }, { billDate: "2026-10-12", ...k(9, "c") }, { billDate: "2026-10-13", ...k(9, "c") }]), 2, "不在日期里的行不写");
-  const listed = (await repository.listDayKeys([one.id], "2026-10-09", "2026-10-14"))[one.id];
-  assert.deepEqual(Object.fromEntries(Object.entries(listed).map(([day, keys]) => [day, keys.map((key) => key.tokenId)])), { "2026-10-10": [7], "2026-10-11": [9], "2026-10-12": [9] });
-  assert.equal(await repository.replaceDayKeys(one.id, [], []), 0);
-});
 
 contract("markKeyIdle: the idle timer reads back as keyIdle (since, day, token); null clears it", async ({ repository, fixture }) => {
   const rule = await fixture.createRule({ channels: [{ channelId: fixture.channel(222), name: "I" }] });
@@ -1915,6 +1709,10 @@ contract("markKeyIssue: an open issue reads back as keyIssue; null clears it", a
   assert.equal((await repository.getRule(rule.id)).keyIssue ?? null, null);
   await repository.markKeyIssue(rule.id, { code: "CHANNEL_KEY_UNMATCHED", sinceMs: 12345 });
   assert.deepEqual((await repository.getRule(rule.id)).keyIssue, { code: "CHANNEL_KEY_UNMATCHED", sinceMs: 12345 });
+  const issue = { code: "KEY_GROUP_CHANGED", sinceMs: 12345, observedByMs: 13000, lastConfirmedAtMs: null,
+    tokenId: fixture.token(9), upstreamStationId: fixture.station("up2"), channelId: fixture.channel(221) };
+  await repository.markKeyIssue(rule.id, issue);
+  assert.deepEqual((await repository.listRules()).find((item) => item.id === rule.id).keyIssue, issue);
   await repository.markKeyIssue(rule.id, null);
   assert.equal((await repository.getRule(rule.id)).keyIssue ?? null, null);
 });

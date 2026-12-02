@@ -9,6 +9,8 @@ async function route() {
   const hook = registerHooks({ load(url, context, nextLoad) {
     if (url.endsWith("/lib/api.js")) return { format: "module", shortCircuit: true,
       source: "export const withAuth = (handler) => handler; export const json = (value, status = 200) => Response.json(value, { status });" };
+    if (url.endsWith("/server/key-agent.js")) return { format: "module", shortCircuit: true,
+      source: "export const readKeyAgent = async (config) => { globalThis.__agentDestinationTest.push(config); return { ok: true }; }" };
     if (url.endsWith("/lib/providers.js")) return { format: "module", shortCircuit: true, source: [
       "export const STATION_TYPES = [{ value: \"newapi\" }, { value: \"newapi-key\" }, { value: \"fixed\" }];",
       "export async function queryStation(station) { globalThis.__stationTestCalls.push(station); return { result: { ok: true, latencyMs: 1, remaining: 1 } }; }",
@@ -60,4 +62,18 @@ test("测试读取：老数据里残留的、这种类型用不到的密钥，�
   assert.equal((await res.json()).ok, true);
   assert.deepEqual([calls.at(-1).accessToken, calls.at(-1).apiKey, calls.at(-1).password], ["tok-new", "", ""]);
   assert.doesNotMatch(JSON.stringify(calls), /leftover/);
+});
+
+test("测试读取服务仅对原来的地址沿用令牌", async (t) => {
+  const { POST } = await route();
+  globalThis.__agentDestinationTest = [];
+  t.after(() => { delete globalThis.__agentDestinationTest; delete globalThis.__stationTestCalls; });
+  const station = { ...saved, keyAgentUrl: "https://agent.test/old", keyAgentSecret: "fixture-old" };
+  const runtime = { store: { list: () => [station] } };
+  const ask = async (keyAgentUrl, keyAgentSecret) => (await (await POST(post({ stationId: station.id, isOwn: true, keyAgentUrl, keyAgentSecret }), runtime)).json()).keyAgent;
+  assert.equal((await ask("https://other.test", " ")).code, "ENDPOINT_CHANGED_SECRET_REQUIRED");
+  assert.equal(globalThis.__agentDestinationTest.length, 0);
+  assert.equal((await ask("https://agent.test:443/new", "")).ok, true);
+  assert.equal((await ask("https://other.test", "fixture-new")).ok, true);
+  assert.deepEqual(globalThis.__agentDestinationTest.map((config) => config.keyAgentSecret), ["fixture-old", "fixture-new"]);
 });
