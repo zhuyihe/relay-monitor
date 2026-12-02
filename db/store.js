@@ -3,12 +3,13 @@
 // 所有写通过 save() 串行化写透 MySQL——消费方（26 个端点/告警/日报）零改动。
 import { hashPassword } from "../lib/auth.js";
 import { normalizeOffPeriods } from "../lib/consume-log.js";
-import { ALERT_RULE_KEYS, CHANNEL_EVENT_KEYS, DEFAULT_RULES, UNNAMED_CHANNEL, resetNoRenewalAlertState } from "../lib/alert-rules.js";
+import { ALERT_RULE_KEYS, CHANNEL_EVENT_KEYS, CHANNEL_HEALTH_ALERT_RULES, DEFAULT_RULES, UNNAMED_CHANNEL, resetNoRenewalAlertState } from "../lib/alert-rules.js";
 import { createHash, randomBytes } from "node:crypto";
 import { onboardingBaseUrl, UPSTREAM_SECRET_FIELDS } from "../lib/channel-onboarding.js";
 import { endpointChangedError, endpointKey, sameEndpoint, staleSecrets } from "../lib/endpoint.js";
 import { knownChannelConfig, resolveChannelConfig } from "../lib/notify.js";
-import { assertKeyAgentSecretStrength, assertKeyAgentUrl } from "./secrets.js";
+import { CHANNEL_HEALTH_DEFAULTS } from "../lib/channel-health.js";
+import { assertKeyAgentSecretStrength, assertKeyAgentUrl, CHANNEL_HEALTH_PROBE_SECRET, secretError } from "./secrets.js";
 import { canOpen, hasSecretValue, isCiphertext, META_SECRETS, metaAad, openText, sealText, secretSlots, secretText, secretValue } from "./secrets.js";
 
 export const ACCOUNT_USE_VALUES = Object.freeze(["only_mine", "elsewhere", "unsure"]);
@@ -56,6 +57,7 @@ function authorizationMarker(value, authVersion, type) {
 }
 
 const DEFAULT_SETTINGS = {
+  ...CHANNEL_HEALTH_DEFAULTS,
   refreshIntervalSec: 60, // 后台自动刷新间隔
   lowBalanceUsd: 5, // 全局低余额告警阈值（美元）
   // null 表示永久保留；有限期限只影响原始监测快照，不影响日汇总。
@@ -226,12 +228,14 @@ export class Store {
     this.data = {
       stations,
       settings: { ...DEFAULT_SETTINGS, ...(meta.settings || {}) },
+      channelHealthProbeToken: metaSecrets[CHANNEL_HEALTH_PROBE_SECRET] ?? null,
       auth: meta.auth || null,
       notifications: {
         channels,
         rules: { ...DEFAULT_RULES, ...(meta.notifications?.rules || {}) },
       },
     };
+    delete metaSecrets[CHANNEL_HEALTH_PROBE_SECRET];
     this._metaSecrets = metaSecrets;
     // 一次性迁移（决定 1，总指挥 10-26 定）：V1-a 没有「算应付成本」的界面开关，库里存着的 false 不可能是用户自己选的——
     // 任何一次保存设置都会把整份 settings 写回去，V1-a 上线期间保存过设置的站，库里就留着这个 false。没有迁移标记、
@@ -352,12 +356,14 @@ export class Store {
 
   _openMetaSecrets(meta) {
     const values = {};
-    for (const { key, label, rotate } of META_SECRETS) {
+    for (const { key, label, rotate, optional } of META_SECRETS) {
       const value = meta[key];
       if (isCiphertext(value)) {
         const text = openText(this._secretKey, value, metaAad(key), label);
         this._sealed.set(metaAad(key), { text, sealed: value });
         values[key] = secretValue(text);
+      } else if (optional) {
+        values[key] = null;
       } else if (value && !(this._secretKey && rotate)) {
         values[key] = String(value);
       } else {
@@ -389,8 +395,9 @@ export class Store {
     }
     const meta = {};
     for (const { key } of META_SECRETS) {
-      if (!hasSecretValue(this._metaSecrets[key])) continue;
-      meta[key] = this._sealOne(metaAad(key), secretText(this._metaSecrets[key]));
+      const value = key === CHANNEL_HEALTH_PROBE_SECRET ? data.channelHealthProbeToken : this._metaSecrets[key];
+      if (!hasSecretValue(value)) continue;
+      meta[key] = this._sealOne(metaAad(key), secretText(value));
       used.add(metaAad(key));
     }
     for (const aad of this._sealed.keys()) if (!used.has(aad)) this._sealed.delete(aad);
@@ -413,6 +420,9 @@ export class Store {
         );
       } else {
         await conn.query("DELETE FROM stations");
+      }
+      if (this.data.channelHealthProbeToken && !data.channelHealthProbeToken) {
+        await conn.query("DELETE FROM meta WHERE k = ?", [CHANNEL_HEALTH_PROBE_SECRET]);
       }
       const metas = [
         ["settings", JSON.stringify(data.settings)],
@@ -440,8 +450,16 @@ export class Store {
     return this.data.settings;
   }
 
-  async updateSettings(patch) {
+  get channelHealthProbeToken() {
+    return this.data.channelHealthProbeToken ?? null;
+  }
+
+  async updateSettings({ channelHealthProbeToken, ...patch }) {
+    if (channelHealthProbeToken && !this._secretKey) {
+      throw secretError("SECRET_KEY_MISSING", "保存渠道测活令牌需要配置加密密钥");
+    }
     return this._saveChange(() => {
+      const nextToken = channelHealthProbeToken === undefined ? this.channelHealthProbeToken : channelHealthProbeToken;
       // dailyReport 做字段级合并与校验，保留 lastSent
       if (patch.dailyReport && typeof patch.dailyReport === "object") {
         const cur = this.data.settings.dailyReport || DEFAULT_SETTINGS.dailyReport;
@@ -468,8 +486,8 @@ export class Store {
       }
       const settings = { ...this.data.settings, ...patch };
       return {
-        data: { ...this.data, settings },
-        publish: () => { this.data.settings = settings; },
+        data: { ...this.data, settings, channelHealthProbeToken: nextToken },
+        publish: () => { Object.assign(this.data, { settings, channelHealthProbeToken: nextToken }); },
         value: settings,
       };
     });
@@ -584,6 +602,7 @@ export class Store {
       // 用户余额提醒（server/user-ops.js，告警中心「用户」一组）：两个开关，只有明确给 true 才开
       if ("onUserExhaust" in patch) r.onUserExhaust = patch.onUserExhaust === true;
       if ("onUserEta" in patch) r.onUserEta = patch.onUserEta === true;
+      for (const { key } of CHANNEL_HEALTH_ALERT_RULES) if (key in patch) r[key] = patch[key] === true;
       if ("etaDays" in patch) {
         const v = Number(patch.etaDays);
         // 非法输入保留原值；下限 1 小时（阈值支持按小时配置）

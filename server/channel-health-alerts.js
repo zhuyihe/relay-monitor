@@ -1,0 +1,59 @@
+import { BRAND } from "../lib/brand.js";
+import { CHANNEL_HEALTH_ALERT_RULES, DEFAULT_RULES } from "../lib/alert-rules.js";
+import { channelsForEvent } from "../lib/alerts.js";
+import { aggregateChannelHealth, channelHealthGroupMembers } from "./channel-health-view.js";
+
+const [autoDisabled, probeFailed, recovered] = CHANNEL_HEALTH_ALERT_RULES;
+const isProbeFailure = (item) => item.channelStatus === 1 && item.failedModelCount > 0;
+const isAutoDisabled = (item) => item.healthState === "auto_disabled";
+
+export async function reconcileChannelHealthAlerts(rt, repository, notify, sourceId, items, now) {
+  const ruleId = `ch_health:${sourceId.toString("hex").slice(0, 22)}`;
+  const previous = new Map((await repository.listAlertStates(ruleId)).map((row) => [row.event_code, row]));
+  const rules = rt.store.rules || DEFAULT_RULES;
+  const cooldown = (rules.renotifyHours ?? DEFAULT_RULES.renotifyHours) * 3600000;
+  const members = channelHealthGroupMembers(items), recoveredItems = new Map(), sends = [];
+  const targetsFor = (rule) => rules[rule.key] === false ? [] : channelsForEvent(rt.store.channels, rules, rule.ev);
+  function queue(rule, affected, channels) {
+    if (!channels.length) return;
+    const ids = affected.slice(0, 12).map(({ channelId }) => `#${channelId}`).join("、");
+    const modelCount = rule === probeFailed ? new Set(affected.flatMap((item) => item.failedModels)).size : 0;
+    sends.push({ channels, title: `【${BRAND.name}告警】${rule.text}`,
+      body: [`影响渠道：${ids}（共 ${affected.length} 个）`, modelCount ? `影响模型：${modelCount} 个` : "", BRAND.notificationSignature].filter(Boolean).join("\n") });
+  }
+
+  for (const [rule, matches] of [[autoDisabled, isAutoDisabled], [probeFailed, isProbeFailure]]) {
+    const prefix = `${rule.ev}:`, targets = targetsFor(rule);
+    const active = [...previous.keys()].filter((key) => key.startsWith(prefix) && previous.get(key).active);
+    const groups = aggregateChannelHealth(items.filter(matches), active.map((key) => key.slice(prefix.length)));
+    const live = new Set();
+    for (const group of groups) {
+      // event_code 最长 64 字符，事件名和分组都用固定长度内部标识。
+      const code = prefix + group.id;
+      live.add(code);
+      const earlier = previous.get(code);
+      const firstSeenAt = earlier?.active ? Number(earlier.first_seen_at) : now;
+      const lastNotifiedAt = earlier?.active && earlier.last_notified_at != null ? Number(earlier.last_notified_at) : null;
+      if (lastNotifiedAt != null && (!cooldown || now - lastNotifiedAt < cooldown)) continue;
+      if (!targets.length && earlier?.active) continue;
+      await repository.setAlertState(ruleId, code, { active: true, firstSeenAt, lastSeenAt: now,
+        lastNotifiedAt: targets.length ? now : lastNotifiedAt, recoveredAt: null });
+      queue(rule, group.items, targets);
+    }
+    for (const code of active) {
+      if (live.has(code)) continue;
+      const earlier = previous.get(code);
+      const group = members.get(code.slice(prefix.length));
+      if (group?.items.some((item) => isAutoDisabled(item) || isProbeFailure(item))) continue;
+      const successful = (group?.items || []).filter((item) => item.channelStatus === 1 && item.lastSuccessAt >= Number(earlier.first_seen_at));
+      // New API 恢复启用后等一次成功测活，周期尚未到时保留原告警。
+      if (!successful.length && group?.items.some((item) => item.channelStatus === 1)) continue;
+      await repository.setAlertState(ruleId, code, { active: false, firstSeenAt: Number(earlier.first_seen_at), lastSeenAt: now,
+        lastNotifiedAt: earlier.last_notified_at, recoveredAt: successful.length ? now : null });
+      if (earlier.last_notified_at != null) for (const item of successful) recoveredItems.set(item.channelId, item);
+    }
+  }
+  const recoveryTargets = targetsFor(recovered);
+  for (const group of aggregateChannelHealth([...recoveredItems.values()])) queue(recovered, group.items, recoveryTargets);
+  await Promise.all(sends.map(({ channels, title, body }) => notify(channels, title, body)));
+}

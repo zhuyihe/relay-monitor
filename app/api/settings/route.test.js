@@ -80,3 +80,32 @@ test("PUT /api/settings 带 ownErrorLog（「读取错误日志」，模型供�
   assert.equal((await (await put({ ownErrorLog: "no" })).json()).settings.ownErrorLog, true, "只认真正的 false 才关");
   assert.equal((await (await put({ ownErrorLog: true })).json()).settings.ownErrorLog, true);
 });
+
+test("渠道健康设置校验和探测令牌写入只返回是否已配置", async () => {
+  const { GET, PUT } = await settingsRoute();
+  const rt = runtime();
+  const update = rt.store.updateSettings;
+  rt.store.updateSettings = async ({ channelHealthProbeToken, ...patch }) => {
+    if (channelHealthProbeToken !== undefined) rt.store.channelHealthProbeToken = channelHealthProbeToken;
+    return update(patch);
+  };
+  const put = (body) => PUT(new Request("http://x/api/settings", { method: "PUT", body: JSON.stringify(body) }), rt);
+  assert.equal((await put({ channelHealthIntervalMinutes: 1 })).status, 400);
+  assert.equal((await put({ channelHealthEnabled: "true" })).status, 400);
+  assert.equal((await put({ channelHealthProbeUserId: "abc" })).status, 400);
+  rt.store.secretsEncrypted = false;
+  assert.equal((await put({ channelHealthProbeToken: "private-probe-value" })).status, 400);
+  rt.store.secretsEncrypted = true;
+  const response = await put({ channelHealthEnabled: true, channelHealthIntervalMinutes: 45, channelHealthProbeToken: "private-probe-value", channelHealthProbeUserId: "42" });
+  const raw = await response.text();
+  assert.doesNotMatch(raw, /private-probe-value|channelHealthProbeToken"/);
+  const result = JSON.parse(raw);
+  assert.equal(result.settings.channelHealthIntervalMinutes, 45);
+  assert.equal(result.settings.channelHealthProbeUserId, "42");
+  assert.equal(result.channelHealthHasProbeToken, true);
+  const get = await GET(new Request("http://x/api/settings"), rt);
+  const snapshot = await get.text();
+  assert.equal(JSON.parse(snapshot).channelHealthHasProbeToken, true);
+  assert.doesNotMatch(snapshot, /private-probe-value|channelHealthProbeToken"/);
+  assert.equal((await (await put({ channelHealthProbeToken: null })).json()).channelHealthHasProbeToken, false);
+});

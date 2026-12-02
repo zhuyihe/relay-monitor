@@ -68,6 +68,13 @@ export const COPY = Object.freeze({
     etaLabel: "重点用户快用完的提醒天数",
     etaUnit: "重点用户快用完的提醒天数的单位",
   }),
+  channelHealth: Object.freeze({
+    group: "渠道健康",
+    hint: "主动测活或同步渠道目录时发现异常自动通知；同一个上游下多条渠道同时故障会合并成一条发送。",
+    autoDisabledDesc: "渠道在自营站点被自动停用时通知",
+    probeFailedDesc: "渠道连续两次测活失败时通知（开启定时探测后自动检查）",
+    recoveredDesc: "渠道从自动停用或测活故障恢复正常后通知",
+  }),
   // 提醒节奏
   pace: "提醒节奏",
   paceHint: "对所有打开的提醒都有效。",

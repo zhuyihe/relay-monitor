@@ -1,0 +1,88 @@
+import { CHANNEL_HEALTH_RETENTION_MS, CHANNEL_HEALTH_RECORD_LIMIT } from "../channel-health-store.js";
+import { channelHealthModelState } from "../../lib/channel-health.js";
+
+export const HEALTH_NOW = Date.UTC(2026, 10, 1, 0, 0);
+export const MODEL = "gpt-4o-mini";
+export const OK = { success: true, latencyMs: 250, reasonCode: null };
+export const FAIL = { success: false, latencyMs: null, reasonCode: "NO_USABLE_KEY" };
+export const channel = (id, attrs) => ({ id, name: `渠道 ${id}`, status: 1, models: [MODEL], ...attrs });
+
+export function memoryChannelHealthStore() {
+  const saved = new Map(), attempts = new Map();
+  function collection(target, source) {
+    const key = source.toString("hex");
+    if (!target.has(key)) target.set(key, new Map());
+    return target.get(key);
+  }
+  const attemptKey = (a) => JSON.stringify([a.channelId, a.triggerKind, a.slotMs, a.model, a.attemptNo]);
+  const compareModels = (a, b) => Buffer.compare(Buffer.from(a.model), Buffer.from(b.model));
+  const ordered = (a, b) => b.slotMs - a.slotMs || b.triggerKind - a.triggerKind || compareModels(b, a) || b.attemptNo - a.attemptNo;
+  return {
+    async states(source, id) {
+      return structuredClone(new Map([...collection(saved, source)].filter(([key]) => id == null || key === id)));
+    },
+    async updateConfig(source, id, patch) {
+      const configs = collection(saved, source);
+      const prior = configs.get(id) || { autoEnabled: true, testModels: null, state: {} };
+      for (const [key, value] of Object.entries(patch)) if (value !== undefined) prior[key] = value;
+      configs.set(id, prior);
+      return { autoEnabled: prior.autoEnabled, testModels: prior.testModels };
+    },
+    async record(source, attempt, transition) {
+      const rows = collection(attempts, source), configs = collection(saved, source), key = attemptKey(attempt);
+      const config = configs.get(attempt.channelId) || { autoEnabled: true, testModels: null, state: {} };
+      if (rows.has(key)) return config.state;
+      const next = { models: { ...config.state.models, [attempt.model]: transition(channelHealthModelState(config.state, attempt.model) ?? {}) } };
+      configs.set(attempt.channelId, { ...config, state: next });
+      rows.set(key, { ...attempt });
+      return next;
+    },
+    async scheduled(source, ids, start, end) {
+      return [...collection(attempts, source).values()].filter((a) => ids.includes(a.channelId) && a.triggerKind === 0 && a.slotMs >= start && a.slotMs < end);
+    },
+    async jobAttempts(source, channelId, triggerKind, slotMs) {
+      return [...collection(attempts, source).values()]
+        .filter((a) => a.channelId === channelId && a.triggerKind === triggerKind && a.slotMs === slotMs)
+        .sort((a, b) => compareModels(a, b) || a.attemptNo - b.attemptNo);
+    },
+    async records(source, id, from, cursor, model = null) {
+      return [...collection(attempts, source).values()].filter((a) =>
+        a.channelId === id && a.slotMs >= from && (model == null || a.model === model) && (!cursor || ordered(a, cursor) > 0))
+        .sort(ordered).slice(0, CHANNEL_HEALTH_RECORD_LIMIT + 1);
+    },
+    async cleanup(now) {
+      for (const rows of attempts.values()) for (const [key, row] of rows) if (row.slotMs < now - CHANNEL_HEALTH_RETENTION_MS) rows.delete(key);
+    },
+  };
+}
+
+export function healthFixture(channels = [channel(1)]) {
+  const own = { id: "own", isOwn: true, type: "newapi", baseUrl: "https://own.test" };
+  const upstream = { id: "up", type: "newapi", name: "已核验上游", baseUrl: "https://up.test",
+    verifiedIdentity: { provider: "newapi", baseUrl: "https://up.test", accountId: "17" } };
+  const catalogue = { verified: true, stale: false, syncedAt: HEALTH_NOW - 1000, ownSource: { stationId: own.id, namespaceKey: "one" }, channels };
+  const stations = new Map([[own.id, own], [upstream.id, upstream]]);
+  const rt = {
+    store: {
+      get: (id) => stations.get(id), list: () => [...stations.values()],
+      settings: { channelHealthEnabled: true },
+      channels: [{ id: "notice" }], rules: { renotifyHours: 24 },
+    },
+    channelOnboarding: {
+      getSourceCatalogue: () => catalogue,
+      getMonitorLinks: () => catalogue.channels.map(({ id }) => ({ ownStationId: own.id, channelId: id, stationId: upstream.id })),
+      getRuleSource: () => ({ status: "confirmed" }),
+    },
+  };
+  const alerts = new Map(), notifications = [];
+  const alertRepository = {
+    listAlertStates: async (namespace) => [...(alerts.get(namespace)?.values() || [])],
+    setAlertState: async (namespace, event_code, next) => {
+      if (!alerts.has(namespace)) alerts.set(namespace, new Map());
+      alerts.get(namespace).set(event_code, { event_code, active: next.active, first_seen_at: next.firstSeenAt, last_notified_at: next.lastNotifiedAt });
+    },
+  };
+  const store = memoryChannelHealthStore();
+  const notify = async (...args) => { notifications.push(args); };
+  return { rt, catalogue, stations, store, notifications, alertRepository, notify };
+}

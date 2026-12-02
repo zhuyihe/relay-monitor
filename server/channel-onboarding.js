@@ -264,15 +264,18 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
     };
   }
 
-  function getSourceCatalogue() {
+  function getSourceCatalogue({ copyChannels = true } = {}) {
     const source = catalogue?.ownSource;
     return {
+      verified: !!source && catalogue.ownStationId === own()?.id && catalogue.sourceVersion === sourceVersion(),
       ownSource: source ? { stationId: source.stationId, provider: source.provider, baseUrl: source.baseUrl,
         accountId: source.accountId, namespaceKey: source.namespaceKey } : null,
       sourceVersion: sourceVersion(), syncedAt: catalogue?.syncedAt || null, stale: stale(),
       totalValidated: catalogue?.totalValidated === true, catalogueTotal: catalogue?.catalogueTotal ?? null,
-      channels: (catalogue?.channels || []).map((channel) => ({ id: channel.id, name: channel.name, type: channel.type,
-        status: channel.status, baseUrl: channel.baseUrl, groups: [...(channel.groups || [])], revision: channel.revision, missing: !!channel.missing })),
+      channels: !copyChannels ? catalogue?.channels || [] : (catalogue?.channels || []).map((channel) => ({ id: channel.id, name: channel.name, type: channel.type,
+        status: channel.status, baseUrl: channel.baseUrl, groups: [...(channel.groups || [])],
+        models: [...(channel.models || [])], testModel: channel.testModel ?? null, autoBan: channel.autoBan ?? null,
+        statusTime: channel.statusTime ?? null, revision: channel.revision, missing: !!channel.missing })),
     };
   }
 
@@ -771,8 +774,9 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
 
   function catalogueContent(value) {
     if (!value) return null;
-    const { syncedAt, ...content } = value;
-    return JSON.stringify(content);
+    const { syncedAt, channels, ...content } = value;
+    // 测活配置和结果时间不影响对账的来源判断。
+    return JSON.stringify([content, channels.map(({ models, testModel, autoBan, statusTime, ...channel }) => channel)]);
   }
 
   async function sync() {
@@ -787,6 +791,8 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
         const channels = await queryChannels(connection);
         const nextChannels = channels.map((channel) => ({
           id: Number(channel.id), name: String(channel.name || ""), type: channel.type, status: channel.status,
+          models: channel.models || [], testModel: channel.testModel ?? null, autoBan: channel.autoBan ?? null,
+          statusTime: channel.statusTime ?? null,
           baseUrl: channel.baseUrl, groups: channel.groups || [], revision: revisionOf(ownSource.namespaceKey, channel), missing: false,
         }));
         await withSourceLock(null, () => stationLock([station.id], async () => {
@@ -810,6 +816,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
           // 刚读到的这份就是最新的渠道列表：写进共用的缓存（利润、模型供需、对账读渠道列表都用它），不再清掉让它们各读一遍
           seedOwnChannelList(rt, station, channels);
         }));
+        if (rt.store.settings?.channelHealthEnabled) rt.channelHealth?.wake();
       } catch (error) { syncError = failure(error, [connection]); syncErrorCode = failureCode(error, [connection], "SYNC_FAILED"); }
       return list();
     })().finally(() => { rt._channelOnboardingSync = null; });

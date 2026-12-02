@@ -1036,6 +1036,11 @@ export class ReconciliationRepository {
     return Number(result?.affectedRows) || 0;
   }
 
+  async listAlertStates(ruleId) {
+    const [rows] = await this.pool.query("SELECT * FROM reconciliation_alert_state WHERE rule_id = ?", [ruleId]);
+    return rows;
+  }
+
   async getAlertState(ruleId, eventCode) {
     const [rows] = await this.pool.query(
       "SELECT * FROM reconciliation_alert_state WHERE rule_id = ? AND event_code = ?",

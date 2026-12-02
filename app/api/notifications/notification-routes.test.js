@@ -2,9 +2,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { UNNAMED_CHANNEL } from "../../../lib/alert-rules.js";
+import { CHANNEL_HEALTH_ALERT_RULES, UNNAMED_CHANNEL } from "../../../lib/alert-rules.js";
 import { NOTIFY_KEYWORD } from "../../../lib/brand.js";
 import { errorText } from "../../../lib/error-copy.js";
+import { Store } from "../../../db/store.js";
+import { fakePool } from "../../../db/test-support/fake-pool.js";
 
 async function load(path) {
   const hook = registerHooks({ load(url, context, nextLoad) {
@@ -25,6 +27,39 @@ test("GET /api/notifications：密钥换成空串，另给 hasSecret", async () 
   assert.deepEqual(body.channels[0].config, { botToken: "", chatId: "42", apiBase: "" });
   assert.deepEqual(body.channels[0].hasSecret, { botToken: true });
   assert.doesNotMatch(JSON.stringify(body), /abc-token/);
+});
+
+test("渠道健康三条规则从告警页逐项保存开关和接收渠道，重载 Store 后保持", async (t) => {
+  const { PUT } = await load("./rules/route.js");
+  const { GET } = await load("./route.js");
+  const channels = [channel(), { ...channel(), id: "c2" }];
+  const pool = fakePool([], channels);
+  const conn = await pool.getConnection();
+  let persisted;
+  t.mock.method(conn, "query", async (sql, params) => {
+    if (sql.startsWith("INSERT INTO meta")) persisted = JSON.parse(params[0].find(([key]) => key === "notifications")[1]);
+    return [[]];
+  });
+  const store = await new Store(pool).load();
+  const put = async (body) => {
+    const response = await PUT(new Request("https://local.test/api/notifications/rules", { method: "PUT", body: JSON.stringify(body) }), { store });
+    assert.equal(response.status, 200);
+    return (await response.json()).rules;
+  };
+  const bindings = [["c1"], ["c2"], ["c1", "c2"]];
+  for (const [index, { key, ev }] of CHANNEL_HEALTH_ALERT_RULES.entries()) {
+    assert.equal(store.rules[key], true);
+    assert.deepEqual((await put({ channelsFor: { [ev]: bindings[index] } })).channelsFor[ev], bindings[index]);
+    assert.equal((await put({ [key]: false }))[key], false);
+  }
+  const restarted = await new Store(fakePool([], persisted.channels, {}, persisted.rules)).load();
+  const response = await GET(new Request("https://local.test/api/notifications"), { store: restarted });
+  const { rules } = await response.json();
+  for (const [index, { key, ev }] of CHANNEL_HEALTH_ALERT_RULES.entries()) {
+    assert.equal(rules[key], false);
+    assert.deepEqual(rules.channelsFor[ev], bindings[index]);
+  }
+  assert.equal(rules.onLow, true);
 });
 
 test("POST /api/notifications/test：留空的密钥用已保存的补齐；换了地址的站点不补；类型不能改", async (t) => {

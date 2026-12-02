@@ -1,0 +1,155 @@
+import { createHash } from "node:crypto";
+import { CHANNEL_HEALTH_DAY_MS, CHANNEL_HEALTH_TRIGGER, channelHealthModelState } from "../lib/channel-health.js";
+
+export function channelHealthSourceId(ownStationId, namespace) {
+  return createHash("sha256").update(JSON.stringify([ownStationId, namespace])).digest();
+}
+
+export const CHANNEL_HEALTH_RECORD_LIMIT = 32;
+export const CHANNEL_HEALTH_RETENTION_MS = 14 * CHANNEL_HEALTH_DAY_MS;
+const EXPIRY_BATCH_SIZE = 2000;
+const EXPIRY_BATCHES = 5;
+
+const asJson = (value) => (typeof value === "string" ? JSON.parse(value) : value) ?? null;
+const stateOf = (row) => ({
+  autoEnabled: row.auto_enabled !== 0,
+  testModels: asJson(row.test_models),
+  state: asJson(row.state_json) ?? {},
+});
+
+const attemptOf = (row) => ({
+  channelId: row.channel_id,
+  triggerKind: row.trigger_kind,
+  slotMs: Number(row.slot_ms),
+  attemptNo: row.attempt_no,
+  observedAtMs: Number(row.observed_at_ms),
+  model: row.model,
+  outcome: row.outcome,
+  latencyMs: row.latency_ms,
+  reasonCode: row.reason_code,
+});
+
+export class ChannelHealthStore {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  async states(sourceId, channelId) {
+    const [rows] = channelId == null
+      ? await this.pool.query("SELECT * FROM channel_health_state WHERE source_id = ?", [sourceId])
+      : await this.pool.query("SELECT * FROM channel_health_state WHERE source_id = ? AND channel_id = ?", [sourceId, channelId]);
+    return new Map(rows.map((row) => [row.channel_id, stateOf(row)]));
+  }
+
+  async updateConfig(sourceId, channelId, { autoEnabled, testModels }) {
+    await this.pool.query(
+      `INSERT INTO channel_health_state (source_id, channel_id, auto_enabled, test_models)
+       VALUES (?, ?, COALESCE(?, 1), ?)
+       ON DUPLICATE KEY UPDATE auto_enabled = COALESCE(?, auto_enabled),
+         test_models = IF(?, VALUES(test_models), test_models)`,
+      [sourceId, channelId, autoEnabled ?? null, testModels == null ? null : JSON.stringify(testModels),
+        autoEnabled ?? null, testModels !== undefined]
+    );
+    const { state, ...config } = (await this.states(sourceId, channelId)).get(channelId);
+    return config;
+  }
+
+  // 状态行是同渠道写入的锁。只在读最新状态、插入本次尝试和更新状态期间持有。
+  async record(sourceId, attempt, transition) {
+    const { channelId, triggerKind, slotMs, attemptNo, observedAtMs, model, outcome, latencyMs, reasonCode } = attempt;
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query(
+        `INSERT INTO channel_health_state (source_id, channel_id) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE channel_id = VALUES(channel_id)`, [sourceId, channelId]
+      );
+      const [rows] = await conn.query(
+        "SELECT state_json FROM channel_health_state WHERE source_id = ? AND channel_id = ? FOR UPDATE", [sourceId, channelId]
+      );
+      const prior = asJson(rows[0].state_json) ?? {};
+      const [existing] = await conn.query(
+        "SELECT attempt_no FROM channel_health_attempts WHERE source_id = ? AND channel_id = ? AND trigger_kind = ? AND slot_ms = ? AND model = ? AND attempt_no = ?",
+        [sourceId, channelId, triggerKind, slotMs, model, attemptNo]
+      );
+      if (existing.length) {
+        await conn.commit();
+        return prior;
+      }
+      await conn.query(
+        `INSERT INTO channel_health_attempts
+         (source_id, channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sourceId, channelId, triggerKind, slotMs, attemptNo, observedAtMs, model, outcome, latencyMs, reasonCode]
+      );
+      const next = { models: { ...prior.models, [model]: transition(channelHealthModelState(prior, model) ?? {}) } };
+      await conn.query("UPDATE channel_health_state SET state_json = ? WHERE source_id = ? AND channel_id = ?",
+        [JSON.stringify(next), sourceId, channelId]);
+      await conn.commit();
+      return next;
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async scheduled(sourceId, channelIds, startMs, endMs) {
+    if (!channelIds.length) return [];
+    const [rows] = await this.pool.query(
+      `SELECT channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code
+       FROM channel_health_attempts WHERE source_id = ? AND channel_id IN (?) AND trigger_kind = ? AND slot_ms >= ? AND slot_ms < ?`,
+      [sourceId, channelIds, CHANNEL_HEALTH_TRIGGER.scheduled, startMs, endMs]
+    );
+    return rows.map(attemptOf);
+  }
+
+  async jobAttempts(sourceId, channelId, triggerKind, slotMs) {
+    const [rows] = await this.pool.query(
+      `SELECT * FROM channel_health_attempts WHERE source_id = ? AND channel_id = ? AND trigger_kind = ? AND slot_ms = ?
+       ORDER BY model, attempt_no`,
+      [sourceId, channelId, triggerKind, slotMs]
+    );
+    return rows.map(attemptOf);
+  }
+
+  async records(sourceId, channelId, fromMs, cursor, model = null) {
+    const limit = CHANNEL_HEALTH_RECORD_LIMIT;
+    const lists = await Promise.all(Object.values(CHANNEL_HEALTH_TRIGGER).map(async (kind) => {
+      const values = [sourceId, channelId, kind, fromMs];
+      const filters = [];
+      if (model != null) {
+        filters.push("AND model = ?");
+        values.push(model);
+      }
+      if (cursor) {
+        filters.push(kind > cursor.triggerKind ? "AND slot_ms < ?" : "AND slot_ms <= ?");
+        values.push(cursor.slotMs);
+        if (kind === cursor.triggerKind) {
+          filters.push("AND (slot_ms < ? OR (model, attempt_no) < (?, ?))");
+          values.push(cursor.slotMs, cursor.model, cursor.attemptNo);
+        }
+      }
+      const [rows] = await this.pool.query(
+        `SELECT * FROM channel_health_attempts WHERE source_id = ? AND channel_id = ? AND trigger_kind = ? AND slot_ms >= ?
+         ${filters.join(" ")} ORDER BY slot_ms DESC, model DESC, attempt_no DESC LIMIT ${limit + 1}`, values
+      );
+      return rows.map(attemptOf);
+    }));
+    return lists.flat().sort((a, b) => b.slotMs - a.slotMs || b.triggerKind - a.triggerKind)
+      .slice(0, limit + 1);
+  }
+
+  async cleanup(now) {
+    let count = 0;
+    for (let i = 0; i < EXPIRY_BATCHES; i++) {
+      const [result] = await this.pool.query(
+        `DELETE FROM channel_health_attempts WHERE slot_ms < ? ORDER BY slot_ms LIMIT ${EXPIRY_BATCH_SIZE}`, [now - CHANNEL_HEALTH_RETENTION_MS]
+      );
+      count += result.affectedRows;
+      if (result.affectedRows < EXPIRY_BATCH_SIZE) break;
+    }
+    return count;
+  }
+}

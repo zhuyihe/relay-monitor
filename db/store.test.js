@@ -409,7 +409,8 @@ test("删除渠道时清理告警绑定与日报渠道里的死 id", async () =>
 test("加载旧规则时补齐渠道绑定字段且不共享默认对象", async () => {
   const a = await new Store(fakePool()).load();
   const b = await new Store(fakePool()).load();
-  assert.deepEqual(a.rules.channelsFor, { low: [], exhaust: [], error: [], recover: [], eta: [], userExhaust: [], userEta: [] });
+  assert.deepEqual(a.rules.channelsFor, { low: [], exhaust: [], error: [], recover: [], eta: [], userExhaust: [], userEta: [],
+    channelAutoDisabled: [], channelProbeFailed: [], channelRecovered: [] });
   a.rules.channelsFor.low.push("x");
   assert.deepEqual(b.rules.channelsFor.low, []);
 });

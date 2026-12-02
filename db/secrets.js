@@ -39,11 +39,14 @@ const DERIVED_PATHS = new Set(["balance.account"]);
 // - 会话密钥：签登录 Cookie 用
 // - 账单身份密钥：Sub2API 账单能力存进库时用它包一层 HMAC（lib/billing-capability-storage.js），升级时 db/pool.js 的 rehashBillingCapabilities 用它包旧格式的行。
 //   不能换新，换了库里存的能力就都对不上了
+export const CHANNEL_HEALTH_PROBE_SECRET = "channel_health_probe_token";
 export const META_SECRETS = Object.freeze([
   Object.freeze({ key: "session_secret", label: "会话密钥", rotate: true,
     rotated: "会话密钥已换新，之前登录的设备要重新登录", reset: "下次启动时重新生成，所有设备要重新登录" }),
   Object.freeze({ key: "billing_identity_key", label: "账单身份密钥", rotate: false,
     reset: "下次启动时重新生成。Sub2API 上游能不能按 Key 读账单要重新确认，有消费的那天会自动确认；在那之前，没有消费的日子每日利润算不出来，过后也不会自动补算" }),
+  Object.freeze({ key: CHANNEL_HEALTH_PROBE_SECRET, label: "渠道测活令牌", optional: true,
+    reset: "下次启动时改用自营站点的访问令牌" }),
 ]);
 
 // 这些话只进启动日志和脚本输出，给部署的人看；页面上只说「系统还没准备好」
