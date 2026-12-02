@@ -68,8 +68,30 @@
 .jy-ch-num { text-align: right !important; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .jy-ch-name { font-weight: 500; color: var(--jy-ink); line-height: 20px; }
 .jy-ch-sub { font-size: 12px; line-height: 18px; color: var(--jy-ink-3); margin-top: 2px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.jy-ch-model { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--jy-ink-2); }
-.jy-ch-custom-tag { margin-left: 6px; font-size: 11px; color: var(--jy-cobalt); background: var(--jy-cobalt-tint); padding: 1px 6px; border-radius: 99px; }
+.jy-ch-model { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--jy-ink-2); word-break: break-all; }
+.jy-ch-model-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; max-width: 240px; }
+.jy-ch-model-cell .jy-ch-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jy-ch-custom-tag { flex: none; white-space: nowrap; font-size: 11px; line-height: 18px; color: var(--jy-cobalt); background: var(--jy-cobalt-tint); padding: 0 6px; border-radius: 99px; }
+
+/* 多模型渠道分组主行与子行 */
+.jy-ch-table tr.jy-ch-group-row td { background: var(--jy-sheet); }
+.jy-ch-table tr.jy-ch-group-row.is-expanded td { border-bottom-color: var(--jy-rule-soft); }
+.jy-ch-group-head { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.jy-ch-fold-btn {
+  flex: none; width: 20px; height: 20px; margin-top: 1px; padding: 0; border: 0; border-radius: var(--jy-r1);
+  background: transparent; color: var(--jy-ink-3); cursor: pointer; display: grid; place-items: center; font-size: 11px;
+}
+.jy-ch-fold-btn:hover { background: var(--jy-sunken); color: var(--jy-ink); }
+.jy-ch-table tr.jy-ch-model-subrow td { padding-top: 8px; padding-bottom: 8px; background: color-mix(in srgb, var(--jy-sunken) 45%, var(--jy-sheet)); }
+.jy-ch-table tr.jy-ch-model-subrow:hover td { background: var(--jy-sunken); }
+.jy-ch-subrow-model { display: flex; align-items: center; gap: 8px; padding-left: 22px; min-width: 0; position: relative; }
+.jy-ch-subrow-model::before { content: ""; position: absolute; left: 9px; top: -10px; bottom: -10px; width: 1px; background: var(--jy-rule); }
+.jy-ch-subrow-model::after { content: ""; position: absolute; left: 9px; top: 50%; width: 9px; height: 1px; background: var(--jy-rule); }
+.jy-ch-reason-detail { font-size: 11px; line-height: 16px; color: var(--jy-ink-3); margin-top: 2px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jy-ch-group-hint { font-size: 12px; color: var(--jy-ink-3); }
+.jy-ch-m-models { margin-top: 8px; padding-left: 10px; border-left: 2px solid var(--jy-rule); display: flex; flex-direction: column; gap: 8px; }
+.jy-ch-m-model-row { display: flex; flex-direction: column; gap: 4px; }
+.jy-ch-m-model-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
 @media (min-width: 768px) {
   .jy-ch-page { height: calc(100dvh - var(--jy-topbar-h) - 134px); min-height: 440px; overflow: hidden; }

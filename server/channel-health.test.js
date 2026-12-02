@@ -255,21 +255,21 @@ test("目录确认删除渠道后关闭活动告警", async (t) => {
   assert.equal(f.notifications.length, 1, "删除渠道没有产生恢复通知");
 });
 
-test("模型优先次序和轻量白名单，避免隐式选择生图与推理模型", () => {
+test("模型优先次序和动态轻量选择，失效配置回退到渠道默认模型", () => {
   const entry = channel(1, { models: [MODEL, "custom"], testModel: "new-api-choice" });
   assert.deepEqual(effectiveTestModels(entry, { testModels: ["custom", "removed", MODEL, "custom"] }),
     { effectiveModels: ["custom", MODEL], modelSource: "custom" });
   assert.deepEqual(effectiveTestModels(entry, { testModels: [] }), { effectiveModels: ["new-api-choice"], modelSource: "newapi" });
-  assert.deepEqual(effectiveTestModels(channel(2), {}), { effectiveModels: [MODEL], modelSource: "allowlist" });
-  assert.deepEqual(effectiveTestModels(entry, { testModels: ["removed"] }), { effectiveModels: [], modelSource: "custom" });
-  assert.equal(channelSummary(entry, { testModels: ["removed"] }).healthState, "needs_model");
+  assert.deepEqual(effectiveTestModels(channel(2), {}), { effectiveModels: [MODEL], modelSource: "auto" });
+  assert.deepEqual(effectiveTestModels(entry, { testModels: ["removed"] }), { effectiveModels: ["new-api-choice"], modelSource: "newapi" });
+  assert.equal(channelSummary(entry, { testModels: ["removed"] }).healthState, "unknown");
   const summary = channelSummary(entry, { testModels: ["removed", MODEL, "custom"], state: { models: {
     removed: { fault: true, latencyMs: 9999 }, [MODEL]: { determined: "slow", latencyMs: 3500 },
     custom: { determined: "healthy", latencyMs: 225 },
   } } });
   assert.deepEqual([summary.healthState, summary.latencyMs, summary.failedModels], ["slow", 3500, []]);
   const expensive = channel(2, { models: ["gpt-image-1", "o3", "gpt-4o-mini-reasoning"] });
-  assert.equal(channelSummary(expensive).healthState, "needs_model");
+  assert.equal(effectiveTestModels(expensive).effectiveModels[0], "gpt-4o-mini-reasoning");
 });
 
 test("仅用已确认来源与当前 Key 做账号、共享 Key 和渠道三级归因", async () => {
@@ -307,4 +307,37 @@ test("保留期清理每小时运行一次，功能关闭时也清理", async (t
   t.mock.timers.tick(1);
   await service.tick();
   assert.equal(f.store.cleanup.mock.callCount(), 2);
+});
+
+test("动态默认模型不依赖固定型号，优先轻量对话模型，非对话全排除时仍可回退", () => {
+  for (const [models, expected] of [
+    [["text-embedding-3", "flagship-v99", "future-mini-99", "future-fast"], "future-mini-99"],
+    [["audio-mini", "image-flash", "next-pro", "next-reasoner"], "next-pro"],
+    [["embedding-1", "whisper", "tts", "rerank"], "embedding-1"],
+    [["gemini-future-flash-lite", "gpt-next-nano"], "gemini-future-flash-lite"],
+    [["claude-future-haiku"], "claude-future-haiku"],
+  ]) assert.deepEqual(effectiveTestModels(channel(1, { models })), { effectiveModels: [expected], modelSource: "auto" });
+  assert.deepEqual(effectiveTestModels(channel(1, { models: [] })), { effectiveModels: [], modelSource: null });
+});
+
+test("新上游原因码进入失败复测，摘要记入模型状态和尝试但不进入外部告警", async (t) => {
+  setupClock(t);
+  for (const reasonCode of ["UPSTREAM_RATE_LIMITED", "UPSTREAM_AUTH_FAILED", "UPSTREAM_QUOTA_EXCEEDED", "UPSTREAM_SERVER_ERROR"]) {
+    const f = healthFixture();
+    const reasonDetail = "仅控制台摘要 [已脱敏]";
+    const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 20000,
+      probe: async () => ({ success: false, latencyMs: null, reasonCode, reasonDetail }) });
+    const round = service.tick();
+    await setImmediate();
+    t.mock.timers.tick(20000);
+    await round;
+    const ctx = service.context("own"), saved = (await f.store.states(ctx.sourceId)).get(1);
+    assert.equal(saved.state.models[MODEL].fault, true);
+    assert.equal(saved.state.models[MODEL].reasonDetail, reasonDetail);
+    const records = await f.store.records(ctx.sourceId, 1, 0, null);
+    assert.equal(records.length, 2);
+    assert.ok(records.every((r) => r.reasonDetail === reasonDetail));
+    assert.equal(f.notifications.length, 1);
+    assert.ok(f.notifications.every((args) => !JSON.stringify(args).includes(reasonDetail)));
+  }
 });

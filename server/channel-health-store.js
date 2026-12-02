@@ -27,6 +27,7 @@ const attemptOf = (row) => ({
   outcome: row.outcome,
   latencyMs: row.latency_ms,
   reasonCode: row.reason_code,
+  reasonDetail: row.reason_detail ?? null,
 });
 
 export class ChannelHealthStore {
@@ -56,7 +57,7 @@ export class ChannelHealthStore {
 
   // 状态行是同渠道写入的锁。只在读最新状态、插入本次尝试和更新状态期间持有。
   async record(sourceId, attempt, transition) {
-    const { channelId, triggerKind, slotMs, attemptNo, observedAtMs, model, outcome, latencyMs, reasonCode } = attempt;
+    const { channelId, triggerKind, slotMs, attemptNo, observedAtMs, model, outcome, latencyMs, reasonCode, reasonDetail = null } = attempt;
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -78,9 +79,9 @@ export class ChannelHealthStore {
       }
       await conn.query(
         `INSERT INTO channel_health_attempts
-         (source_id, channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sourceId, channelId, triggerKind, slotMs, attemptNo, observedAtMs, model, outcome, latencyMs, reasonCode]
+         (source_id, channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code, reason_detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sourceId, channelId, triggerKind, slotMs, attemptNo, observedAtMs, model, outcome, latencyMs, reasonCode, reasonDetail]
       );
       const next = { models: { ...prior.models, [model]: transition(channelHealthModelState(prior, model) ?? {}) } };
       await conn.query("UPDATE channel_health_state SET state_json = ? WHERE source_id = ? AND channel_id = ?",
@@ -98,9 +99,19 @@ export class ChannelHealthStore {
   async scheduled(sourceId, channelIds, startMs, endMs) {
     if (!channelIds.length) return [];
     const [rows] = await this.pool.query(
-      `SELECT channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code
+      `SELECT channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code, reason_detail
        FROM channel_health_attempts WHERE source_id = ? AND channel_id IN (?) AND trigger_kind = ? AND slot_ms >= ? AND slot_ms < ?`,
       [sourceId, channelIds, CHANNEL_HEALTH_TRIGGER.scheduled, startMs, endMs]
+    );
+    return rows.map(attemptOf);
+  }
+
+  async observations(sourceId, channelIds, startMs, endMs) {
+    if (!channelIds.length) return [];
+    const [rows] = await this.pool.query(
+      `SELECT channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code, reason_detail
+       FROM channel_health_attempts WHERE source_id = ? AND channel_id IN (?) AND trigger_kind IN (0, 1) AND slot_ms >= ? AND slot_ms < ?`,
+      [sourceId, channelIds, startMs, endMs]
     );
     return rows.map(attemptOf);
   }

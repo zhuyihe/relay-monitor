@@ -14,6 +14,17 @@ export type HealthState =
 export type ChannelUpstream = { id: string; name: string };
 export type ChannelRunway = { days: number | null; level?: string; state?: string } | null;
 
+export type ChannelModelRow = {
+  model: string;
+  healthState: HealthState;
+  reasonCode: string | null;
+  reasonDetail?: string | null;
+  latencyMs: number | null;
+  observedAtMs: number | null;
+  availability24h: number | null;
+  heartbeat: string;
+};
+
 export type ChannelHealthItem = {
   channelId: number;
   name: string;
@@ -22,9 +33,10 @@ export type ChannelHealthItem = {
   autoBan: boolean | null;
   healthState: HealthState;
   reasonCode: string | null;
+  reasonDetail?: string | null;
   effectiveModel: string | null;
   effectiveModels: string[];
-  modelSource: "custom" | "newapi" | "allowlist" | null;
+  modelSource: "custom" | "newapi" | "auto" | "allowlist" | null;
   autoEnabled: boolean;
   customTestModels: string[];
   failedModels: string[];
@@ -34,6 +46,7 @@ export type ChannelHealthItem = {
   observedAtMs: number | null;
   availability24h: number | null;
   heartbeat: string;
+  models?: ChannelModelRow[];
   upstream: ChannelUpstream | null;
   runway: ChannelRunway;
   attribution: { upstreamAccountId: string; sharedKeyId: string | null } | null;
@@ -63,6 +76,7 @@ export type ModelHealthSummary = {
   model: string;
   healthState: HealthState;
   reasonCode: string | null;
+  reasonDetail?: string | null;
   latencyMs: number | null;
   observedAtMs: number | null;
   availability: number | null;
@@ -86,6 +100,7 @@ export type HealthAttemptRecord = {
   outcome: number;
   latencyMs: number | null;
   reasonCode: string | null;
+  reasonDetail?: string | null;
 };
 
 export type ChannelHealthDetailResponse = {

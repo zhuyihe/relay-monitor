@@ -80,7 +80,7 @@ test("列表分页、筛选、聚合提示、48 格编码和压缩前大小", as
     await f.store.record(source, attempt(NOW - STEP * 3, { channelId: id }), () => ({}));
     await f.store.record(source, attempt(NOW - STEP * 2, { channelId: id, outcome: 2 }), () => ({}));
     await f.store.record(source, attempt(NOW, { channelId: id, model, outcome: 3, attemptNo: 2, reasonCode: "NO_USABLE_KEY" }),
-      () => ({ fault: true, reasonCode: "NO_USABLE_KEY" }));
+      () => ({ fault: true, reasonCode: "NO_USABLE_KEY", reasonDetail: "脱敏摘要".repeat(40) }));
     await f.store.record(source, attempt(NOW, { channelId: id }), () => ({ determined: "healthy", latencyMs: 300 }));
     await f.store.record(source, attempt(NOW - STEP, { channelId: id, triggerKind: 1 }), (state) => state);
   }
@@ -88,7 +88,7 @@ test("列表分页、筛选、聚合提示、48 格编码和压缩前大小", as
   assert.equal(response.status, 200);
   const raw = await response.text(), bytes = Buffer.byteLength(raw);
   t.diagnostic(`32 渠道压缩前 ${bytes} 字节`);
-  assert.ok(bytes < 100000, String(bytes));
+  assert.ok(bytes < 256 * 1024, String(bytes));
   const data = JSON.parse(raw);
   assert.equal(data.asOf, NOW);
   assert.equal(data.catalogueSyncedAt, f.catalogue.syncedAt);
@@ -100,7 +100,7 @@ test("列表分页、筛选、聚合提示、48 格编码和压缩前大小", as
   assert.equal(data.items.length, 32);
   const item = data.items[0];
   assert.deepEqual(Object.keys(item).sort(), [
-    "channelId", "name", "channelStatus", "statusTime", "autoBan", "healthState", "reasonCode", "effectiveModel", "modelSource", "autoEnabled",
+    "channelId", "name", "channelStatus", "statusTime", "autoBan", "healthState", "reasonCode", "reasonDetail", "models", "effectiveModel", "modelSource", "autoEnabled",
     "customTestModels", "effectiveModels", "failedModels", "modelCount", "failedModelCount",
     "latencyMs", "observedAtMs", "availability24h", "heartbeat", "upstream", "runway", "attribution",
   ].sort());
@@ -109,8 +109,8 @@ test("列表分页、筛选、聚合提示、48 格编码和压缩前大小", as
   assert.equal(item.modelCount, 5);
   assert.equal(item.failedModelCount, 1);
   assert.equal(item.latencyMs, 300);
-  assert.equal(item.heartbeat, "0".repeat(44) + "1203");
-  assert.equal(item.availability24h, 2 / 3);
+  assert.equal(item.heartbeat, "0".repeat(44) + "1213");
+  assert.equal(item.availability24h, 3 / 4);
   const later = await list.GET(...request("GET", { query: `ownStationId=own&state=failing&upstreamId=up&cursor=${data.nextCursor}` }));
   assert.deepEqual((await later.json()).items.map((item) => item.channelId), [33, 34, 35, 36, 37, 38, 39, 40, 41]);
   const searched = await list.GET(...request("GET", { query: "ownStationId=own&q=41" }));
@@ -166,7 +166,7 @@ test("搜索区分名称字段并忽略大小写，匹配有效测试模型和�
   }
 });
 
-test("详情按 24h/7d 查询时段，手动探测不进入可用性，明细按游标分两页", async (t) => {
+test("详情按 24h/7d 查询时段，同格定时优先，明细按游标分两页", async (t) => {
   const f = healthFixture(), source = session(t, f);
   for (const [slotMs, result] of [[NOW - 2 * DAY, 1], [NOW - STEP, 3], [NOW, 2]]) {
     await f.store.record(source, attempt(slotMs, { outcome: result }), () => ({}));
@@ -218,8 +218,8 @@ test("详情综合同槽位模型结果，支持按模型筛选时序、探测�
   assert.equal(filtered.availability, 1);
   assert.ok(filtered.records.every((record) => record.model === MODEL));
   assert.deepEqual(combined.modelSummaries, [
-    { model: MODEL, healthState: "healthy", reasonCode: null, latencyMs: 300, observedAtMs: NOW - STEP, availability: 1 },
-    { model: second, healthState: "failing", reasonCode: "NO_USABLE_KEY", latencyMs: null, observedAtMs: NOW - STEP, availability: 0 },
+    { model: MODEL, healthState: "healthy", reasonCode: null, reasonDetail: null, latencyMs: 300, observedAtMs: NOW - STEP, availability: 1 },
+    { model: second, healthState: "failing", reasonCode: "NO_USABLE_KEY", reasonDetail: null, latencyMs: null, observedAtMs: NOW - STEP, availability: 0 },
   ]);
   assert.deepEqual(filtered.modelSummaries, combined.modelSummaries);
   const next = await read({ cursor: combined.nextCursor });
@@ -321,8 +321,12 @@ test("手动停用渠道允许主动测活，详情返回新探测记录和模�
   assert.equal(payload.summary.healthState, "disabled");
   assert.equal(payload.records.length, 1);
   assert.deepEqual(payload.records[0], job.result);
-  assert.deepEqual(payload.modelSummaries, [{ model: MODEL, healthState: "healthy", reasonCode: null,
-    latencyMs: OK.latencyMs, observedAtMs: NOW, availability: null }]);
+  assert.deepEqual(payload.modelSummaries, [{ model: MODEL, healthState: "healthy", reasonCode: null, reasonDetail: null,
+    latencyMs: OK.latencyMs, observedAtMs: NOW, availability: 1 }]);
+  const item = (await (await list.GET(...request())).json()).items[0];
+  assert.equal(item.models[0].heartbeat, "0".repeat(47) + "1");
+  assert.equal(item.models[0].availability24h, 1);
+  assert.equal(item.heartbeat, item.models[0].heartbeat);
   f.catalogue.stale = true;
   const stale = await probe.POST(...request("POST", { id: 1 }));
   assert.equal(stale.status, 409);
@@ -436,4 +440,30 @@ test("目录更新后展示新名称和新增渠道，已确认删除的渠道�
   assert.deepEqual((await read()).items.map(({ channelId }) => channelId), [2]);
   assert.equal((await detail.GET(...request("GET", { id: 1 }))).status, 404);
   assert.equal((await probe.POST(...request("POST", { id: 1 }))).status, 404);
+});
+
+test("多模型心跳彼此独立，定时最严重优先，缺定时时取最近手动结果并返回摘要", async (t) => {
+  const second = "future-mini", f = healthFixture([channel(1, { models: [MODEL, second] })]);
+  const source = session(t, f);
+  await f.store.updateConfig(source, 1, { testModels: [MODEL, second] });
+  const save = async (slot, attrs, state = {}) => f.store.record(source, attempt(slot, attrs), () => state);
+  await save(NOW - STEP + 1000, { triggerKind: 1, outcome: 3 });
+  await save(NOW - STEP + 2000, { triggerKind: 1, outcome: 1 });
+  await save(NOW, { model: second, triggerKind: 1, outcome: 3, reasonCode: "UPSTREAM_AUTH_FAILED", reasonDetail: "401 [已脱敏]" },
+    { fault: true, reasonCode: "UPSTREAM_AUTH_FAILED", reasonDetail: "401 [已脱敏]", observedAtMs: NOW });
+  await save(NOW, { outcome: 2 });
+  await save(NOW - STEP / 2, { outcome: 3, attemptNo: 2 });
+  await save(NOW - STEP / 2, { triggerKind: 1, outcome: 1 });
+  const item = (await (await list.GET(...request())).json()).items[0];
+  assert.equal(item.models.length, 2);
+  assert.equal(item.models[0].heartbeat.slice(-2), "32");
+  assert.equal(item.models[0].availability24h, 0.5);
+  assert.equal(item.models[1].heartbeat.slice(-2), "03");
+  assert.equal(item.models[1].availability24h, 0);
+  assert.equal(item.reasonDetail, "401 [已脱敏]");
+  assert.equal(item.models[1].reasonDetail, item.reasonDetail);
+  assert.equal(item.heartbeat.slice(-2), "33");
+  const result = await (await detail.GET(...request("GET", { id: 1 }))).json();
+  assert.equal(result.modelSummaries[1].reasonDetail, item.reasonDetail);
+  assert.equal(result.records.find((r) => r.model === second).reasonDetail, item.reasonDetail);
 });

@@ -40,6 +40,9 @@ export function memoryChannelHealthStore() {
     async scheduled(source, ids, start, end) {
       return [...collection(attempts, source).values()].filter((a) => ids.includes(a.channelId) && a.triggerKind === 0 && a.slotMs >= start && a.slotMs < end);
     },
+    async observations(source, ids, start, end) {
+      return [...collection(attempts, source).values()].filter((a) => ids.includes(a.channelId) && a.slotMs >= start && a.slotMs < end);
+    },
     async jobAttempts(source, channelId, triggerKind, slotMs) {
       return [...collection(attempts, source).values()]
         .filter((a) => a.channelId === channelId && a.triggerKind === triggerKind && a.slotMs === slotMs)

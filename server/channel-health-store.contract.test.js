@@ -22,7 +22,7 @@ test("SQL 原子写入失败时回滚并释放，成功时先写尝试再写状�
         assert.deepEqual(params.slice(-3), [123, "mini", 2]);
         return [[]];
       }
-      else if (sql.startsWith("INSERT INTO channel_health_attempts")) { log.push("attempt"); assert.equal(params.at(-1), "NO_USABLE_KEY"); }
+      else if (sql.startsWith("INSERT INTO channel_health_attempts")) { log.push("attempt"); assert.deepEqual(params.slice(-2), ["NO_USABLE_KEY", "上游无可用 Key"]); }
       else if (sql.startsWith("UPDATE channel_health_state")) {
         log.push("state");
         assert.deepEqual(JSON.parse(params[0]), { models: { mini: { preserved: 1, fault: true }, large: { latencyMs: 350 } } });
@@ -34,7 +34,7 @@ test("SQL 原子写入失败时回滚并释放，成功时先写尝试再写状�
   const store = new ChannelHealthStore({ getConnection: async () => conn });
   const source = channelHealthSourceId("own", "verified");
   const attempt = { channelId: 1, triggerKind: 0, slotMs: 123, attemptNo: 2, observedAtMs: 124, model: "mini",
-    outcome: 3, latencyMs: null, reasonCode: "NO_USABLE_KEY" };
+    outcome: 3, latencyMs: null, reasonCode: "NO_USABLE_KEY", reasonDetail: "上游无可用 Key" };
   const save = () => store.record(source, attempt, (prior) => ({ ...prior, fault: true }));
   await save();
   const expected = ["begin", "ensure state", "lock state", "check unique attempt", "attempt", "state"];
@@ -62,4 +62,20 @@ test("SQL 保留 14 天，每次最多五批、每批 2,000 行，空了立即�
     assert.match(sql, /WHERE slot_ms < \? ORDER BY slot_ms LIMIT 2000$/);
     assert.deepEqual(params, [now - CHANNEL_HEALTH_RETENTION_MS]);
   }
+});
+
+test("SQL 时间范围批量读取定时和手动观测，所有记录读取保留摘要", async () => {
+  const calls = [], source = channelHealthSourceId("own", "one");
+  const store = new ChannelHealthStore({ query: async (sql, values) => {
+    calls.push({ sql, values });
+    return [[{ channel_id: 1, trigger_kind: 1, slot_ms: 100, attempt_no: 2, observed_at_ms: 120,
+      model: "mini", outcome: 3, latency_ms: null, reason_code: "UPSTREAM_AUTH_FAILED", reason_detail: "401 [已脱敏]" }]];
+  } });
+  for (const rows of [await store.observations(source, [1, 2], 0, 200),
+    await store.jobAttempts(source, 1, 1, 100), await store.records(source, 1, 0, null)]) {
+    assert.equal(rows[0].reasonDetail, "401 [已脱敏]");
+  }
+  assert.match(calls[0].sql, /channel_id IN \(\?\).*trigger_kind IN \(0, 1\).*slot_ms >= \?.*slot_ms < \?/);
+  assert.deepEqual(calls[0].values, [source, [1, 2], 0, 200]);
+  assert.deepEqual(await store.observations(source, [], 0, 200), []);
 });

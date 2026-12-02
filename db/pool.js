@@ -297,6 +297,7 @@ export async function ensureSchema(pool) {
     PRIMARY KEY (source_id, channel_id, trigger_kind, slot_ms, model, attempt_no),
     KEY idx_channel_health_expiry (slot_ms)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  await addColumnIfMissing(pool, "channel_health_attempts", "reason_detail", "VARCHAR(200) NULL");
   await pool.query(`CREATE TABLE IF NOT EXISTS reconciliation_alert_state (
     rule_id VARCHAR(32) NOT NULL,
     event_code VARCHAR(64) NOT NULL,

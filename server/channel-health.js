@@ -12,7 +12,7 @@ const CONCURRENCY = 4;
 const SCAN_INTERVAL_MS = 60000;
 const MANUAL_COOLDOWN_MS = 30000;
 const HOUR_MS = 3600000;
-const CHANNEL_FAILURES = new Set(["TIMEOUT", "NO_USABLE_KEY", "UPSTREAM_REJECTED"]);
+const CHANNEL_FAILURES = new Set(["TIMEOUT", "NO_USABLE_KEY", "UPSTREAM_REJECTED", "UPSTREAM_RATE_LIMITED", "UPSTREAM_AUTH_FAILED", "UPSTREAM_QUOTA_EXCEEDED", "UPSTREAM_SERVER_ERROR"]);
 const selector = (job) => job.triggerKind === TRIGGER.scheduled ? "s" : "m";
 const hashModel = (model) => createHash("sha256").update(model).digest("hex").slice(0, 16);
 const logScanFailure = () => console.error("渠道健康轮询未完成");
@@ -111,14 +111,14 @@ export function createChannelHealth(rt, {
       : job.attemptNo === 2 && CHANNEL_FAILURES.has(result.reasonCode) ? OUTCOME.failing : OUTCOME.unavailable;
     const attempt = {
       channelId: job.channelId, triggerKind: job.triggerKind, slotMs: job.slotMs,
-      attemptNo: job.attemptNo, observedAtMs, model: job.model, outcome, latencyMs: result.latencyMs, reasonCode: result.reasonCode,
+      attemptNo: job.attemptNo, observedAtMs, model: job.model, outcome, latencyMs: result.latencyMs, reasonCode: result.reasonCode, reasonDetail: result.reasonDetail ?? null,
     };
     const scheduled = job.triggerKind === TRIGGER.scheduled;
     await store.record(job.sourceId, attempt, (prior) => ({
       ...prior,
       ...(scheduled ? { lastScheduledSlot: job.slotMs } : { lastManualSlot: job.slotMs }),
       pending: retryAt == null ? null : { triggerKind: job.triggerKind, slotMs: job.slotMs, retryAt },
-      observedAtMs, latencyMs: result.success ? attempt.latencyMs : null, reasonCode: attempt.reasonCode,
+      observedAtMs, latencyMs: result.success ? attempt.latencyMs : null, reasonCode: attempt.reasonCode, reasonDetail: attempt.reasonDetail,
       ...(result.success ? { fault: false, lastSuccessAt: observedAtMs, determined: outcome === OUTCOME.slow ? "slow" : "healthy" } : {}),
       ...(outcome === OUTCOME.failing ? { fault: true, faultReason: attempt.reasonCode } : {}),
     }));

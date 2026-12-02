@@ -1,6 +1,6 @@
 "use client";
 import "../../styles/pages/channel-health.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { App, Button, Input, Select, Tooltip } from "antd";
 import { CHANNEL_HEALTH_DEFAULTS, CHANNEL_HEALTH_PENDING_JOB_STATES, CHANNEL_HEALTH_STATE_GROUPS } from "../../../lib/channel-health";
@@ -85,7 +85,8 @@ export default function ChannelHealthPage() {
   const [loadError, setLoadError] = useState<unknown>(null);
 
   const [probingMap, setProbingMap] = useState<Record<number, string | null>>({});
-  const [detailChannelId, setDetailChannelId] = useState<number | null>(null);
+  const [collapsedMap, setCollapsedMap] = useState<Record<number, boolean>>({});
+  const [detailTarget, setDetailTarget] = useState<{ channelId: number; model?: string | null } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const aliveRef = useRef(true);
 
@@ -459,68 +460,175 @@ export default function ChannelHealthPage() {
                   <tbody>
                     {items.map((item) => {
                       const isProbing = item.channelId in probingMap;
+                      const probingModel = probingMap[item.channelId];
+                      const modelRows = item.models && item.models.length ? item.models : [];
+                      const isMulti = modelRows.length > 1;
+                      const expanded = isMulti && !collapsedMap[item.channelId];
                       const rawReason = reasonLabel(item.reasonCode);
                       const subReason =
                         item.healthState === "failing"
                           ? COPY.failedModelsHint(item.failedModelCount, item.modelCount, rawReason)
                           : rawReason;
+                      const singleDetail = !isMulti ? (modelRows[0]?.reasonDetail || item.reasonDetail || "") : "";
+                      const toggleExpand = (e: React.MouseEvent) => {
+                        e.stopPropagation();
+                        setCollapsedMap((prev) => ({ ...prev, [item.channelId]: !prev[item.channelId] }));
+                      };
                       return (
-                        <tr key={item.channelId} onClick={() => setDetailChannelId(item.channelId)}>
-                          <td>
-                            <div className="jy-ch-name">{item.name}</div>
-                            <div className="jy-ch-sub">
-                              {item.upstream?.name || COPY.unboundUpstream}
-                              {item.runway?.days != null ? ` · ${COPY.runwayPrefix} ${COPY.runwayDays(item.runway.days)}` : ""}
-                            </div>
-                          </td>
-                          <td>
-                            <StatusTag level={levelOfHealthState(item.healthState)}>
-                              {COPY.stateLabel[item.healthState] || item.healthState}
-                            </StatusTag>
-                            {subReason && <div className="jy-ch-sub">{subReason}</div>}
-                          </td>
-                          <td>
-                            <HeartbeatStrip
-                              heartbeat={item.heartbeat}
-                              startMs={data?.heartbeatStartMs || 0}
-                              stepMs={data?.heartbeatStepMs || 1800000}
-                              tz={tz}
-                              slots={48}
-                            />
-                          </td>
-                          <td className="jy-ch-num">{formatLatency(item.latencyMs)}</td>
-                          <td className="jy-ch-num">{formatAvailability(item.availability24h)}</td>
-                          <td>
-                            <span className="jy-ch-model">
-                              {COPY.modelCountText(item.effectiveModel, item.effectiveModels.length)}
-                            </span>
-                            {item.modelSource === "custom" && <span className="jy-ch-custom-tag">{COPY.customTag}</span>}
-                          </td>
-                          <td className="jy-ch-num">
-                            <Button
-                              size="small"
-                              loading={isProbing}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleProbe(item.channelId);
-                              }}
-                            >
-                              {isProbing ? COPY.probingBtn : COPY.probeBtn}
-                            </Button>
-                          </td>
-                        </tr>
+                        <Fragment key={item.channelId}>
+                          <tr
+                            className={isMulti ? `jy-ch-group-row${expanded ? " is-expanded" : ""}` : undefined}
+                            onClick={() => setDetailTarget({ channelId: item.channelId })}
+                          >
+                            <td>
+                              <div className={isMulti ? "jy-ch-group-head" : undefined}>
+                                {isMulti && (
+                                  <button
+                                    type="button"
+                                    className="jy-ch-fold-btn"
+                                    aria-label={expanded ? COPY.collapseModels : COPY.expandModels}
+                                    onClick={toggleExpand}
+                                  >
+                                    {expanded ? "▾" : "▸"}
+                                  </button>
+                                )}
+                                <div style={{ minWidth: 0 }}>
+                                  <div className="jy-ch-name">{item.name}</div>
+                                  <div className="jy-ch-sub">
+                                    {item.upstream?.name || COPY.unboundUpstream}
+                                    {item.runway?.days != null ? ` · ${COPY.runwayPrefix} ${COPY.runwayDays(item.runway.days)}` : ""}
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <StatusTag level={levelOfHealthState(item.healthState)}>
+                                {COPY.stateLabel[item.healthState] || item.healthState}
+                              </StatusTag>
+                              {subReason && (
+                                <Tooltip title={singleDetail || subReason}>
+                                  <div className="jy-ch-sub">{subReason}</div>
+                                </Tooltip>
+                              )}
+                              {singleDetail && (
+                                <Tooltip title={singleDetail}>
+                                  <div className="jy-ch-reason-detail">{singleDetail}</div>
+                                </Tooltip>
+                              )}
+                            </td>
+                            <td>
+                              {expanded ? (
+                                <span className="jy-ch-group-hint">{COPY.modelsBelowHint}</span>
+                              ) : (
+                                <HeartbeatStrip
+                                  heartbeat={item.heartbeat}
+                                  startMs={data?.heartbeatStartMs || 0}
+                                  stepMs={data?.heartbeatStepMs || 1800000}
+                                  tz={tz}
+                                  slots={48}
+                                />
+                              )}
+                            </td>
+                            <td className="jy-ch-num">{formatLatency(item.latencyMs)}</td>
+                            <td className="jy-ch-num">{formatAvailability(item.availability24h)}</td>
+                            <td>
+                              <div className="jy-ch-model-cell">
+                                <span className="jy-ch-model">
+                                  {isMulti
+                                    ? COPY.groupModelBadge(modelRows.length)
+                                    : COPY.modelCountText(item.effectiveModel, item.effectiveModels.length)}
+                                </span>
+                                {item.modelSource === "custom" && <span className="jy-ch-custom-tag">{COPY.customTag}</span>}
+                              </div>
+                            </td>
+                            <td className="jy-ch-num">
+                              <Button
+                                size="small"
+                                loading={isProbing && !probingModel}
+                                disabled={isProbing}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleProbe(item.channelId);
+                                }}
+                              >
+                                {isProbing && !probingModel ? COPY.probingBtn : isMulti ? COPY.probeAllBtn : COPY.probeBtn}
+                              </Button>
+                            </td>
+                          </tr>
+                          {expanded &&
+                            modelRows.map((m) => {
+                              const mReason = reasonLabel(m.reasonCode);
+                              const mDetail = m.reasonDetail || "";
+                              const mProbing = isProbing && probingModel === m.model;
+                              return (
+                                <tr
+                                  key={`${item.channelId}:${m.model}`}
+                                  className="jy-ch-model-subrow"
+                                  onClick={() => setDetailTarget({ channelId: item.channelId, model: m.model })}
+                                >
+                                  <td>
+                                    <div className="jy-ch-subrow-model">
+                                      <span className="jy-ch-model">{m.model}</span>
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <StatusTag level={levelOfHealthState(m.healthState)}>
+                                      {COPY.stateLabel[m.healthState] || m.healthState}
+                                    </StatusTag>
+                                    {mReason && (
+                                      <Tooltip title={mDetail || mReason}>
+                                        <div className="jy-ch-sub">{mReason}</div>
+                                      </Tooltip>
+                                    )}
+                                    {mDetail && (
+                                      <Tooltip title={mDetail}>
+                                        <div className="jy-ch-reason-detail">{mDetail}</div>
+                                      </Tooltip>
+                                    )}
+                                  </td>
+                                  <td>
+                                    <HeartbeatStrip
+                                      heartbeat={m.heartbeat}
+                                      startMs={data?.heartbeatStartMs || 0}
+                                      stepMs={data?.heartbeatStepMs || 1800000}
+                                      tz={tz}
+                                      slots={48}
+                                    />
+                                  </td>
+                                  <td className="jy-ch-num">{formatLatency(m.latencyMs)}</td>
+                                  <td className="jy-ch-num">{formatAvailability(m.availability24h)}</td>
+                                  <td />
+                                  <td className="jy-ch-num">
+                                    <Button
+                                      size="small"
+                                      loading={mProbing}
+                                      disabled={isProbing}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleProbe(item.channelId, m.model);
+                                      }}
+                                    >
+                                      {mProbing ? COPY.probingBtn : COPY.probeBtn}
+                                    </Button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                        </Fragment>
                       );
                     })}
                   </tbody>
                 </table>
               </div>
 
-              {/* 手机 390 两行列表 */}
+              {/* 手机 390 两行列表（多模型分组显示） */}
               <div className="jy-ch-mobile">
                 {items.map((item) => {
                   const isProbing = item.channelId in probingMap;
+                  const modelRows = item.models && item.models.length ? item.models : [];
+                  const isMulti = modelRows.length > 1;
                   return (
-                    <div key={item.channelId} className="jy-ch-m-item" onClick={() => setDetailChannelId(item.channelId)}>
+                    <div key={item.channelId} className="jy-ch-m-item" onClick={() => setDetailTarget({ channelId: item.channelId })}>
                       <div className="jy-ch-m-top">
                         <div style={{ minWidth: 0 }}>
                           <div className="jy-ch-name">{item.name}</div>
@@ -533,25 +641,67 @@ export default function ChannelHealthPage() {
                           <div className="jy-ch-sub jy-ch-num">{formatLatency(item.latencyMs)}</div>
                         </div>
                       </div>
-                      <div className="jy-ch-m-bot">
-                        <HeartbeatStrip
-                          heartbeat={item.heartbeat}
-                          startMs={data?.heartbeatStartMs || 0}
-                          stepMs={data?.heartbeatStepMs || 1800000}
-                          tz={tz}
-                          slots={24}
-                        />
-                        <Button
-                          size="small"
-                          loading={isProbing}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleProbe(item.channelId);
-                          }}
-                        >
-                          {isProbing ? COPY.probingBtn : COPY.probeBtn}
-                        </Button>
-                      </div>
+                      {isMulti ? (
+                        <div className="jy-ch-m-models">
+                          {modelRows.map((m) => (
+                            <div
+                              key={m.model}
+                              className="jy-ch-m-model-row"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDetailTarget({ channelId: item.channelId, model: m.model });
+                              }}
+                            >
+                              <div className="jy-ch-m-model-top">
+                                <span className="jy-ch-model">{m.model}</span>
+                                <StatusTag level={levelOfHealthState(m.healthState)}>
+                                  {COPY.stateLabel[m.healthState] || m.healthState}
+                                </StatusTag>
+                              </div>
+                              <div className="jy-ch-m-bot" style={{ marginTop: 2 }}>
+                                <HeartbeatStrip
+                                  heartbeat={m.heartbeat}
+                                  startMs={data?.heartbeatStartMs || 0}
+                                  stepMs={data?.heartbeatStepMs || 1800000}
+                                  tz={tz}
+                                  slots={24}
+                                />
+                                <Button
+                                  size="small"
+                                  loading={isProbing && probingMap[item.channelId] === m.model}
+                                  disabled={isProbing}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleProbe(item.channelId, m.model);
+                                  }}
+                                >
+                                  {COPY.probeBtn}
+                                </Button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="jy-ch-m-bot">
+                          <HeartbeatStrip
+                            heartbeat={item.heartbeat}
+                            startMs={data?.heartbeatStartMs || 0}
+                            stepMs={data?.heartbeatStepMs || 1800000}
+                            tz={tz}
+                            slots={24}
+                          />
+                          <Button
+                            size="small"
+                            loading={isProbing}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleProbe(item.channelId);
+                            }}
+                          >
+                            {isProbing ? COPY.probingBtn : COPY.probeBtn}
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -570,14 +720,15 @@ export default function ChannelHealthPage() {
       )}
 
       <ChannelHealthDetailDrawer
-        open={detailChannelId != null}
+        open={detailTarget != null}
         ownStationId={ownStationId}
-        channelId={detailChannelId}
+        channelId={detailTarget?.channelId ?? null}
+        initialModel={detailTarget?.model ?? null}
         tz={tz}
-        incident={detailChannelId != null ? incidentForChannel(detailChannelId) : null}
-        probing={detailChannelId != null && detailChannelId in probingMap}
-        probingModel={detailChannelId != null ? probingMap[detailChannelId] : null}
-        onClose={() => setDetailChannelId(null)}
+        incident={detailTarget != null ? incidentForChannel(detailTarget.channelId) : null}
+        probing={detailTarget != null && detailTarget.channelId in probingMap}
+        probingModel={detailTarget != null ? probingMap[detailTarget.channelId] : null}
+        onClose={() => setDetailTarget(null)}
         onProbe={handleProbe}
         onConfigSaved={() => loadList(null, true)}
       />

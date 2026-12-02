@@ -19,6 +19,7 @@ type Props = {
   open: boolean;
   ownStationId: string;
   channelId: number | null;
+  initialModel?: string | null;
   tz?: string;
   incident?: ChannelHealthIncident | null;
   probing: boolean;
@@ -32,6 +33,7 @@ export function ChannelHealthDetailDrawer({
   open,
   ownStationId,
   channelId,
+  initialModel,
   tz,
   incident,
   probing,
@@ -79,9 +81,9 @@ export function ChannelHealthDetailDrawer({
 
   useEffect(() => {
     if (!open) return;
-    setSelectedModel(null);
+    setSelectedModel(initialModel ?? null);
     setModelSearch("");
-  }, [open, channelId]);
+  }, [open, channelId, initialModel]);
 
   useEffect(() => {
     loadDetail(null);
@@ -220,7 +222,14 @@ export function ChannelHealthDetailDrawer({
                     >
                       <div style={{ minWidth: 0 }}>
                         <div className="jy-ch-model">{ms.model}</div>
-                        {reason && <div className="jy-ch-sub">{reason}</div>}
+                        {(reason || ms.reasonDetail) && (
+                          <Tooltip title={ms.reasonDetail || reason}>
+                            <div className="jy-ch-sub">
+                              {reason}
+                              {ms.reasonDetail ? `${reason ? "：" : ""}${ms.reasonDetail}` : ""}
+                            </div>
+                          </Tooltip>
+                        )}
                       </div>
                       <div className="jy-ch-model-row-r">
                         <span className="jy-ch-sub jy-ch-num">{formatLatency(ms.latencyMs)}</span>
@@ -325,7 +334,11 @@ export function ChannelHealthDetailDrawer({
                         <td>{rec.triggerKind === 1 ? COPY.drawer.triggerManual : COPY.drawer.triggerScheduled}</td>
                         <td className="jy-ch-model">{rec.model}</td>
                         <td>
-                          <StatusTag level={levelOfOutcome(rec.outcome)}>{labelOfOutcome(rec.outcome)}</StatusTag>
+                          <Tooltip title={rec.reasonDetail || reasonLabel(rec.reasonCode) || undefined}>
+                            <span>
+                              <StatusTag level={levelOfOutcome(rec.outcome)}>{labelOfOutcome(rec.outcome)}</StatusTag>
+                            </span>
+                          </Tooltip>
                         </td>
                         <td className="jy-ch-num">{formatLatency(rec.latencyMs)}</td>
                       </tr>

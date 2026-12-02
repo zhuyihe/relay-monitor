@@ -14,12 +14,12 @@ export function defineChannelHealthStoreContract(name, create, cleanup = async (
     const id = 7, now = Date.UTC(2026, 10, 1);
     const row = (slotMs, extra = {}) => ({
       channelId: id, triggerKind: 0, slotMs, observedAtMs: slotMs + 10, model: "gpt-4o-mini",
-      attemptNo: 1, outcome: 1, latencyMs: 310, reasonCode: null, ...extra,
+      attemptNo: 1, outcome: 1, latencyMs: 310, reasonCode: null, reasonDetail: null, ...extra,
     });
     assert.deepEqual(await store.updateConfig(source, id, { autoEnabled: false, testModels: ["override", "other"] }),
       { autoEnabled: false, testModels: ["override", "other"] });
     assert.deepEqual(await store.updateConfig(source, id, { testModels: null }), { autoEnabled: false, testModels: null });
-    const original = row(now - STEP, { outcome: 0, latencyMs: null, reasonCode: "NO_USABLE_KEY" });
+    const original = row(now - STEP, { outcome: 0, latencyMs: null, reasonCode: "NO_USABLE_KEY", reasonDetail: "无可用 Key" });
     const retry = row(now - STEP, { attemptNo: 2 });
     const sibling = row(now - STEP, { model: "GPT-4o-mini", latencyMs: 820 });
     await store.record(source, original, () => ({ reasonCode: "NO_USABLE_KEY" }));
@@ -41,6 +41,11 @@ export function defineChannelHealthStoreContract(name, create, cleanup = async (
       await store.record(source, record, (state) => state);
     }
     assert.equal((await store.scheduled(source, [id], now - DAY, now)).length, 3);
+    const observations = await store.observations(source, [id], now - DAY, now);
+    assert.equal(observations.length, 4);
+    assert.equal(observations.find((a) => a.reasonCode === "NO_USABLE_KEY").reasonDetail, "无可用 Key");
+    assert.deepEqual(await store.observations(other, [id], now - DAY, now), []);
+    assert.deepEqual(await store.observations(source, [], now - DAY, now), []);
     assert.equal((await store.scheduled(source, [id], now - 7 * DAY, now)).length, 4);
     assert.deepEqual(await store.scheduled(source, [], now - 7 * DAY, now), []);
     assert.deepEqual((await store.records(source, id, now - 7 * DAY, null)).map((a) => [a.triggerKind, a.attemptNo]), [[1, 1], [0, 2], [0, 1], [0, 1], [0, 1]]);

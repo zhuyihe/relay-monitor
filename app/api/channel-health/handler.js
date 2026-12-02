@@ -40,8 +40,9 @@ export async function handleChannelHealth(request, rt, operation, params) {
         || upstreamId != null && !stationIdPattern.test(upstreamId)
         || q.length > 160 || cursor != null && (!cursorId || cursorRank >= CHANNEL_HEALTH_STATES.length)) return invalid();
 
-    const asOf = service.now(), startMs = asOf - CHANNEL_HEALTH_DAY_MS;
+    const asOf = service.now();
     const heartbeatStartMs = Math.floor(asOf / HEARTBEAT_STEP_MS) * HEARTBEAT_STEP_MS - 47 * HEARTBEAT_STEP_MS;
+    const startMs = heartbeatStartMs;
     const [states, attribution] = await Promise.all([service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx)]);
     const items = [...ctx.channels.values()].map((channel) => channelSummary(channel, states.get(channel.id), attribution.get(channel.id)));
     const summary = { total: items.length, ...Object.fromEntries(CHANNEL_HEALTH_STATES.map((key) => [key, 0])) };
@@ -63,7 +64,7 @@ export async function handleChannelHealth(request, rt, operation, params) {
     }).sort((a, b) => rankOf(a) - rankOf(b) || a.channelId - b.channelId);
     const page = matches.slice(0, PAGE_SIZE), byChannel = new Map();
     const lastItem = page.at(-1);
-    const rows = await service.store.scheduled(ctx.sourceId, page.map((item) => item.channelId), startMs, asOf + 1);
+    const rows = await service.store.observations(ctx.sourceId, page.map((item) => item.channelId), startMs, asOf + 1);
     for (const row of rows) {
       if (!byChannel.has(row.channelId)) byChannel.set(row.channelId, []);
       byChannel.get(row.channelId).push(row);
@@ -72,7 +73,12 @@ export async function handleChannelHealth(request, rt, operation, params) {
       asOf, catalogueSyncedAt: ctx.catalogue.syncedAt, heartbeatStartMs, heartbeatStepMs: HEARTBEAT_STEP_MS, summary, incidents,
       items: page.map((item) => {
         const slots = channelHealthSlots((byChannel.get(item.channelId) || []).filter((row) => item.effectiveModels.includes(row.model)));
-        return { ...item, availability24h: channelHealthAvailability(slots).availability, heartbeat: channelHealthHeartbeat(slots, heartbeatStartMs) };
+        const monitoring = channelHealthMonitoring(ctx.channels.get(item.channelId), states.get(item.channelId));
+        const models = monitoring.modelStates.map(({ lastSuccessAt, ...state }) => {
+          const modelSlots = channelHealthSlots((byChannel.get(item.channelId) || []).filter((row) => row.model === state.model));
+          return { ...state, availability24h: channelHealthAvailability(modelSlots).availability, heartbeat: channelHealthHeartbeat(modelSlots, heartbeatStartMs) };
+        });
+        return { ...item, models, availability24h: channelHealthAvailability(slots).availability, heartbeat: channelHealthHeartbeat(slots, heartbeatStartMs) };
       }),
       nextCursor: matches.length > PAGE_SIZE ? `${rankOf(lastItem)}:${lastItem.channelId}` : null,
     });
@@ -124,7 +130,7 @@ export async function handleChannelHealth(request, rt, operation, params) {
   const asOf = service.now(), startMs = asOf - (range === "24h" ? 1 : 7) * CHANNEL_HEALTH_DAY_MS;
   const [states, attribution, rows, records] = await Promise.all([
     service.store.states(ctx.sourceId, channelId), confirmedChannelAttribution(rt, ctx),
-    service.store.scheduled(ctx.sourceId, [channelId], startMs, asOf + 1),
+    service.store.observations(ctx.sourceId, [channelId], startMs, asOf + 1),
     service.store.records(ctx.sourceId, channelId, startMs, before, model),
   ]);
   const saved = states.get(channelId), monitoring = channelHealthMonitoring(channel, saved);
@@ -137,7 +143,7 @@ export async function handleChannelHealth(request, rt, operation, params) {
     modelSummaries: monitoring.modelStates.map(({ lastSuccessAt, ...state }) => ({
       ...state, availability: channelHealthAvailability(channelHealthSlots(rows.filter((row) => row.model === state.model))).availability,
     })),
-    series: slots.map(({ slotMs, observedAtMs, latencyMs, outcome, reasonCode }) => ({ slotMs, observedAtMs, latencyMs, outcome, reasonCode })),
+    series: slots.map(({ slotMs, observedAtMs, latencyMs, outcome, reasonCode, reasonDetail }) => ({ slotMs, observedAtMs, latencyMs, outcome, reasonCode, reasonDetail })),
     ...channelHealthAvailability(slots), records: page,
     nextCursor: records.length > CHANNEL_HEALTH_RECORD_LIMIT
       ? `${last.slotMs}:${last.triggerKind}:${last.attemptNo}:${Buffer.from(last.model).toString("base64url")}` : null,

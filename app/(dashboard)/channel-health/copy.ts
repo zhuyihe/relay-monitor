@@ -62,6 +62,10 @@ export const COPY = Object.freeze({
     TIMEOUT: "超时未响应",
     NO_USABLE_KEY: "渠道没有可用 Key",
     MODEL_CONFIG_ERROR: "测试模型配置有误或已下线",
+    UPSTREAM_RATE_LIMITED: "上游触发限流",
+    UPSTREAM_AUTH_FAILED: "上游鉴权失败或无权限",
+    UPSTREAM_QUOTA_EXCEEDED: "上游余额或额度不足",
+    UPSTREAM_SERVER_ERROR: "上游服务报错",
     UPSTREAM_REJECTED: "上游拒绝或返回异常",
     ADMIN_AUTH_DENIED: "自营站访问令牌缺少渠道测试权限",
     SITE_RATE_LIMITED: "自营站请求受限，稍后重试",
@@ -84,6 +88,10 @@ export const COPY = Object.freeze({
     return count > 1 ? `${first} 等 ${count} 个` : first;
   },
   customTag: "自定义",
+  expandModels: "展开模型",
+  collapseModels: "收起模型",
+  groupModelBadge: (count: number) => `${count} 个模型`,
+  modelsBelowHint: "各模型心跳见下方",
   failedModelsHint: (failed: number, total: number, reason: string) =>
     total > 1 ? `${failed}/${total} 个模型故障${reason ? ` · ${reason}` : ""}` : reason,
   incidentChip: (upstreamName: string, count: number) => `${upstreamName} · ${count} 条异常`,

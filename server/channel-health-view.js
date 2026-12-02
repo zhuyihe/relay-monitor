@@ -4,22 +4,21 @@ import { canonicalBillingKey } from "../lib/reconciliation-scope-policy.js";
 import { balanceViewOf, stationDisplayName } from "../lib/overview-actions.js";
 import { CHANNEL_HEALTH_MAX_MODELS, CHANNEL_HEALTH_MODEL_MAX, CHANNEL_HEALTH_OUTCOME, HEARTBEAT_STEP_MS, channelHealthModelState } from "../lib/channel-health.js";
 
-const LIGHT_MODELS = Object.freeze([
-  "gpt-4.1-nano", "gpt-4o-mini", "gpt-4.1-mini", "gpt-3.5-turbo",
-  "gemini-2.0-flash-lite", "gemini-2.5-flash-lite", "claude-3-haiku-20240307",
-]);
+const NON_CHAT_MODEL = /embed|rerank|whisper|tts|audio|speech|dall-e|midjourney|flux|imagen|sora|video|image|moderation|realtime|transcribe/i;
+const LIGHT_MODEL = /nano|mini|haiku|flash-lite|flash|lite|fast/i;
 
 export function effectiveTestModels(channel, config) {
   const supported = channel.models || [];
   if (config?.testModels?.length) {
     const effectiveModels = [...new Set(config.testModels.filter((model) => supported.includes(model)))].slice(0, CHANNEL_HEALTH_MAX_MODELS);
-    return { effectiveModels, modelSource: "custom" };
+    if (effectiveModels.length) return { effectiveModels, modelSource: "custom" };
   }
   if (channel.testModel && channel.testModel.length <= CHANNEL_HEALTH_MODEL_MAX) {
     return { effectiveModels: [channel.testModel], modelSource: "newapi" };
   }
-  const model = LIGHT_MODELS.find((item) => supported.includes(item));
-  return { effectiveModels: model ? [model] : [], modelSource: model ? "allowlist" : null };
+  const candidates = supported.filter((model) => !NON_CHAT_MODEL.test(model));
+  const model = candidates.find((model) => LIGHT_MODEL.test(model)) ?? candidates[0] ?? supported[0];
+  return { effectiveModels: model ? [model] : [], modelSource: model ? "auto" : null };
 }
 
 const groupId = (key) => createHash("sha256").update(JSON.stringify(key)).digest("hex").slice(0, 32);
@@ -81,6 +80,7 @@ export function channelHealthMonitoring(channel, config) {
     const healthState = state.fault ? "failing" : state.reasonCode === "MODEL_CONFIG_ERROR" ? "needs_model" : state.determined ?? "unknown";
     return {
       model, healthState, reasonCode: (state.fault ? state.faultReason ?? state.reasonCode : state.reasonCode) ?? null,
+      reasonDetail: state.reasonDetail ?? null,
       latencyMs: state.fault ? null : state.latencyMs ?? null, observedAtMs: state.observedAtMs ?? null,
       lastSuccessAt: state.lastSuccessAt ?? null,
     };
@@ -102,7 +102,8 @@ export function channelSummary(channel, config, attribution, monitoring = channe
   return {
     channelId: channel.id, name: String(channel.name).slice(0, 160), channelStatus: channel.status,
     statusTime: channel.statusTime ?? null, autoBan: channel.autoBan ?? null,
-    healthState, reasonCode: (failing[0] ?? latest)?.reasonCode ?? null, autoEnabled, modelSource,
+    healthState, reasonCode: (failing[0] ?? latest)?.reasonCode ?? null,
+    reasonDetail: (failing[0] ?? latest)?.reasonDetail ?? null, autoEnabled, modelSource,
     effectiveModels, effectiveModel: effectiveModels[0] ?? null, customTestModels: config?.testModels ?? [],
     failedModels, modelCount: effectiveModels.length, failedModelCount: failedModels.length,
     latencyMs, observedAtMs: latest?.observedAtMs ?? null,
@@ -152,9 +153,22 @@ export function channelHealthGroupMembers(items) {
 }
 
 export function channelHealthSlots(attempts) {
-  const slots = new Map();
+  const models = new Map();
   for (const row of attempts) {
     if (row.outcome === CHANNEL_HEALTH_OUTCOME.unavailable) continue;
+    const slotMs = Math.floor((row.triggerKind === 1 ? row.observedAtMs : row.slotMs) / HEARTBEAT_STEP_MS) * HEARTBEAT_STEP_MS;
+    const key = JSON.stringify([row.model, slotMs]), current = models.get(key);
+    const scheduled = row.triggerKind !== 1, currentScheduled = current?.triggerKind !== 1;
+    if (!current || scheduled && !currentScheduled
+        || scheduled && currentScheduled && (row.outcome > current.outcome
+          || row.outcome === current.outcome && (row.latencyMs ?? -1) > (current.latencyMs ?? -1))
+        || !scheduled && !currentScheduled && (row.observedAtMs > current.observedAtMs
+          || row.observedAtMs === current.observedAtMs && row.attemptNo > current.attemptNo)) {
+      models.set(key, { ...row, slotMs });
+    }
+  }
+  const slots = new Map();
+  for (const row of models.values()) {
     const current = slots.get(row.slotMs);
     if (!current || row.outcome > current.outcome
         || row.outcome === current.outcome && (row.latencyMs ?? -1) > (current.latencyMs ?? -1)) slots.set(row.slotMs, row);
