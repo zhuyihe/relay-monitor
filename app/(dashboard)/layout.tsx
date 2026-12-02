@@ -8,7 +8,7 @@ import { App, Dropdown } from "antd";
 import { api } from "../../lib/client";
 import { visibleInterval } from "../../lib/visible-interval.js";
 import { formatAsOf, formatAsOfTime } from "../../lib/format";
-import { failureText } from "../../lib/error-copy";
+import { consoleFailureText, failureText } from "../../lib/error-copy";
 import { workflowActionMeta } from "../../lib/workflow-actions";
 import { BRAND, formatPageTitle, NAV_LABELS } from "../../lib/brand";
 import { NAV_GROUPS, NAV_ITEMS, navItemFor } from "../../lib/nav";
@@ -164,12 +164,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     }
   };
 
-  // 退出登录：失败也照样回登录页
   const onLogout = async () => {
     try {
-      await api("/api/auth/logout", { method: "POST", body: {} });
-    } catch {}
-    router.push("/login");
+      const result = await api("/api/auth/logout", { method: "POST", body: {} });
+      if (result.ok !== true) throw new Error("控制台未确认退出");
+      router.replace("/login");
+    } catch (error) {
+      if ((error as { status?: number }).status !== 401) message.error(consoleFailureText("退出登录失败，请重试", error));
+    }
   };
 
   const groups = passwordChangeRequired

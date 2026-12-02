@@ -5,6 +5,7 @@ import { refreshStation } from "../server/refresh.js";
 import { selectCostUpstreams } from "../server/own-helpers.js";
 import { evaluateStation } from "../lib/alerts.js";
 
+import { INITIAL_PASSWORD, hashPassword, verifyPassword } from "../lib/auth.js";
 import { fakePool } from "./test-support/fake-pool.js";
 
 test("导入 Sub2API 人工登录授权后，改名保留续期、更新授权替换缓存、换站点不沿用授权", async () => {
@@ -791,6 +792,28 @@ test("「用户运营数据采集」总开关 settings.userOpsEnabled：默认�
   assert.equal(store.rules.onUserEta, false, "只认真正的 true 才开");
   await store.removeChannel("ch-2");
   assert.deepEqual([store.rules.channelsFor.userExhaust, store.rules.channelsFor.userEta], [["ch-1"], []]);
+});
+
+test("升级恢复已改名但仍使用初始密码的限制，保留自定义密码和已修复账号", async () => {
+  const load = async (auth) => {
+    const pool = fakePool();
+    const query = pool.query.bind(pool);
+    pool.query = async (sql, ...args) => {
+      const result = await query(sql, ...args);
+      if (sql.includes("FROM meta")) result[0].find((row) => row.k === "auth").v = auth;
+      return result;
+    };
+    return (await new Store(pool).load()).auth;
+  };
+  const old = { username: "renamed", ...await hashPassword(INITIAL_PASSWORD), isDefault: false };
+  const migrated = await load(old);
+  assert.equal(migrated.username, old.username);
+  assert.equal(migrated.isDefault, true);
+  assert.notEqual(migrated.hash, old.hash);
+  assert.ok(await verifyPassword(INITIAL_PASSWORD, migrated.salt, migrated.hash));
+  assert.deepEqual(await load(migrated), migrated);
+  const custom = { ...old, ...await hashPassword("custom-test-password") };
+  assert.deepEqual(await load(custom), custom);
 });
 
 test("利润参与开关只在布尔值变更时记录时间及原值", async () => {

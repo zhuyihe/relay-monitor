@@ -19,6 +19,7 @@ async function route(path) {
       "export class ScryptOverloadedError extends Error {};",
       // __authTestScryptBusy 模拟 verifyPassword 校验途中（真正进队列那一刻）才发现排满，不是路由开头那次快路径查到的
       "export const verifyPassword = (password) => { if (globalThis.__authTestScryptBusy) throw new ScryptOverloadedError(); return password === \"right\"; };",
+      'export const INITIAL_PASSWORD = "admin123";',
       "export const DEVICE_COOKIE_NAME = \"rm_device\";",
       "export const scryptOverloaded = () => globalThis.__authTestOverloaded === true;",
     ].join("\n") };
@@ -167,6 +168,9 @@ test("改密码：原密码不对带 WRONG_PASSWORD，新密码太短带 PASSWOR
   const short = await POST(post("/api/auth/password", { oldPassword: "right", newPassword: enough.slice(1) }), rt);
   assert.equal(short.status, 400);
   assert.deepEqual(await short.json(), { error: errorText({ code: "PASSWORD_TOO_SHORT" }), code: "PASSWORD_TOO_SHORT" });
+  const unchanged = await POST(post("/api/auth/password", { oldPassword: "right", newPassword: "admin123", username: "renamed" }), rt);
+  assert.equal(unchanged.status, 400);
+  assert.equal((await unchanged.json()).code, "PASSWORD_IS_INITIAL");
   assert.deepEqual(changes, []);
 
   // 正好够位数：能过

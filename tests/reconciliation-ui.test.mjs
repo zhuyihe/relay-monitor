@@ -243,6 +243,36 @@ test("每日利润首次读配置失败，重试后恢复范围、手动刷新�
   assert.ok(profitReads.length >= 3);
 });
 
+test("退出登录请求失败时保留当前页面，重试成功后打开登录页", async t => {
+  let attempts = 0;
+  const { page } = await openDailyPage(t, { extraAPI: (route, path) => {
+    if (path !== "/api/auth/logout") throw new Error("unexpected API: " + path);
+    assert.equal(route.request().method(), "POST");
+    return ++attempts === 1 ? failJSON(route, 503, { error: "未能退出" }) : fulfill(route, { ok: true });
+  } });
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await page.getByRole("button", { name: "账号菜单，当前账号 fixture", exact: true }).click();
+    await page.getByRole("menuitem", { name: "退出登录", exact: true }).click();
+    if (attempt === 1) {
+      await page.locator(".ant-message").getByText(/退出登录失败/).waitFor();
+      assert.equal(new URL(page.url()).pathname, "/reconciliation");
+    }
+  }
+  await page.waitForURL(url => url.pathname === "/login");
+  assert.equal(attempts, 2);
+});
+
+test("会话已过期时退出直接打开登录页", async t => {
+  const { page } = await openDailyPage(t, { extraAPI: (route, path) => {
+    if (path !== "/api/auth/logout") throw new Error("unexpected API: " + path);
+    return failJSON(route, 401, { error: "未登录" });
+  } });
+  await page.getByRole("button", { name: "账号菜单，当前账号 fixture", exact: true }).click();
+  await page.getByRole("menuitem", { name: "退出登录", exact: true }).click();
+  await page.waitForURL(url => url.pathname === "/login");
+  await page.getByRole("heading", { name: LOGIN_COPY.title }).waitFor();
+});
+
 // 页面上的字都来自 copy.ts（页面文件不能导出）和共用的常量，这里只填夹具的数
 const metricOf = (page, title) => page.locator(".jy-profit-metric").filter({ has: page.getByText(title, { exact: true }) });
 const rowOf = (page, name) => page.locator(`.jy-profit-row[data-row-key]`).filter({ has: page.locator(".jy-profit-row__line strong", { hasText: name }) });

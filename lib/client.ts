@@ -17,7 +17,7 @@ export async function api(path: string, opts: { method?: string; body?: any } = 
   });
   if (res.status === 401 && !path.startsWith("/api/auth/login")) {
     window.location.href = "/login";
-    throw new Error("未登录");
+    throw Object.assign(new Error("未登录"), { status: 401 });
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

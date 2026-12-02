@@ -322,7 +322,7 @@ export default function SettingsPage() {
       if (code === "WRONG_PASSWORD") {
         setPwErrors({ old: errorText(err) });
         focusById(ids.pwOld);
-      } else if (code === "PASSWORD_TOO_SHORT") {
+      } else if (code === "PASSWORD_TOO_SHORT" || code === "PASSWORD_IS_INITIAL") {
         setPwErrors({ next: errorText(err) });
         focusById(ids.pwNew);
       } else {

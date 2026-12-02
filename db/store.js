@@ -1,7 +1,7 @@
 // MySQL 持久化的 Store：公开 API 与 v1（JSON 文件版 lib/store.js）逐字一致。
 // 设计：内存缓存 this.data 保持 v1 数据形状，所有读走内存（同步 getter 不变），
 // 所有写通过 save() 串行化写透 MySQL——消费方（26 个端点/告警/日报）零改动。
-import { hashPassword } from "../lib/auth.js";
+import { hashPassword, INITIAL_PASSWORD, verifyPassword } from "../lib/auth.js";
 import { normalizeOffPeriods } from "../lib/consume-log.js";
 import { ALERT_RULE_KEYS, CHANNEL_EVENT_KEYS, DEFAULT_RULES, UNNAMED_CHANNEL, resetNoRenewalAlertState } from "../lib/alert-rules.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -283,9 +283,12 @@ export class Store {
     }
     // 初始化面板账号（默认 admin / admin123，登录后请在设置里修改）
     if (!this.data.auth) {
-      const { salt, hash } = await hashPassword("admin123");
+      const { salt, hash } = await hashPassword(INITIAL_PASSWORD);
       this.data.auth = { username: "admin", salt, hash, isDefault: true };
       console.log("  已创建默认面板账号：admin / admin123（请登录后在「设置」中修改密码）");
+    } else if (!this.data.auth.isDefault && await verifyPassword(INITIAL_PASSWORD, this.data.auth.salt, this.data.auth.hash)) {
+      const credentials = await hashPassword(INITIAL_PASSWORD);
+      this.data.auth = { ...this.data.auth, ...credentials, isDefault: true };
     }
     await this.save();
     return this;
