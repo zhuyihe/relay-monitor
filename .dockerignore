@@ -1,4 +1,7 @@
 **/node_modules
+.next
+*.tsbuildinfo
+output/pdf
 data
 .git
 .github

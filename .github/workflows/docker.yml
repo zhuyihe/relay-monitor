@@ -29,6 +29,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm audit --prefix agent --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run build
         env:
@@ -89,6 +91,8 @@ jobs:
       PLAYWRIGHT_MODULE: /tmp/pw/node_modules/playwright
       PLAYWRIGHT_CHANNEL: chrome
       RECONCILIATION_UI_BASE_URL: http://127.0.0.1:3300
+      OVERVIEW_UI_BASE_URL: http://127.0.0.1:3300
+      USER_GROUPS_UI_BASE_URL: http://127.0.0.1:3300
       UI_STEP_TIMEOUT_MS: "10000"
     steps:
       - uses: actions/checkout@v4
@@ -112,6 +116,7 @@ jobs:
       - run: node scripts/ui-lanes.mjs 4
         env:
           UI_LANES_OUT: ui-lanes-logs
+      - run: node --test tests/overview-ui.test.mjs tests/user-groups-ui.test.mjs
       # 超时被取消（cancelled）时也传：卡死的那次最需要日志
       - if: failure() || cancelled()
         uses: actions/upload-artifact@v4
@@ -163,6 +168,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-smoke-root
+          MYSQL_DATABASE: relay_smoke
+          MYSQL_USER: relay_smoke
+          MYSQL_PASSWORD: ci-smoke
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -uroot -pci-smoke-root --silent"
+          --health-interval=5s --health-timeout=3s --health-retries=20
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -172,6 +190,19 @@ jobs:
           context: .
           load: true
           tags: relay-monitor:smoke
+      - name: Boot image with a new MySQL user and empty database
+        env:
+          DB_PORT: ${{ job.services.mysql.ports[3306] }}
+        run: |
+          docker run -d --network host --name panel-smoke -e DB_HOST=127.0.0.1 -e DB_PORT \
+            -e DB_NAME=relay_smoke -e DB_USER=relay_smoke -e DB_PASSWORD=ci-smoke relay-monitor:smoke
+          for i in $(seq 1 45); do
+            curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8787/login && break
+            if [ "$(docker inspect -f '{{.State.Running}}' panel-smoke)" != true ]; then docker logs panel-smoke; exit 1; fi
+            sleep 1
+          done
+          curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:8787/login
+          test "$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/auth/me)" = 401
       - name: Migration modules load inside the image
         run: docker run --rm --entrypoint node relay-monitor:smoke --input-type=module -e "await import('/app/db/pool.js'); await import('/app/db/store.js'); console.log('db modules ok')"
       # 密钥丢了时要在镜像里跑的恢复脚本（deploy/README.md「加密密钥丢了怎么办」）
