@@ -3909,7 +3909,7 @@ async function openUsersPage(t, { viewport, search = "tab=users", initiallyEmpty
     if (url.pathname === "/api/users/churn") { requests.push(`churn${url.search}`); return fulfill(route, churnResponseOf(full, url.searchParams)); }
     if (url.pathname === "/api/users/groups") {
       const input = Object.fromEntries(url.searchParams), window = resolveUserGroupsWindow(input, USERS_NOW, USERS_TZ);
-      return fulfill(route, buildUserGroupPage({ ...window, directory: full.users.map(row => ({ id: row.id, username: row.username, role: 1, status: 1, quotaUsd: row.balanceUsd })),
+      return fulfill(route, buildUserGroupPage({ ...window, quotaPerUnit: 500000, directory: full.users.map(row => ({ id: row.id, username: row.username, role: 1, status: 1, quotaUsd: row.balanceUsd })),
         current: full.users, ready: true, rate: full.rate, asOf: USERS_NOW, balanceAt: USERS_NOW, intervalMs: 60000,
         usage: full.users.map(row => ({ key: row.username, quotaUnits: row.today * 500000, requests: 1 })),
         flow: full.users.map(row => ({ user: row.username, group: "AWSB全模型-不带F-Coding", quotaUnits: row.today * 500000, requests: 1 })) }, input));

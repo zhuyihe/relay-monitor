@@ -12,6 +12,8 @@
 .jy-time-range-fields label { display: flex; flex-direction: column; gap: 8px; min-width: 0; color: var(--jy-ink-2); font-size: 13px; }
 .jy-time-range-fields .ant-input { width: 100%; min-width: 0; min-height: 44px; border-radius: 999px; padding: 8px 12px; background: var(--jy-sheet); color: var(--jy-ink); font-size: 14px; font-variant-numeric: tabular-nums; }
 .jy-time-range-separator { padding-bottom: 12px; color: var(--jy-ink-3); }
+.jy-time-hour { display: grid; gap: 6px; min-width: 0; }
+.jy-time-hour select { min-height: 40px; padding: 4px 12px; border: 1px solid var(--jy-rule); border-radius: 8px; background: var(--jy-sheet); color: var(--jy-ink); font: inherit; }
 .jy-time-range-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); gap: 8px; margin-top: 16px; }
 .jy-time-range-presets button { min-height: 40px; padding: 6px; border: 1px solid transparent; border-radius: 999px; background: var(--jy-sunken); color: var(--jy-ink-2); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .jy-time-range-presets button:hover { border-color: var(--jy-rule); color: var(--jy-ink); }

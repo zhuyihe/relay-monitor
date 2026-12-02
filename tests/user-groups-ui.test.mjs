@@ -8,7 +8,7 @@ import { usersResponse } from "../server/user-ops-page.js";
 
 const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || "playwright");
 const baseURL = process.env.USER_GROUPS_UI_BASE_URL || "http://localhost:3099";
-const now = Date.parse("2026-11-24T08:00:00Z"), tz = "Asia/Shanghai";
+const now = Date.parse("2026-11-24T08:17:23Z"), tz = "Asia/Shanghai";
 const groupA = "AWSB全模型-不带F-Coding", groupB = "A社官转不带F";
 const directory = [
   { id: 1, username: "jyzzz", role: 1, status: 1, quotaUsd: 24714.39, group: "vip" },
@@ -22,15 +22,15 @@ const full = { ...buildUsersView({ now, tz, users: directory, daily, recentHours
 const source = [{ user: "jyzzz", group: groupA, amount: 7000, requests: 70 }, { user: "jyzzz", group: groupB, amount: 1000, requests: 10 },
   { user: "Lucky-gangshen", group: groupB, amount: 2000, requests: 20 }, { user: "grace123", group: groupA, amount: 500, requests: 5 }];
 
-function response(params) {
-  const input = Object.fromEntries(params), window = resolveUserGroupsWindow(input, now, tz), scale = input.preset === "yesterday" ? 2 : 1;
-  return buildUserGroupPage({ ...window, directory, current: full.users, ready: true, rate: 1, asOf: now, balanceAt: now, intervalMs: 60000, ratiosAt: now, ratios: { base: { [groupA]: 3.8, [groupB]: 4 }, overrides: { vip: { [groupA]: 2.8 } } },
+function response(params, businessTz) {
+  const input = Object.fromEntries(params), window = resolveUserGroupsWindow(input, now, businessTz), scale = input.preset === "yesterday" ? 2 : 1;
+  return buildUserGroupPage({ ...window, quotaPerUnit: 500000, directory, current: full.users, ready: true, rate: 1, asOf: now, balanceAt: now, intervalMs: 60000, ratiosAt: now, ratios: { base: { [groupA]: 3.8, [groupB]: 4 }, overrides: { vip: { [groupA]: 2.8 } } },
     usage: directory.map(user => ({ key: user.username, quotaUnits: source.filter(row => row.user === user.username).reduce((sum, row) => sum + row.amount * 500000 * scale, 0), requests: 100 })),
     flow: source.map(row => ({ ...row, quotaUnits: row.amount * 500000 * scale })) }, input);
 }
 let browser;
 after(async () => { await browser?.close(); });
-async function openPage(t, { width = 1440, search = "tab=groups", fail = false, delay = 0, dark = false } = {}) {
+async function openPage(t, { width = 1440, search = "tab=groups", fail = false, delay = 0, dark = false, businessTz = tz } = {}) {
   browser ||= await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chrome" });
   const context = await browser.newContext({ viewport: { width, height: 1000 }, serviceWorkers: "block" });
   t.after(async () => { if (!t.passed) await page.screenshot({ path: `/tmp/relay-user-groups-failed-${width}-${Date.now()}.png`, fullPage: true }); await context.close(); });
@@ -43,9 +43,9 @@ async function openPage(t, { width = 1440, search = "tab=groups", fail = false, 
     let body;
     if (url.pathname === "/api/users/groups") {
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-      body = response(url.searchParams);
+      body = response(url.searchParams, businessTz);
       if (fail && req.method() === "POST") body.error = "USER_GROUPS_UNAVAILABLE";
-    } else if (url.pathname === "/api/users") body = usersResponse(full, url.searchParams);
+    } else if (url.pathname === "/api/users") body = usersResponse({ ...full, tz: businessTz }, url.searchParams);
     else if (url.pathname === "/api/auth/me") body = { username: "fixture" };
     else if (url.pathname === "/api/stations") body = { stations: [{ id: "own", name: "初光云序", isOwn: true, baseUrl: "https://example.invalid", type: "newapi" }], settings: {} };
     else if (url.pathname === "/api/meta") body = { types: [], rules: {}, settings: {} };
@@ -111,6 +111,29 @@ test("日期只切消费，当前余额保持；抽屉使用所选日期、不�
   assert.match(await drawer.textContent(), /当前余额.*24,714\.39/s);
   assert.match(await drawer.textContent(), /2026\/11\/23.*16,000\.00/s);
   assert.equal(calls.some(call => /users\/\d+|own\/analytics/.test(call.path)), false);
+});
+
+for (const [businessTz, firstHour] of [["Asia/Shanghai", "2026-11-23T16:00:00Z"], ["Asia/Kolkata", "2026-11-23T19:00:00Z"]]) test(`自定义范围显示业务时区，只改起始小时也能提交（${businessTz}）`, async t => {
+  const { page, calls } = await openPage(t, { businessTz });
+  await page.clock.setFixedTime(new Date(now));
+  const trigger = page.getByRole("button", { name: "选择时间范围", exact: true });
+  await trigger.click();
+  const picker = page.locator(".jy-time-range-panel");
+  await picker.getByText(`业务时区 ${businessTz}`, { exact: false }).waitFor();
+  await picker.getByRole("button", { name: "自定义", exact: true }).click();
+  const from = picker.getByRole("combobox", { name: "起始时间小时" });
+  const initial = Number(await from.inputValue());
+  const end = Number(await picker.getByRole("combobox", { name: "结束时间小时" }).inputValue());
+  assert.equal(initial, Date.parse(firstHour));
+  const start = initial + 3600000;
+  await from.selectOption(String(start));
+  assert.equal(end, Date.parse("2026-11-24T08:00:00Z"));
+  await picker.getByRole("button", { name: "确认", exact: true }).click();
+  await page.waitForURL(url => url.searchParams.get("groupsRange") === "custom");
+  await page.locator('.jy-ug-spend').first().waitFor();
+  const query = new URLSearchParams(calls.filter(call => call.path === "/api/users/groups").at(-1).query);
+  assert.deepEqual([query.get("startMs"), query.get("endMs")], [String(start), String(end)]);
+  assert.deepEqual(await trigger.locator("time").evaluateAll(nodes => nodes.map(node => Date.parse(node.dateTime))), [start, end]);
 });
 
 test("余额从低到高排序，显示无消费用户时保留真实零消费", async t => {

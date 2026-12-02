@@ -156,10 +156,10 @@ export default function UsersPageRoute() {
     setParams({ channelGroup: next.channelGroup || null, groupsActive: next.active ? null : "false", groupsSort: next.sort === "amount" ? null : next.sort,
       groupsDir: next.dir === "desc" ? null : next.dir, groupsPage: patch.page && patch.page > 1 ? String(patch.page) : null });
   };
-  const groupsRange = useMemo(() => <TimeRangePicker value={{ preset: groupPreset, ...(groupStart ? { startMs: Number(groupStart) } : {}), ...(groupEnd ? { endMs: Number(groupEnd) } : {}) }}
-    options={GROUP_RANGES} tz={page?.tz || "Asia/Shanghai"} custom={{ mode: "datetime", maxDays: 31 }} range={groupsPage ? { startMs: groupsPage.startMs, endMs: groupsPage.endMs } : undefined}
+  const groupsRange = useMemo(() => <TimeRangePicker value={{ preset: groupPreset }}
+    options={GROUP_RANGES} tz={groupsPage?.tz || page?.tz || "Asia/Shanghai"} custom={{ mode: "hour", maxDays: 31 }} range={groupsPage ? { startMs: groupsPage.startMs, endMs: groupsPage.endMs } : undefined}
     onApply={value => setParams({ groupsRange: value.preset === "today" ? null : value.preset, groupsStart: value.preset === "custom" ? String(value.startMs) : null,
-      groupsEnd: value.preset === "custom" ? String(value.endMs) : null, groupsPage: null, user: null })} />, [groupPreset, groupStart, groupEnd, page?.tz, groupsPage?.startMs, groupsPage?.endMs]);
+      groupsEnd: value.preset === "custom" ? String(value.endMs) : null, groupsPage: null, user: null })} />, [groupPreset, page?.tz, groupsPage?.tz, groupsPage?.startMs, groupsPage?.endMs, setParams]);
   const onRefresh = useCallback(async () => {
     if (groupsOn) { await loadGroups(true, true); await load(true); return; }
     await load(true, true); if (churnOn) await loadChurn(true);
