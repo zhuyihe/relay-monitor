@@ -26,16 +26,18 @@ export function memoryChannelHealthStore(sourceId, monitoredIds = []) {
     async updateConfig(source, id, patch) {
       const configs = collection(saved, source);
       const prior = configs.get(id) || { ...defaults };
+      const wasMonitored = prior.monitored;
       for (const [key, value] of Object.entries(patch)) if (value !== undefined) prior[key] = value;
       configs.set(id, prior);
       const { state, ...config } = prior;
-      return config;
+      return { ...config, wasMonitored };
     },
     async setMonitored(source, ids) {
       const configs = collection(saved, source), selected = new Set(ids);
+      const removed = [...configs].filter(([id, config]) => config.monitored && !selected.has(id)).map(([id]) => id).sort((a, b) => a - b);
       for (const [id, config] of configs) config.monitored = selected.has(id);
       for (const id of ids) if (!configs.has(id)) configs.set(id, { ...defaults, monitored: true });
-      return ids;
+      return { monitoredIds: ids, removed };
     },
     async record(source, attempt, transition) {
       const rows = collection(attempts, source), configs = collection(saved, source), key = attemptKey(attempt);
@@ -45,9 +47,6 @@ export function memoryChannelHealthStore(sourceId, monitoredIds = []) {
       configs.set(attempt.channelId, { ...config, state: next });
       rows.set(key, { ...attempt });
       return next;
-    },
-    async scheduled(source, ids, start, end) {
-      return [...collection(attempts, source).values()].filter((a) => ids.includes(a.channelId) && a.triggerKind === 0 && a.slotMs >= start && a.slotMs < end);
     },
     async observations(source, ids, start, end) {
       return [...collection(attempts, source).values()].filter((a) => ids.includes(a.channelId) && a.slotMs >= start && a.slotMs < end);
@@ -95,6 +94,9 @@ export function healthFixture(channels = [channel(1)], { monitoredIds = channels
     },
   };
   const store = memoryChannelHealthStore(channelHealthSourceId(own.id, catalogue.ownSource.namespaceKey), monitoredIds);
-  const notify = async (...args) => { notifications.push(args); };
+  const notify = async (...args) => {
+    notifications.push(args);
+    return args[0].map(({ id }) => ({ id, ok: true }));
+  };
   return { rt, catalogue, stations, store, notifications, alertRepository, notify };
 }

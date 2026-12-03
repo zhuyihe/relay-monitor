@@ -36,6 +36,7 @@ export const COPY = Object.freeze({
   probeSlow: "测活通过，响应偏慢",
   probeFailed: "测活失败",
   probeRestricted: "当前暂时不能测活，请稍后再试",
+  probeStillRunning: "测活耗时较长，后台仍在运行，请稍后刷新查看结果",
   summary: Object.freeze({
     alert: "故障与自动停用",
     slow: "偏慢",
@@ -114,6 +115,8 @@ export const COPY = Object.freeze({
     modelsTitle: "已监测模型",
     allModelsChip: "全部模型",
     autoModelHint: "未指定自定义模型，当前自动选择默认模型。",
+    customOfflineHint: "之前勾选的自定义模型已全部从该渠道下线，请重新勾选或点「恢复自动」。",
+    staleCustomNotice: (count: number) => `有 ${count} 个已勾模型已从渠道下线，重新勾选保存或点「恢复自动」即可清理。`,
     range24h: "近 24 小时",
     range7d: "近 7 天",
     kpiAvail: "可用率",

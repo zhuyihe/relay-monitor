@@ -107,7 +107,7 @@ test("两次渠道失败才开告警，同上游合并、冷却跨重启、等�
   await first;
   assert.equal(f.notifications.length, 1);
   assert.match(f.notifications[0][1], /渠道连续测活失败/);
-  assert.match(f.notifications[0][2], /#1、#2/);
+  assert.match(f.notifications[0][2], /渠道 1\(#1\)、渠道 2\(#2\)/);
   assert.equal(await f.store.states(service.context("own").sourceId, 3).then((rows) => rows.size), 0);
 
   const restarted = createChannelHealth(f.rt, options);
@@ -125,7 +125,7 @@ test("两次渠道失败才开告警，同上游合并、冷却跨重启、等�
   await restarted.tick();
   assert.equal(f.notifications.length, 2);
   assert.match(f.notifications[1][1], /渠道恢复正常/);
-  assert.match(f.notifications[1][2], /#1、#2/);
+  assert.match(f.notifications[1][2], /渠道 1\(#1\)、渠道 2\(#2\)/);
 });
 
 test("同渠道多模型失败合并通知，仍有一项故障时保留事件，全部恢复才推送", async (t) => {
@@ -206,7 +206,7 @@ test("不开定时测活时允许手动任务，站点级错误不确认故障�
   assert.equal(f.notifications.length, 1);
   assert.deepEqual(f.notifications[0][0], [{ id: "preferred" }]);
   assert.match(f.notifications[0][1], /渠道自动停用/);
-  assert.match(f.notifications[0][2], /#2、#3/);
+  assert.match(f.notifications[0][2], /渠道 2\(#2\)、渠道 3\(#3\)/);
 });
 
 test("手动停用渠道跳过定时探测，手动失败照常记录和复测，无故障告警", async (t) => {
@@ -257,14 +257,14 @@ test("目录确认删除渠道后关闭活动告警", async (t) => {
   assert.equal(f.notifications.length, 1, "删除渠道没有产生恢复通知");
 });
 
-test("模型优先次序和动态轻量选择，失效配置回退到渠道默认模型", () => {
+test("模型优先次序和动态轻量选择，失效配置保留自定义模式", () => {
   const entry = channel(1, { models: [MODEL, "custom"], testModel: "new-api-choice" });
   assert.deepEqual(effectiveTestModels(entry, { testModels: ["custom", "removed", MODEL, "custom"] }),
     { effectiveModels: ["custom", MODEL], modelSource: "custom" });
   assert.deepEqual(effectiveTestModels(entry, { testModels: [] }), { effectiveModels: ["new-api-choice"], modelSource: "newapi" });
   assert.deepEqual(effectiveTestModels(channel(2), {}), { effectiveModels: [MODEL], modelSource: "auto" });
-  assert.deepEqual(effectiveTestModels(entry, { testModels: ["removed"] }), { effectiveModels: ["new-api-choice"], modelSource: "newapi" });
-  assert.equal(channelSummary(entry, { testModels: ["removed"] }).healthState, "unknown");
+  assert.deepEqual(effectiveTestModels(entry, { testModels: ["removed"] }), { effectiveModels: [], modelSource: "custom" });
+  assert.equal(channelSummary(entry, { testModels: ["removed"] }).healthState, "needs_model");
   const summary = channelSummary(entry, { testModels: ["removed", MODEL, "custom"], state: { models: {
     removed: { fault: true, latencyMs: 9999 }, [MODEL]: { determined: "slow", latencyMs: 3500 },
     custom: { determined: "healthy", latencyMs: 225 },
@@ -365,7 +365,7 @@ test("外层模型错误码包裹上游无渠道或限流时，真实测活流�
     t.mock.timers.tick(20000);
     await round;
     assert.equal(fetch.mock.callCount(), before + 2);
-    const observations = await f.store.scheduled(sourceId, [1], HEALTH_NOW, HEALTH_NOW + halfHour);
+    const observations = (await f.store.observations(sourceId, [1], HEALTH_NOW, HEALTH_NOW + halfHour)).filter(({ triggerKind }) => triggerKind === 0);
     assert.deepEqual(observations.map(({ attemptNo, outcome, reasonCode }) => [attemptNo, outcome, reasonCode]),
       [[1, CHANNEL_HEALTH_OUTCOME.unavailable, reasonCode], [2, CHANNEL_HEALTH_OUTCOME.failing, reasonCode]]);
     const saved = (await f.store.states(sourceId)).get(1);
@@ -417,4 +417,89 @@ test("渠道移出清单后，等待中的失败复测不再发请求或告警",
   assert.equal(calls, 1);
   assert.equal(f.notifications.length, 0);
   assert.equal((await f.store.jobAttempts(sourceId, 1, 0, HEALTH_NOW)).length, 1);
+});
+
+test("全部自定义模型下线时定时扫描不会改测默认模型", async () => {
+  const entry = channel(1, { testModel: MODEL });
+  const f = healthFixture([entry]);
+  let calls = 0;
+  const service = createChannelHealth(f.rt, { ...f, probe: async () => { calls++; return OK; } });
+  const ctx = service.context("own");
+  await f.store.updateConfig(ctx.sourceId, 1, { testModels: ["removed-model"] });
+  await service.tick();
+  assert.equal(calls, 0);
+  assert.deepEqual(await f.store.records(ctx.sourceId, 1, 0, null), []);
+  assert.deepEqual(await service.submit(ctx, entry), { reasonCode: "MODEL_CONFIG_ERROR" });
+});
+
+test("暂停或换模型后取消已经排队的定时复测", async (t) => {
+  setupClock(t);
+  for (const patch of [{ autoEnabled: false }, { testModels: ["replacement-mini"] }]) {
+    const f = healthFixture([channel(1, { models: [MODEL, "replacement-mini"] })]);
+    const calls = [];
+    const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 20000, probe: async (_, id, { model }) => {
+      calls.push(model);
+      return FAIL;
+    } });
+    const { sourceId } = service.context("own");
+    const round = service.tick();
+    await setImmediate();
+    assert.deepEqual(calls, [MODEL]);
+    await f.store.updateConfig(sourceId, 1, patch);
+    t.mock.timers.tick(20000);
+    await round;
+    assert.deepEqual(calls, [MODEL]);
+    assert.equal(f.notifications.length, 0);
+  }
+});
+
+test("告警全投递失败不占冷却，部分成功才记录通知时间", async () => {
+  const f = healthFixture([channel(1, { status: 3 })]);
+  f.rt.store.channels.push({ id: "other-notice" });
+  let now = HEALTH_NOW, deliveries = 0, succeed = false;
+  const service = createChannelHealth(f.rt, { ...f, now: () => now, notify: async (channels) => {
+    deliveries++;
+    return channels.map(({ id }, i) => ({ id, ok: succeed && i === 1 }));
+  } });
+  const { sourceId } = service.context("own");
+  const alert = async () => (await f.alertRepository.listAlertStates(`ch_health:${sourceId.toString("hex").slice(0, 22)}`))[0];
+  await service.tick();
+  assert.equal((await alert()).active, true);
+  assert.equal((await alert()).last_notified_at, null);
+  now += 60000;
+  succeed = true;
+  await service.tick();
+  assert.equal(deliveries, 2);
+  assert.equal((await alert()).first_seen_at, HEALTH_NOW);
+  assert.equal((await alert()).last_notified_at, now);
+  const lastSent = now;
+  now += 60000;
+  await service.tick();
+  assert.equal(deliveries, 2, "部分送达成功后进入冷却");
+  now += 24 * 3600000;
+  succeed = false;
+  await service.tick();
+  assert.equal(deliveries, 3);
+  assert.equal((await alert()).last_notified_at, lastSent, "后续全失败仍保留上次成功投递时间");
+});
+
+test("聚合推送脱敏并截断渠道名和上游名，保留渠道编号与正文行结构", async () => {
+  const f = healthFixture([
+    channel(1, { status: 3, name: "渠道一 sk-fixture_123\n\t后缀" }),
+    channel(2, { status: 3, name: "Bearer fake.probe!value\u0007\n" + "长".repeat(50) }),
+    channel(3, { status: 3, name: "" }),
+  ]);
+  const up = f.stations.get("up");
+  up.accessToken = "fixture-station!value";
+  up.name = "供应商\nAuthorization: Bearer upstream.fake!value\n" + up.accessToken + " " + "名".repeat(55);
+  await createChannelHealth(f.rt, { ...f, now: () => HEALTH_NOW }).tick();
+  assert.equal(f.notifications.length, 1);
+  const body = f.notifications[0][2];
+  assert.doesNotMatch(body, /sk-|Bearer|fake!value|fixture-station|fake\.probe|\u0007/);
+  const [upstream, channels, signature] = body.split("\n");
+  assert.match(upstream, /^上游：供应商 .*\[已隐藏\]/);
+  assert.ok(Array.from(upstream.slice("上游：".length)).length <= 40);
+  assert.match(channels, /^影响渠道：渠道一 \[已隐藏\] 后缀\(#1\)、\[已隐藏\] 长+\(#2\)、#3（共 3 个）$/);
+  assert.ok(signature);
+  assert.equal(body.split("\n").length, 3);
 });

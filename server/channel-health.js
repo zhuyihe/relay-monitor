@@ -105,6 +105,11 @@ export function createChannelHealth(rt, {
       job.reasonCode = "CHANNEL_NOT_MONITORED";
       return;
     }
+    if (job.triggerKind === TRIGGER.scheduled
+        && (!saved.autoEnabled || !effectiveTestModels(channel, saved).effectiveModels.includes(job.model))) {
+      job.state = "cancelled";
+      return;
+    }
     const result = await probe(ctx.station, job.channelId, {
       model: job.model, timeoutMs: config.channelHealthTimeoutMs,
       probeToken: rt.store.channelHealthProbeToken,

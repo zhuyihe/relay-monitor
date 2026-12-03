@@ -1,11 +1,15 @@
 import { BRAND } from "../lib/brand.js";
 import { CHANNEL_HEALTH_ALERT_RULES, DEFAULT_RULES } from "../lib/alert-rules.js";
 import { channelsForEvent } from "../lib/alerts.js";
+import { redactDiagnostic } from "../lib/connection-test.js";
 import { aggregateChannelHealth, channelHealthGroupMembers } from "./channel-health-view.js";
 
 const [autoDisabled, probeFailed, recovered] = CHANNEL_HEALTH_ALERT_RULES;
 const isProbeFailure = (item) => item.channelStatus === 1 && item.failedModelCount > 0;
 const isAutoDisabled = (item) => item.healthState === "auto_disabled";
+const alertName = (name, station) => Array.from(
+  redactDiagnostic(String(name ?? "").replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim(), station)
+).slice(0, 40).join("");
 
 export async function reconcileChannelHealthAlerts(rt, repository, notify, sourceId, items, now, { enabled, removedGroups }) {
   const ruleId = `ch_health:${sourceId.toString("hex").slice(0, 22)}`;
@@ -14,12 +18,17 @@ export async function reconcileChannelHealthAlerts(rt, repository, notify, sourc
   const cooldown = (rules.renotifyHours ?? DEFAULT_RULES.renotifyHours) * 3600000;
   const members = channelHealthGroupMembers(items), recoveredItems = new Map(), sends = [];
   const targetsFor = (rule) => rules[rule.key] === false ? [] : channelsForEvent(rt.store.channels, rules, rule.ev);
-  function queue(rule, affected, channels) {
-    if (!channels.length) return;
-    const ids = affected.slice(0, 12).map(({ channelId }) => `#${channelId}`).join("、");
+  function queue(rule, { level, items: affected }, channels, event) {
+    const ids = affected.slice(0, 12).map(({ channelId, name, upstream }) => {
+      const label = alertName(name, upstream && rt.store.get(upstream.id));
+      return label ? `${label}(#${channelId})` : `#${channelId}`;
+    }).join("、");
+    const upstream = level === "upstream" ? affected[0].upstream : null;
+    const upstreamName = upstream ? alertName(upstream.name, rt.store.get(upstream.id)) : "";
     const modelCount = rule === probeFailed ? new Set(affected.flatMap((item) => item.failedModels)).size : 0;
-    sends.push({ channels, title: `【${BRAND.name}告警】${rule.text}`,
-      body: [`影响渠道：${ids}（共 ${affected.length} 个）`, modelCount ? `影响模型：${modelCount} 个` : "", BRAND.notificationSignature].filter(Boolean).join("\n") });
+    sends.push({ channels, event, title: `【${BRAND.name}告警】${rule.text}`,
+      body: [upstreamName ? `上游：${upstreamName}` : "", `影响渠道：${ids}（共 ${affected.length} 个）`,
+        modelCount ? `影响模型：${modelCount} 个` : "", BRAND.notificationSignature].filter(Boolean).join("\n") });
   }
 
   for (const [rule, matches] of [[autoDisabled, isAutoDisabled], [probeFailed, isProbeFailure]]) {
@@ -36,9 +45,9 @@ export async function reconcileChannelHealthAlerts(rt, repository, notify, sourc
       const lastNotifiedAt = earlier?.active && earlier.last_notified_at != null ? Number(earlier.last_notified_at) : null;
       if (lastNotifiedAt != null && (!cooldown || now - lastNotifiedAt < cooldown)) continue;
       if (!targets.length && earlier?.active) continue;
-      await repository.setAlertState(ruleId, code, { active: true, firstSeenAt, lastSeenAt: now,
-        lastNotifiedAt: targets.length ? now : lastNotifiedAt, recoveredAt: null });
-      queue(rule, group.items, targets);
+      const state = { active: true, firstSeenAt, lastSeenAt: now, lastNotifiedAt, recoveredAt: null };
+      if (targets.length) queue(rule, group, targets, { code, state });
+      else await repository.setAlertState(ruleId, code, state);
     }
     for (const code of active) {
       if (live.has(code)) continue;
@@ -58,6 +67,15 @@ export async function reconcileChannelHealthAlerts(rt, repository, notify, sourc
     }
   }
   const recoveryTargets = targetsFor(recovered);
-  for (const group of aggregateChannelHealth([...recoveredItems.values()])) queue(recovered, group.items, recoveryTargets);
-  await Promise.all(sends.map(({ channels, title, body }) => notify(channels, title, body)));
+  if (recoveryTargets.length) {
+    for (const group of aggregateChannelHealth([...recoveredItems.values()])) queue(recovered, group, recoveryTargets);
+  }
+  await Promise.all(sends.map(async ({ channels, title, body, event }) => {
+    try {
+      const results = await notify(channels, title, body);
+      if (event && results.some(({ ok }) => ok === true)) event.state.lastNotifiedAt = now;
+    } finally {
+      if (event) await repository.setAlertState(ruleId, event.code, event.state);
+    }
+  }));
 }

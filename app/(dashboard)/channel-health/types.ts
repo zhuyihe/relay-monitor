@@ -68,6 +68,7 @@ export type ChannelHealthListResponse = {
   heartbeatStepMs: number;
   monitoredCount?: number;
   totalCandidateCount?: number;
+  upstreams?: ChannelUpstream[];
   summary: Record<string, number>;
   incidents: ChannelHealthIncident[];
   items: ChannelHealthItem[];

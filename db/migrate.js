@@ -27,7 +27,7 @@ export async function importV1IfEmpty(pool) {
   const dir = process.env.V1_DATA_DIR;
   if (!dir) return { imported: false, reason: "未配置 V1_DATA_DIR，跳过 v1 导入" };
   const [[{ occupied }]] = await pool.query(`SELECT EXISTS (SELECT 1 FROM stations)
-    OR EXISTS (SELECT 1 FROM meta WHERE k <> 'reconciliation_ledger_backfill_v1')
+    OR EXISTS (SELECT 1 FROM meta WHERE k NOT IN ('reconciliation_ledger_backfill_v1', 'channel_health_monitored_v1'))
     OR EXISTS (SELECT 1 FROM history_points) AS occupied`);
   if (occupied) return { imported: false, reason: "库中已有数据" };
 

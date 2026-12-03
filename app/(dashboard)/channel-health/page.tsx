@@ -26,6 +26,7 @@ import type {
 
 const POLL_MS = 60_000;
 const JOB_POLL_MS = 1200;
+const JOB_POLL_MAX_MS = 5 * 60_000;
 
 type OwnStation = { id: string; name?: string; baseUrl?: string; isOwn?: boolean; type?: string; archivedAt?: number | null; monitorEnabled?: boolean };
 
@@ -92,6 +93,8 @@ export default function ChannelHealthPage() {
   const [manageOpen, setManageOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const aliveRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const loadedPagesRef = useRef(1);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -135,26 +138,68 @@ export default function ChannelHealthPage() {
     loadBoot();
   }, [loadBoot]);
 
+  const buildListQuery = useCallback(
+    (cursor?: string | null) => {
+      const qs = new URLSearchParams({ ownStationId });
+      if (stateFilter && stateFilter !== "all") qs.set("state", stateFilter);
+      if (upstreamFilter) qs.set("upstreamId", upstreamFilter);
+      if (debouncedSearch) qs.set("q", debouncedSearch);
+      if (cursor) qs.set("cursor", cursor);
+      return qs;
+    },
+    [ownStationId, stateFilter, upstreamFilter, debouncedSearch],
+  );
+
   const loadList = useCallback(
-    async (cursor?: string | null, silent = false) => {
+    async (cursor?: string | null, silent = false, preservePages = false) => {
       if (!ownStationId) return;
+      const seq = ++requestSeqRef.current;
       if (cursor) setLoadingMore(true);
       else if (!silent) setLoading(true);
       try {
-        const qs = new URLSearchParams({ ownStationId });
-        if (stateFilter && stateFilter !== "all") qs.set("state", stateFilter);
-        if (upstreamFilter) qs.set("upstreamId", upstreamFilter);
-        if (debouncedSearch) qs.set("q", debouncedSearch);
-        if (cursor) qs.set("cursor", cursor);
-        const res = (await api(`/api/channel-health?${qs}`)) as ChannelHealthListResponse;
-        if (!aliveRef.current) return;
+        if (cursor) {
+          const res = (await api(`/api/channel-health?${buildListQuery(cursor)}`)) as ChannelHealthListResponse;
+          if (!aliveRef.current || seq !== requestSeqRef.current) return;
+          setCataloguePending(false);
+          setLoadError(null);
+          setData(res);
+          setItems((prev) => {
+            const seen = new Set(prev.map((item) => item.channelId));
+            return [...prev, ...res.items.filter((item) => !seen.has(item.channelId))];
+          });
+          setNextCursor(res.nextCursor);
+          loadedPagesRef.current += 1;
+          return;
+        }
+        const pagesToLoad = preservePages ? Math.max(1, loadedPagesRef.current) : 1;
+        const merged: ChannelHealthItem[] = [];
+        const seen = new Set<number>();
+        let pageCursor: string | null = null;
+        let lastRes: ChannelHealthListResponse | null = null;
+        let actualPages = 0;
+        for (let page = 0; page < pagesToLoad; page++) {
+          const res = (await api(`/api/channel-health?${buildListQuery(pageCursor)}`)) as ChannelHealthListResponse;
+          if (!aliveRef.current || seq !== requestSeqRef.current) return;
+          lastRes = res;
+          actualPages += 1;
+          for (const item of res.items) {
+            if (!seen.has(item.channelId)) {
+              seen.add(item.channelId);
+              merged.push(item);
+            }
+          }
+          pageCursor = res.nextCursor;
+          if (!pageCursor) break;
+        }
+        if (!aliveRef.current || seq !== requestSeqRef.current || !lastRes) return;
+        loadedPagesRef.current = Math.max(1, actualPages);
         setCataloguePending(false);
         setLoadError(null);
-        setData(res);
-        setItems((prev) => (cursor ? [...prev, ...res.items] : res.items));
-        setNextCursor(res.nextCursor);
+        setData(lastRes);
+        setItems(merged);
+        setNextCursor(pageCursor);
       } catch (err: any) {
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || seq !== requestSeqRef.current) return;
         if (err?.code === "CATALOGUE_UNVERIFIED" || err?.status === 409) {
           setCataloguePending(true);
           setLoadError(null);
@@ -162,22 +207,23 @@ export default function ChannelHealthPage() {
           setLoadError(err);
         }
       } finally {
-        if (aliveRef.current) {
+        if (aliveRef.current && seq === requestSeqRef.current) {
           setLoading(false);
           setLoadingMore(false);
         }
       }
     },
-    [ownStationId, stateFilter, upstreamFilter, debouncedSearch],
+    [ownStationId, buildListQuery],
   );
 
   useEffect(() => {
     if (!ownStationId) return;
-    loadList(null);
-    return visibleInterval(() => loadList(null, true), POLL_MS);
+    loadedPagesRef.current = 1;
+    loadList(null, false, false);
+    return visibleInterval(() => loadList(null, true, true), POLL_MS);
   }, [ownStationId, loadList]);
 
-  const handleEnableNow = async () => {
+  const handleEnableNow = useCallback(async () => {
     try {
       const res = await api("/api/settings", {
         method: "PUT",
@@ -185,11 +231,11 @@ export default function ChannelHealthPage() {
       });
       setSettings((prev) => ({ ...prev, channelHealthEnabled: !!res.settings?.channelHealthEnabled }));
       message.success(COPY.settings.saved);
-      loadList(null, true);
+      loadList(null, true, true);
     } catch {
       message.error(COPY.settings.saveFailed);
     }
-  };
+  }, [loadList, message]);
 
   const handleProbe = useCallback(
     async (channelId: number, model?: string) => {
@@ -208,9 +254,10 @@ export default function ChannelHealthPage() {
         }
         message.info(COPY.probeSubmitted);
         const pending = new Set(jobs.map((j) => j.jobId));
+        const deadline = Date.now() + JOB_POLL_MAX_MS;
         let worstOutcome = 0;
         let lastReason = "";
-        while (pending.size > 0 && aliveRef.current) {
+        while (pending.size > 0 && aliveRef.current && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, JOB_POLL_MS));
           if (!aliveRef.current) break;
           for (const jobId of [...pending]) {
@@ -232,8 +279,9 @@ export default function ChannelHealthPage() {
           }
         }
         if (!aliveRef.current) return;
-        await loadList(null, true);
-        if (worstOutcome === 3) message.error(`${COPY.probeFailed}${lastReason ? `：${reasonLabel(lastReason)}` : ""}`);
+        await loadList(null, true, true);
+        if (pending.size > 0) message.info(COPY.probeStillRunning);
+        else if (worstOutcome === 3) message.error(`${COPY.probeFailed}${lastReason ? `：${reasonLabel(lastReason)}` : ""}`);
         else if (worstOutcome === 2) message.warning(COPY.probeSlow);
         else if (worstOutcome === 1) message.success(COPY.probePassed);
         else message.warning(reasonLabel(lastReason) || COPY.probeRestricted);
@@ -263,7 +311,7 @@ export default function ChannelHealthPage() {
         });
         message.success(COPY.drawer.removed);
         setDetailTarget((prev) => (prev?.channelId === channelId ? null : prev));
-        await loadList(null, true);
+        await loadList(null, true, true);
       } catch {
         message.error(COPY.drawer.removeFailed);
       }
@@ -299,14 +347,14 @@ export default function ChannelHealthPage() {
         </Button>
       </div>
     ),
-    [ownStations, ownStationId, settings.channelHealthEnabled],
+    [ownStations, ownStationId, settings.channelHealthEnabled, handleEnableNow],
   );
 
   const handleRefresh = useCallback(async () => {
     if (!ownStationId) return;
     // 手动刷新时顺带触发一次渠道目录同步，让新增、改名或删除的渠道立即更新
     await api("/api/channel-onboarding/sync", { method: "POST" }).catch(() => {});
-    await loadList(null);
+    await loadList(null, false, true);
   }, [ownStationId, loadList]);
 
   useShellPage({
@@ -327,10 +375,13 @@ export default function ChannelHealthPage() {
 
   const upstreamOptions = useMemo(() => {
     const map = new Map<string, string>();
-    for (const item of items) if (item.upstream) map.set(item.upstream.id, item.upstream.name);
-    for (const inc of data?.incidents || []) if (inc.upstream) map.set(inc.upstream.id, inc.upstream.name);
+    for (const up of data?.upstreams || []) map.set(up.id, up.name);
+    if (map.size === 0) {
+      for (const item of items) if (item.upstream) map.set(item.upstream.id, item.upstream.name);
+      for (const inc of data?.incidents || []) if (inc.upstream) map.set(inc.upstream.id, inc.upstream.name);
+    }
     return [{ value: "", label: COPY.allUpstreams }, ...[...map.entries()].map(([value, label]) => ({ value, label }))];
-  }, [items, data?.incidents]);
+  }, [data?.upstreams, items, data?.incidents]);
 
   const incidentForChannel = useCallback(
     (channelId: number): ChannelHealthIncident | null =>
@@ -791,14 +842,14 @@ export default function ChannelHealthPage() {
         probingModel={detailTarget != null ? probingMap[detailTarget.channelId] : null}
         onClose={() => setDetailTarget(null)}
         onProbe={handleProbe}
-        onConfigSaved={() => loadList(null, true)}
+        onConfigSaved={() => loadList(null, true, true)}
       />
 
       <ChannelHealthManageDrawer
         open={manageOpen}
         ownStationId={ownStationId}
         onClose={() => setManageOpen(false)}
-        onSaved={() => loadList(null)}
+        onSaved={() => loadList(null, false, false)}
       />
 
       <ChannelHealthSettingsDrawer
@@ -810,7 +861,7 @@ export default function ChannelHealthPage() {
         onSaved={({ settings: next, hasProbeToken: nextHas }) => {
           setSettings(next);
           setHasProbeToken(nextHas);
-          loadList(null, true);
+          loadList(null, true, true);
         }}
       />
     </div>

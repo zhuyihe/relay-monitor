@@ -127,14 +127,16 @@ export function ChannelHealthDetailDrawer({
 
   const toggleModel = (model: string, checked: boolean) => {
     if (!detail) return;
-    const current = detail.summary.customTestModels || [];
+    const supported = new Set(detail.supportedModels || []);
+    // 先剔除已从渠道下线的历史自定义模型，避免保存时被后端拒绝
+    const current = (detail.summary.customTestModels || []).filter((m) => supported.has(m));
     const max = detail.maxModels || 5;
     if (checked) {
       if (current.length >= max) {
         message.warning(COPY.drawer.maxModelsReached(max));
         return;
       }
-      updateConfig({ testModels: [...current, model] });
+      updateConfig({ testModels: current.includes(model) ? current : [...current, model] });
     } else {
       const next = current.filter((m) => m !== model);
       updateConfig({ testModels: next.length ? next : null });
@@ -153,7 +155,13 @@ export function ChannelHealthDetailDrawer({
   }, [detail?.series]);
 
   const summary = detail?.summary;
-  const customSelected = summary?.customTestModels || [];
+  const supportedSet = useMemo(() => new Set(detail?.supportedModels || []), [detail?.supportedModels]);
+  const rawCustomSelected = summary?.customTestModels || [];
+  const customSelected = useMemo(
+    () => rawCustomSelected.filter((m) => supportedSet.has(m)),
+    [rawCustomSelected, supportedSet],
+  );
+  const staleCustomCount = rawCustomSelected.length - customSelected.length;
   const maxModels = detail?.maxModels || 5;
 
   return (
@@ -226,7 +234,9 @@ export function ChannelHealthDetailDrawer({
               )}
             </div>
             {detail.modelSummaries.length === 0 ? (
-              <div className="jy-ch-field-hint">{COPY.drawer.autoModelHint}</div>
+              <div className="jy-ch-field-hint">
+                {summary.modelSource === "custom" ? COPY.drawer.customOfflineHint : COPY.drawer.autoModelHint}
+              </div>
             ) : (
               <div className="jy-ch-model-list">
                 {detail.modelSummaries.map((ms) => {
@@ -397,7 +407,7 @@ export function ChannelHealthDetailDrawer({
                 <span className="jy-ch-field-label" style={{ marginBottom: 0 }}>
                   {COPY.drawer.modelPickerLabel(customSelected.length, maxModels)}
                 </span>
-                {customSelected.length > 0 && (
+                {(customSelected.length > 0 || staleCustomCount > 0) && (
                   <Button
                     type="link"
                     size="small"
@@ -408,6 +418,11 @@ export function ChannelHealthDetailDrawer({
                   </Button>
                 )}
               </div>
+              {staleCustomCount > 0 && (
+                <div className="jy-ch-field-hint" style={{ color: "var(--jy-warn)", marginBottom: 6 }}>
+                  {COPY.drawer.staleCustomNotice(staleCustomCount)}
+                </div>
+              )}
               <div className="jy-ch-field-hint" style={{ marginBottom: 8 }}>
                 {COPY.drawer.modelPickerHint}
               </div>

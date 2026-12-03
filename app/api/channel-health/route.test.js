@@ -101,7 +101,7 @@ test("列表分页、筛选、聚合提示、48 格编码和压缩前大小", as
   assert.equal(data.items.length, 32);
   const item = data.items[0];
   assert.deepEqual(Object.keys(item).sort(), [
-    "channelId", "name", "channelStatus", "statusTime", "autoBan", "healthState", "reasonCode", "reasonDetail", "models", "effectiveModel", "modelSource", "autoEnabled",
+    "channelId", "name", "channelStatus", "statusTime", "autoBan", "healthState", "reasonCode", "models", "effectiveModel", "modelSource", "autoEnabled",
     "customTestModels", "effectiveModels", "failedModels", "modelCount", "failedModelCount",
     "latencyMs", "observedAtMs", "availability24h", "heartbeat", "upstream", "runway", "attribution",
   ].sort());
@@ -465,12 +465,13 @@ test("多模型心跳彼此独立，定时最严重优先，缺定时时取最�
   assert.equal(item.models[0].availability24h, 0.5);
   assert.equal(item.models[1].heartbeat.slice(-2), "03");
   assert.equal(item.models[1].availability24h, 0);
-  assert.equal(item.reasonDetail, "401 [已脱敏]");
-  assert.equal(item.models[1].reasonDetail, item.reasonDetail);
+  assert.equal(item.reasonCode, "UPSTREAM_AUTH_FAILED");
+  assert.equal(Object.hasOwn(item, "reasonDetail"), false);
+  assert.equal(Object.hasOwn(item.models[1], "reasonDetail"), false);
   assert.equal(item.heartbeat.slice(-2), "33");
   const result = await (await detail.GET(...request("GET", { id: 1 }))).json();
-  assert.equal(result.modelSummaries[1].reasonDetail, item.reasonDetail);
-  assert.equal(result.records.find((r) => r.model === second).reasonDetail, item.reasonDetail);
+  assert.equal(result.modelSummaries[1].reasonDetail, "401 [已脱敏]");
+  assert.equal(result.records.find((r) => r.model === second).reasonDetail, "401 [已脱敏]");
 });
 
 test("候选列表与监测清单可分别读取，批量增删保留模型和历史心跳", async (t) => {
@@ -488,7 +489,7 @@ test("候选列表与监测清单可分别读取，批量增删保留模型和�
   const blocked = await probe.POST(...request("POST", { id: 1, body: {} }));
   assert.equal(blocked.status, 409);
   assert.equal((await blocked.json()).code, "CHANNEL_NOT_MONITORED");
-  for (const ids of [null, 1, ["1"], [1, 4], [0], [1.5], [999]]) assert.equal((await replace(ids)).status, 400);
+  for (const ids of [null, 1, ["1"], [1, 4], [0], [1.5], [999], [1, 1, 1, 1]]) assert.equal((await replace(ids)).status, 400);
   assert.deepEqual(await (await replace([1, 3, 1])).json(), { monitoredIds: [1, 3], monitoredCount: 2 });
   const selected = await readCandidates();
   assert.equal(selected.catalogueSyncedAt, f.catalogue.syncedAt);
@@ -563,4 +564,65 @@ test("移出同一上游的最后一个故障渠道后关闭聚合告警，保�
   await service.tick();
   assert.equal((await f.alertRepository.listAlertStates(alertKey))[0].active, false);
   assert.equal(f.notifications.length, 1, "移出监测不发送恢复通知");
+});
+
+test("全部自定义模型下线保留自定义模式，无指定模型的手动测活返回 409", async (t) => {
+  const f = healthFixture();
+  const source = session(t, f, { probe: async () => assert.fail("无有效模型时不应发送探测") });
+  await f.store.updateConfig(source, 1, { testModels: ["removed-model"] });
+  const { items: [item] } = await (await list.GET(...request())).json();
+  assert.equal(item.healthState, "needs_model");
+  assert.equal(item.modelSource, "custom");
+  assert.deepEqual(item.effectiveModels, []);
+  const res = await probe.POST(...request("POST", { id: 1, body: {} }));
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "MODEL_CONFIG_ERROR");
+});
+
+test("按上游筛选时仍返回全部已监测上游，且排除未监测上游", async (t) => {
+  const f = healthFixture([channel(1), channel(2), channel(3)], { monitoredIds: [1, 2] });
+  const up = f.stations.get("up");
+  f.stations.set("up-b", { ...up, id: "up-b", name: up.name, verifiedIdentity: { ...up.verifiedIdentity, accountId: "18" } });
+  f.stations.set("up-c", { ...up, id: "up-c", name: "未选上游", verifiedIdentity: { ...up.verifiedIdentity, accountId: "19" } });
+  f.rt.channelOnboarding.getMonitorLinks = () => [1, 2, 3].map((channelId, idx) => ({
+    channelId, ownStationId: "own", stationId: ["up", "up-b", "up-c"][idx],
+  }));
+  session(t, f);
+  const data = await (await list.GET(...request("GET", { query: "ownStationId=own&upstreamId=up" }))).json();
+  assert.deepEqual(data.items.map(({ channelId }) => channelId), [1]);
+  assert.deepEqual(data.upstreams, [{ id: "up", name: up.name }, { id: "up-b", name: up.name }]);
+});
+
+test("32 渠道 × 5 个满长模型和摘要仍可逐页完整读取且每页低于 256 KiB", async (t) => {
+  const models = Array.from({ length: 5 }, (_, i) => i + "模".repeat(CHANNEL_HEALTH_MODEL_MAX - 1));
+  const f = healthFixture(Array.from({ length: 32 }, (_, i) => channel(i + 1, { models, name: "渠".repeat(160) })));
+  f.stations.get("up").name = "供".repeat(160);
+  const source = session(t, f);
+  for (let channelId = 1; channelId <= 32; channelId++) {
+    await f.store.updateConfig(source, channelId, { testModels: models });
+    for (const model of models) {
+      await f.store.record(source, attempt(NOW, { channelId, model, attemptNo: 2, outcome: 3 }),
+        () => ({ fault: true, reasonCode: "UPSTREAM_SERVER_ERROR", reasonDetail: "错".repeat(160), observedAtMs: NOW }));
+    }
+  }
+  const ids = [], sizes = [];
+  let nextCursor;
+  do {
+    const query = new URLSearchParams({ ownStationId: "own" });
+    if (nextCursor) query.set("cursor", nextCursor);
+    const raw = await (await list.GET(...request("GET", { query }))).text();
+    sizes.push(Buffer.byteLength(raw));
+    const data = JSON.parse(raw);
+    nextCursor = data.nextCursor;
+    for (const item of data.items) {
+      assert.ok(!Object.hasOwn(item, "reasonDetail"));
+      assert.deepEqual(item.models.map(({ model }) => model), models);
+      assert.ok(item.models.every((model) => !Object.hasOwn(model, "reasonDetail")));
+      ids.push(item.channelId);
+    }
+  } while (nextCursor && ids.length < 32);
+  assert.equal(nextCursor, null);
+  assert.deepEqual(ids, Array.from({ length: 32 }, (_, i) => i + 1));
+  assert.ok(sizes.every((size) => size < 256 * 1024), sizes.join(", "));
+  t.diagnostic(`长字段夹具压缩前每页字节数 ${sizes.join("、")}`);
 });

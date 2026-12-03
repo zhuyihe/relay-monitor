@@ -89,9 +89,15 @@ test("SQL 更换监测清单只写监测列，插入失败时回滚清除操作"
     rollback: async () => calls.push("rollback"),
     release: () => calls.push("release"),
     query: async (sql, params) => {
+      if (sql.startsWith("SELECT")) {
+        assert.match(sql, /ORDER BY channel_id FOR UPDATE$/);
+        assert.deepEqual(params, [source]);
+        calls.push("lock");
+        return [[{ channel_id: 1, monitored: 1 }, { channel_id: 4, monitored: 0 }]];
+      }
       if (sql.startsWith("UPDATE")) {
-        assert.equal(sql, "UPDATE channel_health_state SET monitored = 0 WHERE source_id = ? AND monitored = 1 AND channel_id NOT IN (?)");
-        assert.deepEqual(params, [source, [3, 7]]);
+        assert.equal(sql, "UPDATE channel_health_state SET monitored = 0 WHERE source_id = ? AND channel_id IN (?)");
+        assert.deepEqual(params, [source, [1]]);
         calls.push("clear");
       } else {
         assert.match(sql, /\(source_id, channel_id, monitored\) VALUES \? ON DUPLICATE KEY UPDATE monitored = 1$/);
@@ -102,9 +108,39 @@ test("SQL 更换监测清单只写监测列，插入失败时回滚清除操作"
     },
   };
   const store = new ChannelHealthStore({ getConnection: async () => conn });
-  assert.deepEqual(await store.setMonitored(source, [3, 7]), [3, 7]);
-  assert.deepEqual(calls.splice(0), ["begin", "clear", "select", "commit", "release"]);
+  assert.deepEqual(await store.setMonitored(source, [7, 3]), { monitoredIds: [7, 3], removed: [1] });
+  assert.deepEqual(calls.splice(0), ["begin", "lock", "clear", "select", "commit", "release"]);
   fail = true;
   await assert.rejects(store.setMonitored(source, [3, 7]), /SQL write failed/);
-  assert.deepEqual(calls, ["begin", "clear", "select", "rollback", "release"]);
+  assert.deepEqual(calls, ["begin", "lock", "clear", "select", "rollback", "release"]);
+});
+
+test("单渠道配置从持锁的事务读取移出前状态，提交后返回", async () => {
+  const source = channelHealthSourceId("own", "one"), calls = [];
+  const conn = {
+    beginTransaction: async () => calls.push("begin"),
+    commit: async () => calls.push("commit"),
+    rollback: async () => assert.fail("unexpected rollback"),
+    release: () => calls.push("release"),
+    query: async (sql, params) => {
+      if (sql.startsWith("INSERT")) {
+        assert.deepEqual(params, [source, 7]);
+        calls.push("ensure");
+      } else if (sql.endsWith("FOR UPDATE")) {
+        assert.deepEqual(params, [source, 7]);
+        calls.push("lock prior");
+        return [[{ monitored: 1 }]];
+      } else if (sql.startsWith("UPDATE")) {
+        assert.deepEqual(params, [null, false, null, false, source, 7]);
+        calls.push("write");
+      } else {
+        calls.push("read changed");
+        return [[{ monitored: 0, auto_enabled: 0, test_models: ["kept-mini"] }]];
+      }
+    },
+  };
+  const store = new ChannelHealthStore({ getConnection: async () => conn });
+  assert.deepEqual(await store.updateConfig(source, 7, { monitored: false }),
+    { monitored: false, autoEnabled: false, testModels: ["kept-mini"], wasMonitored: true });
+  assert.deepEqual(calls, ["begin", "ensure", "lock prior", "write", "read changed", "commit", "release"]);
 });

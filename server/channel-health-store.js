@@ -44,34 +44,65 @@ export class ChannelHealthStore {
   }
 
   async updateConfig(sourceId, channelId, { autoEnabled, testModels, monitored }) {
-    await this.pool.query(
-      `INSERT INTO channel_health_state (source_id, channel_id, auto_enabled, test_models, monitored)
-       VALUES (?, ?, COALESCE(?, 1), ?, COALESCE(?, 0))
-       ON DUPLICATE KEY UPDATE auto_enabled = COALESCE(?, auto_enabled),
-         test_models = IF(?, VALUES(test_models), test_models), monitored = COALESCE(?, monitored)`,
-      [sourceId, channelId, autoEnabled ?? null, testModels == null ? null : JSON.stringify(testModels),
-        monitored ?? null, autoEnabled ?? null, testModels !== undefined, monitored ?? null]
-    );
-    const { state, ...config } = (await this.states(sourceId, channelId)).get(channelId);
-    return config;
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query(
+        `INSERT INTO channel_health_state (source_id, channel_id) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE channel_id = VALUES(channel_id)`, [sourceId, channelId]
+      );
+      const [[previous]] = await conn.query(
+        "SELECT monitored FROM channel_health_state WHERE source_id = ? AND channel_id = ? FOR UPDATE",
+        [sourceId, channelId]
+      );
+      await conn.query(
+        `UPDATE channel_health_state SET auto_enabled = COALESCE(?, auto_enabled),
+         test_models = IF(?, ?, test_models), monitored = COALESCE(?, monitored)
+         WHERE source_id = ? AND channel_id = ?`,
+        [autoEnabled ?? null, testModels !== undefined, testModels == null ? null : JSON.stringify(testModels),
+          monitored ?? null, sourceId, channelId]
+      );
+      const [[row]] = await conn.query(
+        "SELECT auto_enabled, test_models, monitored FROM channel_health_state WHERE source_id = ? AND channel_id = ?",
+        [sourceId, channelId]
+      );
+      const { state, ...config } = stateOf(row);
+      await conn.commit();
+      return { ...config, wasMonitored: previous.monitored === 1 };
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
   }
 
   async setMonitored(sourceId, channelIds) {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
-      await conn.query(
-        `UPDATE channel_health_state SET monitored = 0 WHERE source_id = ? AND monitored = 1${channelIds.length ? " AND channel_id NOT IN (?)" : ""}`,
-        channelIds.length ? [sourceId, channelIds] : [sourceId]
+      const [rows] = await conn.query(
+        "SELECT channel_id, monitored FROM channel_health_state WHERE source_id = ? ORDER BY channel_id FOR UPDATE",
+        [sourceId]
       );
-      if (channelIds.length) {
+      const selected = new Set(channelIds);
+      const previous = new Set(rows.filter(({ monitored }) => monitored === 1).map(({ channel_id }) => channel_id));
+      const removed = [...previous].filter((id) => !selected.has(id));
+      const added = channelIds.filter((id) => !previous.has(id)).sort((a, b) => a - b);
+      if (removed.length) {
+        await conn.query(
+          "UPDATE channel_health_state SET monitored = 0 WHERE source_id = ? AND channel_id IN (?)",
+          [sourceId, removed]
+        );
+      }
+      if (added.length) {
         await conn.query(
           "INSERT INTO channel_health_state (source_id, channel_id, monitored) VALUES ? ON DUPLICATE KEY UPDATE monitored = 1",
-          [channelIds.map((id) => [sourceId, id, 1])]
+          [added.map((id) => [sourceId, id, 1])]
         );
       }
       await conn.commit();
-      return channelIds;
+      return { monitoredIds: channelIds, removed };
     } catch (error) {
       await conn.rollback();
       throw error;
@@ -119,16 +150,6 @@ export class ChannelHealthStore {
     } finally {
       conn.release();
     }
-  }
-
-  async scheduled(sourceId, channelIds, startMs, endMs) {
-    if (!channelIds.length) return [];
-    const [rows] = await this.pool.query(
-      `SELECT channel_id, trigger_kind, slot_ms, attempt_no, observed_at_ms, model, outcome, latency_ms, reason_code, reason_detail
-       FROM channel_health_attempts WHERE source_id = ? AND channel_id IN (?) AND trigger_kind = ? AND slot_ms >= ? AND slot_ms < ?`,
-      [sourceId, channelIds, CHANNEL_HEALTH_TRIGGER.scheduled, startMs, endMs]
-    );
-    return rows.map(attemptOf);
   }
 
   async observations(sourceId, channelIds, startMs, endMs) {

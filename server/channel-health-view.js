@@ -11,7 +11,7 @@ export function effectiveTestModels(channel, config) {
   const supported = channel.models || [];
   if (config?.testModels?.length) {
     const effectiveModels = [...new Set(config.testModels.filter((model) => supported.includes(model)))].slice(0, CHANNEL_HEALTH_MAX_MODELS);
-    if (effectiveModels.length) return { effectiveModels, modelSource: "custom" };
+    return { effectiveModels, modelSource: "custom" };
   }
   if (channel.testModel && channel.testModel.length <= CHANNEL_HEALTH_MODEL_MAX) {
     return { effectiveModels: [channel.testModel], modelSource: "newapi" };

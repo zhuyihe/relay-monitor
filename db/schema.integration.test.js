@@ -132,7 +132,7 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
     await ensureSchema(pool);
     await pool.query("DELETE FROM stations");
     await pool.query("DELETE FROM history_points");
-    await pool.query("DELETE FROM meta WHERE k <> 'reconciliation_ledger_backfill_v1'");
+    await pool.query("DELETE FROM meta WHERE k NOT IN ('reconciliation_ledger_backfill_v1', 'channel_health_monitored_v1')");
     const dir = await mkdtemp(join(tmpdir(), "relay-v1-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const project = join(dir, "含空格的 项目");

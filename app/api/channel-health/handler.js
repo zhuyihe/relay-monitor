@@ -9,6 +9,7 @@ import {
 } from "../../../server/channel-health-view.js";
 
 const PAGE_SIZE = 32;
+const LIST_BYTE_LIMIT = 256 * 1024;
 const SUPPORTED_MODELS_LIMIT = 256;
 const stationIdPattern = /^[A-Za-z0-9_-]{1,32}$/;
 const channelIdPattern = /^[1-9][0-9]{0,9}$/;
@@ -45,11 +46,8 @@ export async function handleChannelHealth(request, rt, operation, params) {
   if (operation === "selection") {
     const body = await request.json().catch(() => null);
     const ids = body?.channelIds;
-    if (!Array.isArray(ids) || ids.some((id) => !ctx.channels.has(id))) return invalid();
-    const selected = new Set(ids);
-    const previous = await service.store.states(ctx.sourceId);
-    const monitoredIds = await service.store.setMonitored(ctx.sourceId, [...selected]);
-    const removed = [...previous].filter(([id, saved]) => saved.monitored && !selected.has(id)).map(([id]) => id);
+    if (!Array.isArray(ids) || ids.length > ctx.channels.size || ids.some((id) => !ctx.channels.has(id))) return invalid();
+    const { monitoredIds, removed } = await service.store.setMonitored(ctx.sourceId, [...new Set(ids)]);
     service.wake(ctx.sourceId, removed);
     return Response.json({ monitoredIds, monitoredCount: monitoredIds.length });
   }
@@ -69,8 +67,17 @@ export async function handleChannelHealth(request, rt, operation, params) {
     const heartbeatStartMs = Math.floor(asOf / HEARTBEAT_STEP_MS) * HEARTBEAT_STEP_MS - 47 * HEARTBEAT_STEP_MS;
     const startMs = heartbeatStartMs;
     const [states, attribution] = await Promise.all([service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx)]);
-    const items = [...ctx.channels.values()].filter(({ id }) => states.get(id)?.monitored === true)
-      .map((channel) => channelSummary(channel, states.get(channel.id), attribution.get(channel.id)));
+    const monitoringByChannel = new Map();
+    const items = [];
+    for (const channel of ctx.channels.values()) {
+      const saved = states.get(channel.id);
+      if (!saved?.monitored) continue;
+      const monitoring = channelHealthMonitoring(channel, saved);
+      monitoringByChannel.set(channel.id, monitoring);
+      items.push(channelSummary(channel, saved, attribution.get(channel.id), monitoring));
+    }
+    const upstreams = [...new Map(items.filter(({ upstream }) => upstream).map(({ upstream }) => [upstream.id, upstream])).values()]
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     const summary = { total: items.length, ...Object.fromEntries(CHANNEL_HEALTH_STATES.map((key) => [key, 0])) };
     for (const item of items) summary[item.healthState]++;
     const incidents = ["auto_disabled", "failing"].flatMap((healthState) =>
@@ -89,26 +96,34 @@ export async function handleChannelHealth(request, rt, operation, params) {
           || [item.name, ...item.effectiveModels, item.upstream?.name].some((value) => value?.toLowerCase().includes(q)));
     }).sort((a, b) => rankOf(a) - rankOf(b) || a.channelId - b.channelId);
     const page = matches.slice(0, PAGE_SIZE), byChannel = new Map();
-    const lastItem = page.at(-1);
     const rows = await service.store.observations(ctx.sourceId, page.map((item) => item.channelId), startMs, asOf + 1);
     for (const row of rows) {
       if (!byChannel.has(row.channelId)) byChannel.set(row.channelId, []);
       byChannel.get(row.channelId).push(row);
     }
-    return Response.json({
-      asOf, catalogueSyncedAt: ctx.catalogue.syncedAt, heartbeatStartMs, heartbeatStepMs: HEARTBEAT_STEP_MS, summary, incidents,
-      monitoredCount: items.length, totalCandidateCount: ctx.channels.size,
-      items: page.map((item) => {
-        const slots = channelHealthSlots((byChannel.get(item.channelId) || []).filter((row) => item.effectiveModels.includes(row.model)));
-        const monitoring = channelHealthMonitoring(ctx.channels.get(item.channelId), states.get(item.channelId));
-        const models = monitoring.modelStates.map(({ lastSuccessAt, ...state }) => {
-          const modelSlots = channelHealthSlots((byChannel.get(item.channelId) || []).filter((row) => row.model === state.model));
-          return { ...state, availability24h: channelHealthAvailability(modelSlots).availability, heartbeat: channelHealthHeartbeat(modelSlots, heartbeatStartMs) };
-        });
-        return { ...item, models, availability24h: channelHealthAvailability(slots).availability, heartbeat: channelHealthHeartbeat(slots, heartbeatStartMs) };
-      }),
-      nextCursor: matches.length > PAGE_SIZE ? `${rankOf(lastItem)}:${lastItem.channelId}` : null,
-    });
+    const payload = {
+      asOf, catalogueSyncedAt: ctx.catalogue.syncedAt, heartbeatStartMs, heartbeatStepMs: HEARTBEAT_STEP_MS, summary, incidents, upstreams,
+      monitoredCount: items.length, totalCandidateCount: ctx.channels.size, items: [],
+      nextCursor: null,
+    };
+    // 模型名可含多字节字符。为最长游标预留空间，按实际字节缩短长字段的页。
+    let pageBytes = Buffer.byteLength(JSON.stringify({ ...payload, nextCursor: "0:2147483647" }));
+    for (const { reasonDetail, ...item } of page) {
+      const history = byChannel.get(item.channelId) || [];
+      const slots = channelHealthSlots(history.filter((row) => item.effectiveModels.includes(row.model)));
+      const monitoring = monitoringByChannel.get(item.channelId);
+      const models = monitoring.modelStates.map(({ lastSuccessAt, reasonDetail, ...state }) => {
+        const modelSlots = channelHealthSlots(history.filter((row) => row.model === state.model));
+        return { ...state, availability24h: channelHealthAvailability(modelSlots).availability, heartbeat: channelHealthHeartbeat(modelSlots, heartbeatStartMs) };
+      });
+      const row = { ...item, models, availability24h: channelHealthAvailability(slots).availability, heartbeat: channelHealthHeartbeat(slots, heartbeatStartMs) };
+      pageBytes += Buffer.byteLength(JSON.stringify(row)) + Number(payload.items.length > 0);
+      if (payload.items.length && pageBytes >= LIST_BYTE_LIMIT) break;
+      payload.items.push(row);
+    }
+    const lastItem = payload.items.at(-1);
+    if (matches.length > payload.items.length) payload.nextCursor = `${rankOf(lastItem)}:${lastItem.channelId}`;
+    return Response.json(payload);
   }
 
   const channelId = idOf(params.id);
@@ -142,9 +157,8 @@ export async function handleChannelHealth(request, rt, operation, params) {
         || testModels != null && (!Array.isArray(testModels) || testModels.some((model) => !modelName(model) || !channel.models?.includes(model)))) return invalid();
     const unique = testModels == null ? testModels : [...new Set(testModels)];
     if (unique?.length > CHANNEL_HEALTH_MAX_MODELS) return invalid();
-    const wasMonitored = monitored === false && (await service.store.states(ctx.sourceId, channelId)).get(channelId)?.monitored;
-    const config = await service.store.updateConfig(ctx.sourceId, channelId, { autoEnabled, testModels: unique?.length === 0 ? null : unique, monitored });
-    if (monitored !== undefined) service.wake(ctx.sourceId, wasMonitored ? [channelId] : []);
+    const { wasMonitored, ...config } = await service.store.updateConfig(ctx.sourceId, channelId, { autoEnabled, testModels: unique?.length === 0 ? null : unique, monitored });
+    if (monitored !== undefined) service.wake(ctx.sourceId, monitored === false && wasMonitored ? [channelId] : []);
     return Response.json({ channelId, autoEnabled: config.autoEnabled, customTestModels: config.testModels ?? [], monitored: config.monitored });
   }
 
