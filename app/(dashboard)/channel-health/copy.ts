@@ -4,8 +4,9 @@ export const COPY = Object.freeze({
   pageSubtitle: (enabled: boolean, minutes: number) =>
     enabled ? `每 ${minutes} 分钟自动探测一次，连续两次失败触发提醒` : "定时自动探测还没开启，现在仍可手动测活",
   openSettings: "探测设置",
-  manageChannels: "管理渠道",
+  manageChannels: "选择渠道",
   selectChannelsBtn: "选择监测渠道",
+  removeShortBtn: "移出",
   enableNow: "立即开启",
   disabledBanner: "定时自动探测还没开启，现在仍可点击右侧按钮手动测活。",
   noOwnTitle: "还没有自营站点",
@@ -67,6 +68,7 @@ export const COPY = Object.freeze({
     NO_USABLE_KEY: "渠道没有可用 Key",
     MODEL_CONFIG_ERROR: "测试模型配置有误或已下线",
     UPSTREAM_RATE_LIMITED: "上游触发限流",
+    UPSTREAM_NO_CHANNEL: "上游暂无可用渠道",
     UPSTREAM_AUTH_FAILED: "上游鉴权失败或无权限",
     UPSTREAM_QUOTA_EXCEEDED: "上游余额或额度不足",
     UPSTREAM_SERVER_ERROR: "上游服务报错",

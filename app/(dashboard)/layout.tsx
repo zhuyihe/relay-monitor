@@ -263,7 +263,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             >
               <Icon name="menu" />
             </button>
-            <div className="jy-breadcrumb"><span>{current?.key === "settings" || current?.key === "notifications" ? "管理" : ["stations", "usage", "analytics"].includes(current?.key || "") ? "资源与分析" : "工作空间"}</span><span aria-hidden="true">/</span><span>{title}</span></div>
+            <div className="jy-breadcrumb"><span>{current?.key === "settings" || current?.key === "notifications" ? "管理" : ["stations", "channelHealth", "usage", "models", "analytics"].includes(current?.key || "") ? "资源与分析" : "工作空间"}</span><span aria-hidden="true">/</span><span>{title}</span></div>
             <div className="jy-topbar-spacer" />
             {asOf != null && (
               <span

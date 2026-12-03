@@ -2,7 +2,7 @@
 import "../../styles/pages/channel-health.css";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { App, Button, Input, Select, Tooltip } from "antd";
+import { App, Button, Input, Popconfirm, Select, Tooltip } from "antd";
 import { CHANNEL_HEALTH_DEFAULTS, CHANNEL_HEALTH_PENDING_JOB_STATES, CHANNEL_HEALTH_STATE_GROUPS } from "../../../lib/channel-health";
 import { api } from "../../../lib/client";
 import { formatZonedTime } from "../../../lib/format";
@@ -253,6 +253,24 @@ export default function ChannelHealthPage() {
     [ownStationId, loadList, message],
   );
 
+  const handleRemoveChannel = useCallback(
+    async (channelId: number) => {
+      if (!ownStationId) return;
+      try {
+        await api(`/api/channel-health/${channelId}/config?ownStationId=${encodeURIComponent(ownStationId)}`, {
+          method: "PATCH",
+          body: { monitored: false },
+        });
+        message.success(COPY.drawer.removed);
+        setDetailTarget((prev) => (prev?.channelId === channelId ? null : prev));
+        await loadList(null, true);
+      } catch {
+        message.error(COPY.drawer.removeFailed);
+      }
+    },
+    [ownStationId, loadList, message],
+  );
+
   const headingExtra = useMemo(
     () => (
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -268,14 +286,14 @@ export default function ChannelHealthPage() {
             }}
           />
         )}
+        <Button type="primary" size="small" icon={<Icon name="plus" />} onClick={() => setManageOpen(true)}>
+          {COPY.manageChannels}
+        </Button>
         {!settings.channelHealthEnabled && (
-          <Button type="primary" size="small" onClick={handleEnableNow}>
+          <Button size="small" onClick={handleEnableNow}>
             {COPY.enableNow}
           </Button>
         )}
-        <Button size="small" onClick={() => setManageOpen(true)}>
-          {COPY.manageChannels}
-        </Button>
         <Button size="small" onClick={() => setSettingsOpen(true)}>
           {COPY.openSettings}
         </Button>
@@ -571,18 +589,26 @@ export default function ChannelHealthPage() {
                                 {item.modelSource === "custom" && <span className="jy-ch-custom-tag">{COPY.customTag}</span>}
                               </div>
                             </td>
-                            <td className="jy-ch-num">
-                              <Button
-                                size="small"
-                                loading={isProbing && !probingModel}
-                                disabled={isProbing}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleProbe(item.channelId);
-                                }}
-                              >
-                                {isProbing && !probingModel ? COPY.probingBtn : isMulti ? COPY.probeAllBtn : COPY.probeBtn}
-                              </Button>
+                            <td className="jy-ch-num" onClick={(e) => e.stopPropagation()}>
+                              <div className="jy-ch-row-actions">
+                                <Button
+                                  size="small"
+                                  loading={isProbing && !probingModel}
+                                  disabled={isProbing}
+                                  onClick={() => handleProbe(item.channelId)}
+                                >
+                                  {isProbing && !probingModel ? COPY.probingBtn : isMulti ? COPY.probeAllBtn : COPY.probeBtn}
+                                </Button>
+                                <Popconfirm
+                                  title={COPY.drawer.removeConfirmTitle}
+                                  description={COPY.drawer.removeConfirmDesc}
+                                  onConfirm={() => handleRemoveChannel(item.channelId)}
+                                >
+                                  <Button size="small" type="text" danger>
+                                    {COPY.removeShortBtn}
+                                  </Button>
+                                </Popconfirm>
+                              </div>
                             </td>
                           </tr>
                           {expanded &&

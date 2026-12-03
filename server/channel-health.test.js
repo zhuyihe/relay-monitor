@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { createChannelHealth } from "./channel-health.js";
-import { aggregateChannelHealth, channelHealthHeartbeat, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
+import { aggregateChannelHealth, channelHealthHeartbeat, channelHealthSlots, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
+import { CHANNEL_HEALTH_OUTCOME } from "../lib/channel-health.js";
+import { resetOwnRequestBudget } from "../lib/own-request-budget.js";
 import { canonicalBillingKey } from "../lib/reconciliation-scope-policy.js";
 import { HEALTH_NOW, MODEL, OK, FAIL, channel, healthFixture } from "./test-support/channel-health-fixture.js";
 
@@ -339,6 +341,40 @@ test("新上游原因码进入失败复测，摘要记入模型状态和尝试�
     assert.ok(records.every((r) => r.reasonDetail === reasonDetail));
     assert.equal(f.notifications.length, 1);
     assert.ok(f.notifications.every((args) => !JSON.stringify(args).includes(reasonDetail)));
+  }
+});
+
+test("外层模型错误码包裹上游无渠道或限流时，真实测活流程复测后产生红格及故障告警", async (t) => {
+  setupClock(t);
+  let message;
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ success: false, code: "model_not_found", message }));
+  for (const [detail, reasonCode] of [
+    ["bad response status code 429, message: No available channel for model claude-sonnet-5-5 under group default (distributor)", "UPSTREAM_NO_CHANNEL"],
+    ["429", "UPSTREAM_RATE_LIMITED"],
+  ]) {
+    resetOwnRequestBudget();
+    message = detail;
+    const f = healthFixture([channel(1, { models: ["claude-sonnet-5-5"] })]);
+    f.stations.get("own").accessToken = "site-test-token";
+    const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 20000 });
+    const { sourceId } = service.context("own");
+    const before = fetch.mock.callCount(), round = service.tick();
+    await setImmediate();
+    assert.equal(fetch.mock.callCount(), before + 1);
+    assert.equal(f.notifications.length, 0);
+    t.mock.timers.tick(20000);
+    await round;
+    assert.equal(fetch.mock.callCount(), before + 2);
+    const observations = await f.store.scheduled(sourceId, [1], HEALTH_NOW, HEALTH_NOW + halfHour);
+    assert.deepEqual(observations.map(({ attemptNo, outcome, reasonCode }) => [attemptNo, outcome, reasonCode]),
+      [[1, CHANNEL_HEALTH_OUTCOME.unavailable, reasonCode], [2, CHANNEL_HEALTH_OUTCOME.failing, reasonCode]]);
+    const saved = (await f.store.states(sourceId)).get(1);
+    const summary = channelSummary(f.catalogue.channels[0], saved);
+    assert.equal(summary.healthState, "failing");
+    assert.equal(summary.reasonCode, reasonCode);
+    assert.equal(channelHealthHeartbeat(channelHealthSlots(observations), HEALTH_NOW), "3" + "0".repeat(47));
+    assert.equal(f.notifications.length, 1);
+    assert.match(f.notifications[0][1], /渠道连续测活失败/);
   }
 });
 

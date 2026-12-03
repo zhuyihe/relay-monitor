@@ -12,7 +12,10 @@ const CONCURRENCY = 4;
 const SCAN_INTERVAL_MS = 60000;
 const MANUAL_COOLDOWN_MS = 30000;
 const HOUR_MS = 3600000;
-const CHANNEL_FAILURES = new Set(["TIMEOUT", "NO_USABLE_KEY", "UPSTREAM_REJECTED", "UPSTREAM_RATE_LIMITED", "UPSTREAM_AUTH_FAILED", "UPSTREAM_QUOTA_EXCEEDED", "UPSTREAM_SERVER_ERROR"]);
+const CHANNEL_FAILURES = new Set([
+  "TIMEOUT", "NO_USABLE_KEY", "UPSTREAM_REJECTED", "UPSTREAM_NO_CHANNEL", "UPSTREAM_RATE_LIMITED",
+  "UPSTREAM_AUTH_FAILED", "UPSTREAM_QUOTA_EXCEEDED", "UPSTREAM_SERVER_ERROR",
+]);
 const selector = (job) => job.triggerKind === TRIGGER.scheduled ? "s" : "m";
 const hashModel = (model) => createHash("sha256").update(model).digest("hex").slice(0, 16);
 const logScanFailure = () => console.error("渠道健康轮询未完成");
