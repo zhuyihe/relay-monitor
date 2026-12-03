@@ -167,6 +167,21 @@
 .jy-ch-field-label { display: block; font-size: 12px; color: var(--jy-ink-2); margin-bottom: 6px; }
 .jy-ch-field-hint { font-size: 12px; line-height: 18px; color: var(--jy-ink-3); margin-top: 4px; }
 
+/* 管理监测渠道抽屉 */
+.jy-ch-manage-body { display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
+.jy-ch-manage-tools { display: flex; align-items: center; gap: 8px; flex: none; }
+.jy-ch-manage-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; flex: none; }
+.jy-ch-manage-list { flex: 1 1 0; min-height: 0; overflow-y: auto; border: 1px solid var(--jy-rule); border-radius: var(--jy-r2); background: var(--jy-sheet); }
+.jy-ch-manage-item {
+  display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+  border-bottom: 1px solid var(--jy-rule-soft); cursor: pointer; transition: background .12s;
+}
+.jy-ch-manage-item:last-child { border-bottom: 0; }
+.jy-ch-manage-item:hover { background: var(--jy-sunken); }
+.jy-ch-manage-item.is-selected { background: color-mix(in srgb, var(--jy-cobalt-tint) 45%, var(--jy-sheet)); }
+.jy-ch-manage-info { flex: 1 1 0; min-width: 0; }
+.jy-ch-manage-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
 @media (max-width: 767px) {
   .jy-ch-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .jy-ch-summary-cell:nth-child(2) { border-right: 0; }

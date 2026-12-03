@@ -12,6 +12,7 @@ const EXPIRY_BATCHES = 5;
 
 const asJson = (value) => (typeof value === "string" ? JSON.parse(value) : value) ?? null;
 const stateOf = (row) => ({
+  monitored: row.monitored === 1,
   autoEnabled: row.auto_enabled !== 0,
   testModels: asJson(row.test_models),
   state: asJson(row.state_json) ?? {},
@@ -42,17 +43,41 @@ export class ChannelHealthStore {
     return new Map(rows.map((row) => [row.channel_id, stateOf(row)]));
   }
 
-  async updateConfig(sourceId, channelId, { autoEnabled, testModels }) {
+  async updateConfig(sourceId, channelId, { autoEnabled, testModels, monitored }) {
     await this.pool.query(
-      `INSERT INTO channel_health_state (source_id, channel_id, auto_enabled, test_models)
-       VALUES (?, ?, COALESCE(?, 1), ?)
+      `INSERT INTO channel_health_state (source_id, channel_id, auto_enabled, test_models, monitored)
+       VALUES (?, ?, COALESCE(?, 1), ?, COALESCE(?, 0))
        ON DUPLICATE KEY UPDATE auto_enabled = COALESCE(?, auto_enabled),
-         test_models = IF(?, VALUES(test_models), test_models)`,
+         test_models = IF(?, VALUES(test_models), test_models), monitored = COALESCE(?, monitored)`,
       [sourceId, channelId, autoEnabled ?? null, testModels == null ? null : JSON.stringify(testModels),
-        autoEnabled ?? null, testModels !== undefined]
+        monitored ?? null, autoEnabled ?? null, testModels !== undefined, monitored ?? null]
     );
     const { state, ...config } = (await this.states(sourceId, channelId)).get(channelId);
     return config;
+  }
+
+  async setMonitored(sourceId, channelIds) {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query(
+        `UPDATE channel_health_state SET monitored = 0 WHERE source_id = ? AND monitored = 1${channelIds.length ? " AND channel_id NOT IN (?)" : ""}`,
+        channelIds.length ? [sourceId, channelIds] : [sourceId]
+      );
+      if (channelIds.length) {
+        await conn.query(
+          "INSERT INTO channel_health_state (source_id, channel_id, monitored) VALUES ? ON DUPLICATE KEY UPDATE monitored = 1",
+          [channelIds.map((id) => [sourceId, id, 1])]
+        );
+      }
+      await conn.commit();
+      return channelIds;
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
   }
 
   // 状态行是同渠道写入的锁。只在读最新状态、插入本次尝试和更新状态期间持有。

@@ -94,7 +94,7 @@ test("手动优先、每渠道一个任务、最多四个在途且待复测释�
 
 test("两次渠道失败才开告警，同上游合并、冷却跨重启、等组内全部恢复才合并发送恢复", async (t) => {
   setupClock(t);
-  const f = healthFixture([channel(1), channel(2), channel(3, { status: 2 })]);
+  const f = healthFixture([channel(1), channel(2), channel(3, { status: 2 })], { monitoredIds: [1, 2] });
   const recovered = new Set();
   const options = { ...f, retryDelay: () => 25000, probe: async (_, id) => recovered.has(id) ? OK : FAIL };
   const service = createChannelHealth(f.rt, options);
@@ -340,4 +340,45 @@ test("新上游原因码进入失败复测，摘要记入模型状态和尝试�
     assert.equal(f.notifications.length, 1);
     assert.ok(f.notifications.every((args) => !JSON.stringify(args).includes(reasonDetail)));
   }
+});
+
+test("未加入清单的渠道不探测、不告警，暂停定时探测仍收口移出的活动告警", async () => {
+  const f = healthFixture([channel(1), channel(2, { status: 3 }), channel(3), channel(4, { status: 3 })],
+    { monitoredIds: [1, 2] });
+  const calls = [];
+  const service = createChannelHealth(f.rt, { ...f, now: () => HEALTH_NOW, probe: async (_, id) => { calls.push(id); return OK; } });
+  const ctx = service.context("own");
+  await service.tick();
+  assert.deepEqual(calls, [1]);
+  assert.deepEqual(await service.submit(ctx, ctx.channels.get(3)), { reasonCode: "CHANNEL_NOT_MONITORED" });
+  const key = `ch_health:${ctx.sourceId.toString("hex").slice(0, 22)}`;
+  const [opened] = await f.alertRepository.listAlertStates(key);
+  assert.equal(opened.event_code, "channelAutoDisabled:channel:2");
+  assert.equal(opened.active, true);
+  f.rt.store.settings.channelHealthEnabled = false;
+  await f.store.setMonitored(ctx.sourceId, [1, 4]);
+  service.wake();
+  await service.tick();
+  assert.equal((await f.alertRepository.listAlertStates(key))[0].active, false);
+  assert.equal(f.notifications.length, 1, "停用定时探测时移出关闭旧告警，新增不发告警");
+  assert.deepEqual(calls, [1]);
+});
+
+test("渠道移出清单后，等待中的失败复测不再发请求或告警", async (t) => {
+  setupClock(t);
+  const f = healthFixture();
+  let calls = 0;
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000, probe: async () => { calls++; return FAIL; } });
+  const { sourceId } = service.context("own");
+  const round = service.tick();
+  await setImmediate();
+  assert.equal(calls, 1);
+  await f.store.setMonitored(sourceId, []);
+  service.wake();
+  t.mock.timers.tick(25000);
+  await round;
+  await service.tick();
+  assert.equal(calls, 1);
+  assert.equal(f.notifications.length, 0);
+  assert.equal((await f.store.jobAttempts(sourceId, 1, 0, HEALTH_NOW)).length, 1);
 });

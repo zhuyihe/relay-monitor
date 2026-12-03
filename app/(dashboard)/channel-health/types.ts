@@ -66,10 +66,28 @@ export type ChannelHealthListResponse = {
   catalogueSyncedAt: number;
   heartbeatStartMs: number;
   heartbeatStepMs: number;
+  monitoredCount?: number;
+  totalCandidateCount?: number;
   summary: Record<string, number>;
   incidents: ChannelHealthIncident[];
   items: ChannelHealthItem[];
   nextCursor: string | null;
+};
+
+export type ChannelHealthCandidate = {
+  channelId: number;
+  name: string;
+  channelStatus: number;
+  upstream: ChannelUpstream | null;
+  modelCount: number;
+  customModelCount: number;
+  monitored: boolean;
+};
+
+export type ChannelHealthCandidatesResponse = {
+  asOf: number;
+  catalogueSyncedAt: number;
+  items: ChannelHealthCandidate[];
 };
 
 export type ModelHealthSummary = {

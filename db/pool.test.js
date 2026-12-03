@@ -11,11 +11,19 @@ function schemaPool({ columns = [], indexes = [], meta = [], snapshots = [] } = 
   const calls = [];
   return {
     calls,
+    async getConnection() {
+      return { beginTransaction: async () => {}, query: this.query, commit: async () => {}, rollback: async () => {}, release() {} };
+    },
     async query(sql, params = []) {
       calls.push({ sql, params });
       if (sql.startsWith("SELECT k FROM meta")) return [meta.includes(params[0]) ? [{ k: params[0] }] : []];
       if (sql.includes("FROM reconciliation_snapshots")) return [snapshots];
       if (sql.startsWith("INSERT INTO meta")) meta.push(params[0]);
+      if (sql.startsWith("INSERT IGNORE INTO meta")) {
+        if (meta.includes(params[0])) return [{ affectedRows: 0 }];
+        meta.push(params[0]);
+        return [{ affectedRows: 1 }];
+      }
       if (sql.includes("information_schema.COLUMNS")) {
         return [columns.includes(params[1]) ? [{}] : []];
       }
@@ -63,6 +71,7 @@ test("对账 schema 缺列或索引时使用 MySQL 8 兼容的普通 ALTER", asy
     "ALTER TABLE reconciliation_snapshots ADD INDEX idx_reconciliation_snapshot_segment (segment_id)",
     "ALTER TABLE reconciliation_rules ADD INDEX idx_reconciliation_rule_token (token_id, archived_at)",
     "ALTER TABLE reconciliation_rule_day_keys ADD COLUMN yielded TINYINT NOT NULL DEFAULT 0",
+    "ALTER TABLE channel_health_state ADD COLUMN monitored TINYINT NOT NULL DEFAULT 0",
     "ALTER TABLE channel_health_attempts ADD COLUMN reason_detail VARCHAR(200) NULL",
     "ALTER TABLE reconciliation_billing_capabilities ADD COLUMN identity_scheme VARCHAR(24) NOT NULL DEFAULT 'legacy'",
     "ALTER TABLE reconciliation_ledger ADD COLUMN expected_cost_usd DECIMAL(20,8) NULL",
@@ -82,7 +91,7 @@ test("对账 schema 已具备列和索引时不重复执行 ALTER", async () => 
   const pool = schemaPool({
     columns: ["channel_status", "status_observed_at_ms", "status_changed_at_ms", "segment_id", "ratio_observed_at_ms", "ratio_source",
       "billing_policy", "scope_version", "billing_effective_from_ms", "history_from_ms", "rotation_start_ms", "rotation_end_ms", "archived_at_ms", "accounting_floor_ms", "bound_at_ms", "cost_coverage", "provider", "canonical_key", "source_binding",
-      "key_name_history", "key_issue_code", "key_issue_since_ms", "key_issue_detail", "key_idle_since_ms", "key_idle_day", "key_idle_token_id", "identity_scheme", "expected_cost_usd", "gap_reason", "tokens", "basis", "yielded", "disabled_from_ms", "disabled_to_ms", "soon_since_ms", "alert_pushed_ms", "reason_detail"],
+      "key_name_history", "key_issue_code", "key_issue_since_ms", "key_issue_detail", "key_idle_since_ms", "key_idle_day", "key_idle_token_id", "identity_scheme", "expected_cost_usd", "gap_reason", "tokens", "basis", "yielded", "disabled_from_ms", "disabled_to_ms", "soon_since_ms", "alert_pushed_ms", "reason_detail", "monitored"],
     indexes: ["idx_reconciliation_snapshot_segment", "idx_reconciliation_rule_token", "idx_fixed_cost_days_date"],
   });
   await ensureSchema(pool);
@@ -317,4 +326,16 @@ test("已建渠道健康表补摘要列且重复启动不再 ALTER", async () =>
   await ensureSchema(pool);
   await ensureSchema(pool);
   assert.equal(pool.calls.filter(({ sql }) => sql === "ALTER TABLE channel_health_attempts ADD COLUMN reason_detail VARCHAR(200) NULL").length, 1);
+});
+
+
+test("渠道健康监测清单迁移只回填有自定义模型的渠道一次", async () => {
+  const pool = schemaPool();
+  await ensureSchema(pool);
+  await ensureSchema(pool);
+  assert.equal(pool.calls.filter(({ sql }) => sql === "ALTER TABLE channel_health_state ADD COLUMN monitored TINYINT NOT NULL DEFAULT 0").length, 1);
+  const marker = pool.calls.find(({ sql, params }) => sql.startsWith("INSERT IGNORE INTO meta") && params[0] === "channel_health_monitored_v1");
+  const updates = pool.calls.filter(({ sql }) => sql === "UPDATE channel_health_state SET monitored = 1 WHERE test_models IS NOT NULL");
+  assert.equal(updates.length, 1);
+  assert.ok(pool.calls.indexOf(marker) < pool.calls.indexOf(updates[0]));
 });

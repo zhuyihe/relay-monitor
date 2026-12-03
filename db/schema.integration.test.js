@@ -190,9 +190,10 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
     const [[station]] = await pool.query("SELECT doc FROM stations WHERE id = ?", [legacyStation.id]);
     assert.deepEqual(station.doc, legacyStation);
     const [meta] = await pool.query("SELECT k, v FROM meta ORDER BY k");
-    const { reconciliation_ledger_backfill_v1: backfill, ...rest } = Object.fromEntries(meta.map((row) => [row.k, row.v]));
+    const { reconciliation_ledger_backfill_v1: backfill, channel_health_monitored_v1: monitored, ...rest } = Object.fromEntries(meta.map((row) => [row.k, row.v]));
     assert.deepEqual(rest, { auth: { enabled: true }, settings: legacySettings, unrelated: { keep: "unchanged" } });
     assert.equal(backfill.migrated, 1);
+    assert.equal(monitored, true);
     assert.ok(Number.isFinite(Date.parse(backfill.completedAt)));
     const [[snapshot]] = await pool.query("SELECT * FROM reconciliation_snapshots WHERE snapshot_key = 'legacy-confirmed'");
     assert.deepEqual(snapshot.source, legacySource);
@@ -200,6 +201,26 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
     assert.equal(snapshot.downstream_usd, 10);
     assert.equal(snapshot.difference_usd, 4);
     assert.equal(snapshot.segment_id, segments[0].id);
+  });
+
+  await t.test("渠道健康旧表补列、只回填有自定义模型的行，重启保留取消选择", async () => {
+    const source = channelHealthSourceId("legacy", "verified");
+    await pool.query("ALTER TABLE channel_health_state DROP COLUMN monitored");
+    await pool.query("DELETE FROM meta WHERE k = 'channel_health_monitored_v1'");
+    await pool.query("INSERT INTO channel_health_state (source_id, channel_id, auto_enabled, test_models, state_json) VALUES ?",
+      [[[source, 1, 0, '["mini"]', '{"models":{"mini":{"latencyMs":217}}}'], [source, 2, 1, null, null]]]);
+    const store = new ChannelHealthStore(pool);
+    await ensureSchema(pool);
+    const seeded = await store.states(source);
+    assert.deepEqual(seeded.get(1), { monitored: true, autoEnabled: false, testModels: ["mini"],
+      state: { models: { mini: { latencyMs: 217 } } } });
+    assert.equal(seeded.get(2).monitored, false);
+    await store.setMonitored(source, []);
+    await ensureSchema(pool);
+    assert.deepEqual((await store.states(source)).get(1), { ...seeded.get(1), monitored: false });
+    const [[marker]] = await pool.query("SELECT v FROM meta WHERE k = 'channel_health_monitored_v1'");
+    assert.equal(marker.v, true);
+    await pool.query("DELETE FROM channel_health_state WHERE source_id = ?", [source]);
   });
 
   await t.test("Key log aggregation persists progress, isolates accounts and rejects stale worker revisions", async () => {

@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { App, Button, Checkbox, Drawer, Grid, Input, Spin, Switch, Tooltip } from "antd";
+import { App, Button, Checkbox, Drawer, Grid, Input, Popconfirm, Spin, Switch, Tooltip } from "antd";
 import { api } from "../../../lib/client";
 import { formatZonedTime } from "../../../lib/format";
 import { StatusTag } from "../../components/status";
@@ -102,6 +102,24 @@ export function ChannelHealthDetailDrawer({
       await loadDetail(null);
     } catch {
       message.error(COPY.drawer.saveFailed);
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleRemoveFromWatchlist = async () => {
+    if (!ownStationId || !channelId || savingConfig) return;
+    setSavingConfig(true);
+    try {
+      await api(`/api/channel-health/${channelId}/config?ownStationId=${encodeURIComponent(ownStationId)}`, {
+        method: "PATCH",
+        body: { monitored: false },
+      });
+      message.success(COPY.drawer.removed);
+      onConfigSaved();
+      onClose();
+    } catch {
+      message.error(COPY.drawer.removeFailed);
     } finally {
       setSavingConfig(false);
     }
@@ -427,6 +445,18 @@ export function ChannelHealthDetailDrawer({
                   </div>
                 </>
               )}
+            </div>
+
+            <div style={{ marginTop: 16, paddingTop: 12, borderTop: "1px solid var(--jy-rule-soft)" }}>
+              <Popconfirm
+                title={COPY.drawer.removeConfirmTitle}
+                description={COPY.drawer.removeConfirmDesc}
+                onConfirm={handleRemoveFromWatchlist}
+              >
+                <Button danger type="text" size="small" disabled={savingConfig} style={{ paddingInline: 0 }}>
+                  {COPY.drawer.removeBtn}
+                </Button>
+              </Popconfirm>
             </div>
           </div>
         </div>

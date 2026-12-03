@@ -79,3 +79,32 @@ test("SQL 时间范围批量读取定时和手动观测，所有记录读取保�
   assert.deepEqual(calls[0].values, [source, [1, 2], 0, 200]);
   assert.deepEqual(await store.observations(source, [], 0, 200), []);
 });
+
+test("SQL 更换监测清单只写监测列，插入失败时回滚清除操作", async () => {
+  const source = channelHealthSourceId("own", "one"), calls = [];
+  let fail = false;
+  const conn = {
+    beginTransaction: async () => calls.push("begin"),
+    commit: async () => calls.push("commit"),
+    rollback: async () => calls.push("rollback"),
+    release: () => calls.push("release"),
+    query: async (sql, params) => {
+      if (sql.startsWith("UPDATE")) {
+        assert.equal(sql, "UPDATE channel_health_state SET monitored = 0 WHERE source_id = ? AND monitored = 1 AND channel_id NOT IN (?)");
+        assert.deepEqual(params, [source, [3, 7]]);
+        calls.push("clear");
+      } else {
+        assert.match(sql, /\(source_id, channel_id, monitored\) VALUES \? ON DUPLICATE KEY UPDATE monitored = 1$/);
+        assert.deepEqual(params, [[[source, 3, 1], [source, 7, 1]]]);
+        calls.push("select");
+        if (fail) throw new Error("SQL write failed");
+      }
+    },
+  };
+  const store = new ChannelHealthStore({ getConnection: async () => conn });
+  assert.deepEqual(await store.setMonitored(source, [3, 7]), [3, 7]);
+  assert.deepEqual(calls.splice(0), ["begin", "clear", "select", "commit", "release"]);
+  fail = true;
+  await assert.rejects(store.setMonitored(source, [3, 7]), /SQL write failed/);
+  assert.deepEqual(calls, ["begin", "clear", "select", "rollback", "release"]);
+});

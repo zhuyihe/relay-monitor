@@ -14,6 +14,7 @@ import { useShellPage } from "../../components/shell-context";
 import { StatusTag } from "../../components/status";
 import { COPY } from "./copy";
 import { ChannelHealthDetailDrawer } from "./detail-drawer";
+import { ChannelHealthManageDrawer } from "./manage-drawer";
 import { ChannelHealthSettingsDrawer } from "./settings-drawer";
 import { formatAvailability, formatLatency, levelOfHealthState, reasonLabel } from "./types";
 import type {
@@ -88,6 +89,7 @@ export default function ChannelHealthPage() {
   // 默认全部折叠，一屏可扫读更多渠道；按需点箭头单独展开或工具栏一键展开
   const [expandedMap, setExpandedMap] = useState<Record<number, boolean>>({});
   const [detailTarget, setDetailTarget] = useState<{ channelId: number; model?: string | null } | null>(null);
+  const [manageOpen, setManageOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const aliveRef = useRef(true);
 
@@ -271,6 +273,9 @@ export default function ChannelHealthPage() {
             {COPY.enableNow}
           </Button>
         )}
+        <Button size="small" onClick={() => setManageOpen(true)}>
+          {COPY.manageChannels}
+        </Button>
         <Button size="small" onClick={() => setSettingsOpen(true)}>
           {COPY.openSettings}
         </Button>
@@ -453,9 +458,21 @@ export default function ChannelHealthPage() {
               <PanelSkeleton lines={5} />
             </div>
           ) : items.length === 0 ? (
-            <div className="jy-state jy-state--center" style={{ padding: 36 }}>
-              <p className="jy-caption">{stateFilter !== "all" || upstreamFilter || debouncedSearch ? COPY.emptyMatch : COPY.emptyAll}</p>
-            </div>
+            stateFilter !== "all" || upstreamFilter || debouncedSearch ? (
+              <div className="jy-state jy-state--center" style={{ padding: 36 }}>
+                <p className="jy-caption">{COPY.emptyMatch}</p>
+              </div>
+            ) : (
+              <div className="jy-state jy-state--center" style={{ padding: 48 }}>
+                <h3>{COPY.emptyWatchlistTitle}</h3>
+                <p className="jy-caption">{COPY.emptyWatchlistDesc}</p>
+                <div className="actions">
+                  <Button type="primary" onClick={() => setManageOpen(true)}>
+                    {COPY.selectChannelsBtn}
+                  </Button>
+                </div>
+              </div>
+            )
           ) : (
             <>
               {/* 桌面表格 */}
@@ -749,6 +766,13 @@ export default function ChannelHealthPage() {
         onClose={() => setDetailTarget(null)}
         onProbe={handleProbe}
         onConfigSaved={() => loadList(null, true)}
+      />
+
+      <ChannelHealthManageDrawer
+        open={manageOpen}
+        ownStationId={ownStationId}
+        onClose={() => setManageOpen(false)}
+        onSaved={() => loadList(null)}
       />
 
       <ChannelHealthSettingsDrawer

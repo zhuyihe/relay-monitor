@@ -7,7 +7,7 @@ const [autoDisabled, probeFailed, recovered] = CHANNEL_HEALTH_ALERT_RULES;
 const isProbeFailure = (item) => item.channelStatus === 1 && item.failedModelCount > 0;
 const isAutoDisabled = (item) => item.healthState === "auto_disabled";
 
-export async function reconcileChannelHealthAlerts(rt, repository, notify, sourceId, items, now) {
+export async function reconcileChannelHealthAlerts(rt, repository, notify, sourceId, items, now, { enabled, removedGroups }) {
   const ruleId = `ch_health:${sourceId.toString("hex").slice(0, 22)}`;
   const previous = new Map((await repository.listAlertStates(ruleId)).map((row) => [row.event_code, row]));
   const rules = rt.store.rules || DEFAULT_RULES;
@@ -25,7 +25,7 @@ export async function reconcileChannelHealthAlerts(rt, repository, notify, sourc
   for (const [rule, matches] of [[autoDisabled, isAutoDisabled], [probeFailed, isProbeFailure]]) {
     const prefix = `${rule.ev}:`, targets = targetsFor(rule);
     const active = [...previous.keys()].filter((key) => key.startsWith(prefix) && previous.get(key).active);
-    const groups = aggregateChannelHealth(items.filter(matches), active.map((key) => key.slice(prefix.length)));
+    const groups = enabled ? aggregateChannelHealth(items.filter(matches), active.map((key) => key.slice(prefix.length))) : [];
     const live = new Set();
     for (const group of groups) {
       // event_code 最长 64 字符，事件名和分组都用固定长度内部标识。
@@ -43,11 +43,15 @@ export async function reconcileChannelHealthAlerts(rt, repository, notify, sourc
     for (const code of active) {
       if (live.has(code)) continue;
       const earlier = previous.get(code);
-      const group = members.get(code.slice(prefix.length));
+      const groupId = code.slice(prefix.length);
+      const group = members.get(groupId);
+      const removed = removedGroups.has(groupId);
+      // 暂停定时探测时仍清理已移出清单的事件，不推送新的告警或恢复。
+      if (!enabled && group && !removed) continue;
       if (group?.items.some((item) => isAutoDisabled(item) || isProbeFailure(item))) continue;
-      const successful = (group?.items || []).filter((item) => item.channelStatus === 1 && item.lastSuccessAt >= Number(earlier.first_seen_at));
+      const successful = removed ? [] : (group?.items || []).filter((item) => item.channelStatus === 1 && item.lastSuccessAt >= Number(earlier.first_seen_at));
       // New API 恢复启用后等一次成功测活，周期尚未到时保留原告警。
-      if (!successful.length && group?.items.some((item) => item.channelStatus === 1)) continue;
+      if (!removed && !successful.length && group?.items.some((item) => item.channelStatus === 1)) continue;
       await repository.setAlertState(ruleId, code, { active: false, firstSeenAt: Number(earlier.first_seen_at), lastSeenAt: now,
         lastNotifiedAt: earlier.last_notified_at, recoveredAt: successful.length ? now : null });
       if (earlier.last_notified_at != null) for (const item of successful) recoveredItems.set(item.channelId, item);

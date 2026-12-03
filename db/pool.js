@@ -287,9 +287,11 @@ export async function ensureSchema(pool) {
     WHERE s.segment_id IS NULL AND g.timing_source = 'legacy'`);
   await pool.query(`CREATE TABLE IF NOT EXISTS channel_health_state (
     source_id BINARY(32) NOT NULL, channel_id INT NOT NULL,
+    monitored TINYINT NOT NULL DEFAULT 0,
     auto_enabled TINYINT NOT NULL DEFAULT 1, test_models JSON NULL, state_json JSON NULL,
     PRIMARY KEY (source_id, channel_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  await addColumnIfMissing(pool, "channel_health_state", "monitored", "TINYINT NOT NULL DEFAULT 0");
   await pool.query(`CREATE TABLE IF NOT EXISTS channel_health_attempts (
     source_id BINARY(32) NOT NULL, channel_id INT NOT NULL, trigger_kind TINYINT NOT NULL,
     slot_ms BIGINT NOT NULL, attempt_no TINYINT NOT NULL, observed_at_ms BIGINT NOT NULL,
@@ -529,6 +531,21 @@ export async function ensureSchema(pool) {
   // 30 分钟内新触发的合成一条，所以每个站点记「上一条用户提醒推出去的时刻」
   await addColumnIfMissing(pool, "user_ops_alert", "soon_since_ms", "BIGINT NULL");
   await addColumnIfMissing(pool, "user_ops_progress", "alert_pushed_ms", "BIGINT NULL");
+  // 标记和回填同时提交，重启不会把用户后来移出的渠道加回来。
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [marker] = await conn.query("INSERT IGNORE INTO meta (k, v) VALUES (?, 'true')", ["channel_health_monitored_v1"]);
+    if (marker.affectedRows) {
+      await conn.query("UPDATE channel_health_state SET monitored = 1 WHERE test_models IS NOT NULL");
+    }
+    await conn.commit();
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
   // 搬旧账失败不挡启动：记日志、不写完成标记，下次启动重试。
   try { await backfillReconciliationLedger(pool); } catch (err) { console.error("  结账账本迁移旧账失败，下次启动重试:", err?.message); }
 }

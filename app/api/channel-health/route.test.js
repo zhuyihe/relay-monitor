@@ -19,9 +19,10 @@ const hook = registerHooks({
       source: "export const NextResponse = { json: (value, init) => Response.json(value, init) };" } : nextLoad(url, context);
   },
 });
-const [list, detail, probe, config, settings, sync] = await Promise.all([
+const [list, detail, probe, config, settings, sync, candidates, selection] = await Promise.all([
   import("./route.js"), import("./[id]/route.js"), import("./[id]/probe/route.js"), import("./[id]/config/route.js"),
   import("../settings/route.js"), import("../channel-onboarding/sync/route.js"),
+  import("./candidates/route.js"), import("./selection/route.js"),
 ]);
 hook.deregister();
 
@@ -54,7 +55,7 @@ const attempt = (slotMs, attrs) => ({
 test("全部路由使用真实会话验证，拒绝冒用上游、缺少目录核验或跨渠道访问", async (t) => {
   const f = healthFixture([channel(1), channel(2, { missing: true })]);
   session(t, f);
-  for (const [route, method] of [[list, "GET"], [detail, "GET"], [probe, "GET"], [probe, "POST"], [config, "PATCH"]]) {
+  for (const [route, method] of [[list, "GET"], [detail, "GET"], [probe, "GET"], [probe, "POST"], [config, "PATCH"], [candidates, "GET"], [selection, "PUT"]]) {
     assert.equal((await route[method](...request(method, { id: 1, token: "none" }))).status, 401);
     assert.equal((await route[method](...request(method, { id: 1, token: "expired" }))).status, 401);
     assert.equal((await route[method](...request(method, { id: 1, query: "ownStationId=up" }))).status, 404);
@@ -288,8 +289,8 @@ test("手动接受、任务查询、冷却、归属与换源隔离，配置字�
   assert.equal((await write({ testModels: ["o3"] })).status, 400);
   assert.equal((await write({ autoEnabled: "false" })).status, 400);
   assert.deepEqual(await (await write({ autoEnabled: false, testModels: [MODEL, MODEL] })).json(),
-    { channelId: 1, autoEnabled: false, customTestModels: [MODEL] });
-  assert.deepEqual(await (await write({ testModels: null })).json(), { channelId: 1, autoEnabled: false, customTestModels: [] });
+    { channelId: 1, autoEnabled: false, customTestModels: [MODEL], monitored: true });
+  assert.deepEqual(await (await write({ testModels: null })).json(), { channelId: 1, autoEnabled: false, customTestModels: [], monitored: true });
   const response = await probe.POST(...request("POST", { id: 1 }));
   assert.equal(response.status, 202);
   const { jobId } = await response.json();
@@ -303,7 +304,7 @@ test("手动接受、任务查询、冷却、归属与换源隔离，配置字�
   assert.deepEqual(await restricted.json(), { code: "PROBE_COOLDOWN", reasonCode: "PROBE_COOLDOWN", retryAt: NOW + 30000 });
   f.catalogue.ownSource = { ...f.catalogue.ownSource, namespaceKey: "new-source" };
   assert.equal((await probe.GET(...request("GET", { id: 1, query }))).status, 404);
-  assert.equal((await (await list.GET(...request())).json()).items[0].autoEnabled, true);
+  assert.deepEqual((await (await list.GET(...request())).json()).items, []);
 });
 
 test("手动停用渠道允许主动测活，详情返回新探测记录和模型延迟", async (t) => {
@@ -363,6 +364,7 @@ test("页面 API 客户端从同步目录、开启监测到配置模型和探测
     "/api/settings": settings,
     "/api/channel-onboarding/sync": sync,
     "/api/channel-health": list,
+    "/api/channel-health/selection": selection,
     "/api/channel-health/1": detail,
     "/api/channel-health/1/config": config,
     "/api/channel-health/1/probe": probe,
@@ -386,6 +388,7 @@ test("页面 API 客户端从同步目录、开启监测到配置模型和探测
   };
   await assert.rejects(api(`/api/channel-health${query}`), { status: 409, code: "CATALOGUE_UNVERIFIED" });
   await api("/api/channel-onboarding/sync", { method: "POST" });
+  await api(`/api/channel-health/selection${query}`, { method: "PUT", body: { channelIds: [1, 2] } });
   const baseline = await api(`/api/channel-health${query}`);
   assert.equal(baseline.catalogueSyncedAt, NOW);
   assert.equal(baseline.items.find(({ channelId }) => channelId === 1).autoBan, true);
@@ -429,15 +432,17 @@ test("目录更新后展示新名称和新增渠道，已确认删除的渠道�
   const renamed = { ...original, name: "新渠道名" };
   const added = channel(2);
   f.catalogue.channels = [renamed, added];
-  const [after, newItem] = (await read()).items;
+  const payload = await read();
+  const [after] = payload.items;
   assert.equal(after.channelId, original.id);
   assert.equal(after.name, renamed.name);
   assert.equal(after.heartbeat, before.heartbeat);
   assert.deepEqual(after.customTestModels, ["flagship"]);
-  assert.equal(newItem.channelId, added.id);
+  assert.equal(payload.items.length, 1);
+  assert.equal(payload.totalCandidateCount, 2);
 
   f.catalogue.channels = [{ ...renamed, missing: true }, added];
-  assert.deepEqual((await read()).items.map(({ channelId }) => channelId), [2]);
+  assert.deepEqual((await read()).items, []);
   assert.equal((await detail.GET(...request("GET", { id: 1 }))).status, 404);
   assert.equal((await probe.POST(...request("POST", { id: 1 }))).status, 404);
 });
@@ -466,4 +471,96 @@ test("多模型心跳彼此独立，定时最严重优先，缺定时时取最�
   const result = await (await detail.GET(...request("GET", { id: 1 }))).json();
   assert.equal(result.modelSummaries[1].reasonDetail, item.reasonDetail);
   assert.equal(result.records.find((r) => r.model === second).reasonDetail, item.reasonDetail);
+});
+
+test("候选列表与监测清单可分别读取，批量增删保留模型和历史心跳", async (t) => {
+  const f = healthFixture([channel(1, { status: 3 }), channel(2), channel(3, { status: 2 }), channel(4, { missing: true })],
+    { monitoredIds: [] });
+  f.rt.store.settings.channelHealthEnabled = false;
+  const source = session(t, f);
+  await f.store.updateConfig(source, 1, { autoEnabled: false, testModels: [MODEL] });
+  await f.store.record(source, attempt(NOW - STEP), () => ({ determined: "healthy" }));
+  const readList = async () => (await list.GET(...request())).json();
+  const readCandidates = async () => (await candidates.GET(...request())).json();
+  const replace = (channelIds) => selection.PUT(...request("PUT", { body: { channelIds } }));
+  const empty = await readList();
+  assert.deepEqual([empty.monitoredCount, empty.totalCandidateCount, empty.summary.total, empty.items], [0, 3, 0, []]);
+  const blocked = await probe.POST(...request("POST", { id: 1, body: {} }));
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json()).code, "CHANNEL_NOT_MONITORED");
+  for (const ids of [null, 1, ["1"], [1, 4], [0], [1.5], [999]]) assert.equal((await replace(ids)).status, 400);
+  assert.deepEqual(await (await replace([1, 3, 1])).json(), { monitoredIds: [1, 3], monitoredCount: 2 });
+  const selected = await readCandidates();
+  assert.equal(selected.catalogueSyncedAt, f.catalogue.syncedAt);
+  assert.equal(selected.asOf, NOW);
+  assert.deepEqual(selected.items.map(({ channelId, monitored }) => [channelId, monitored]), [[3, true], [1, true], [2, false]]);
+  assert.deepEqual(selected.items[1], { channelId: 1, name: "渠道 1", channelStatus: 3,
+    upstream: { id: "up", name: "已核验上游" }, modelCount: 1, customModelCount: 1, monitored: true });
+  const added = await readList();
+  const original = added.items.find(({ channelId }) => channelId === 1);
+  assert.deepEqual([added.monitoredCount, added.summary.total], [2, 2]);
+  assert.match(original.heartbeat, /1/);
+  assert.deepEqual(await (await replace([])).json(), { monitoredIds: [], monitoredCount: 0 });
+  assert.deepEqual((await readList()).items, []);
+  const patch = (monitored) => config.PATCH(...request("PATCH", { id: 1, body: { monitored } }));
+  assert.equal((await patch("true")).status, 400);
+  assert.deepEqual(await (await patch(true)).json(), { channelId: 1, autoEnabled: false, customTestModels: [MODEL], monitored: true });
+  assert.equal((await readList()).items[0].heartbeat, original.heartbeat);
+  assert.equal((await (await patch(false)).json()).monitored, false);
+  assert.deepEqual((await readList()).items, []);
+  await f.rt.channelHealth.tick();
+});
+
+test("候选列表只传选择所需字段，500 渠道低于 256 KiB", async (t) => {
+  const channels = Array.from({ length: 500 }, (_, i) => channel(i + 1, { name: `新渠道 ${i + 1}` }));
+  const f = healthFixture(channels, { monitoredIds: [] });
+  session(t, f);
+  const response = await candidates.GET(...request());
+  const raw = await response.text();
+  assert.equal(JSON.parse(raw).items.length, 500);
+  const bytes = Buffer.byteLength(raw);
+  t.diagnostic(`500 个候选渠道压缩前 ${bytes} 字节`);
+  assert.ok(bytes < 256 * 1024, String(bytes));
+});
+
+test("批量选择和单渠道移出均唤醒告警同步，定时关闭时也收口", async (t) => {
+  const f = healthFixture([channel(1, { status: 3 }), channel(2, { status: 3 })], { monitoredIds: [1] });
+  const source = session(t, f);
+  const service = f.rt.channelHealth;
+  const alertKey = `ch_health:${source.toString("hex").slice(0, 22)}`;
+  const active = async () => (await f.alertRepository.listAlertStates(alertKey)).filter(({ active }) => active).map(({ event_code }) => event_code);
+  await service.tick();
+  assert.deepEqual(await active(), ["channelAutoDisabled:channel:1"]);
+  f.rt.store.settings.channelHealthEnabled = false;
+  assert.equal((await selection.PUT(...request("PUT", { body: { channelIds: [2] } }))).status, 200);
+  await service.tick();
+  assert.deepEqual(await active(), []);
+  f.rt.store.settings.channelHealthEnabled = true;
+  service.wake();
+  await service.tick();
+  assert.deepEqual(await active(), ["channelAutoDisabled:channel:2"]);
+  f.rt.store.settings.channelHealthEnabled = false;
+  assert.equal((await config.PATCH(...request("PATCH", { id: 2, body: { monitored: false } }))).status, 200);
+  await service.tick();
+  assert.deepEqual(await active(), []);
+  assert.equal(f.notifications.length, 2);
+});
+
+test("移出同一上游的最后一个故障渠道后关闭聚合告警，保留同组健康渠道", async (t) => {
+  const f = healthFixture([channel(1, { status: 3 }), channel(2, { status: 3 }), channel(3)]);
+  const source = session(t, f);
+  const service = f.rt.channelHealth;
+  const alertKey = `ch_health:${source.toString("hex").slice(0, 22)}`;
+  await service.tick();
+  const [event] = await f.alertRepository.listAlertStates(alertKey);
+  assert.match(event.event_code, /^channelAutoDisabled:upstream:/);
+  f.rt.store.settings.channelHealthEnabled = false;
+  const replace = (channelIds) => selection.PUT(...request("PUT", { body: { channelIds } }));
+  await replace([2, 3]);
+  await service.tick();
+  assert.equal((await f.alertRepository.listAlertStates(alertKey))[0].active, true);
+  await replace([3]);
+  await service.tick();
+  assert.equal((await f.alertRepository.listAlertStates(alertKey))[0].active, false);
+  assert.equal(f.notifications.length, 1, "移出监测不发送恢复通知");
 });

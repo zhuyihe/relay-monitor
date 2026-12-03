@@ -5,7 +5,7 @@ import { broadcast } from "../lib/notify.js";
 import { CHANNEL_HEALTH_DEFAULTS, CHANNEL_HEALTH_OUTCOME as OUTCOME, CHANNEL_HEALTH_TRIGGER as TRIGGER, channelHealthModelState } from "../lib/channel-health.js";
 import { ChannelHealthStore, channelHealthSourceId, CHANNEL_HEALTH_RETENTION_MS } from "./channel-health-store.js";
 import { ReconciliationRepository } from "./reconciliation-repository.js";
-import { channelHealthMonitoring, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
+import { channelHealthGroupMembers, channelHealthMonitoring, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
 import { reconcileChannelHealthAlerts } from "./channel-health-alerts.js";
 
 const CONCURRENCY = 4;
@@ -26,6 +26,7 @@ export function createChannelHealth(rt, {
   retryDelay = () => 20000 + Math.floor(Math.random() * 10001),
 } = {}) {
   const jobs = new Map(), transientJobs = new Map(), queued = [], manual = [], runningChannels = new Set();
+  const removals = new Map();
   let inFlight = 0, round = null, nextScanAt = 0, nextCleanupAt = 0, cachedContext = null;
   const settings = () => ({ ...CHANNEL_HEALTH_DEFAULTS, ...rt.store.settings });
 
@@ -95,6 +96,12 @@ export function createChannelHealth(rt, {
       job.state = "cancelled";
       return;
     }
+    const saved = (await store.states(job.sourceId, job.channelId)).get(job.channelId);
+    if (!saved?.monitored) {
+      job.state = "cancelled";
+      job.reasonCode = "CHANNEL_NOT_MONITORED";
+      return;
+    }
     const result = await probe(ctx.station, job.channelId, {
       model: job.model, timeoutMs: config.channelHealthTimeoutMs,
       probeToken: rt.store.channelHealthProbeToken,
@@ -156,6 +163,7 @@ export function createChannelHealth(rt, {
   async function submit(ctx, channel, model) {
     if (ctx.catalogue.stale) return { reasonCode: "CATALOGUE_STALE" };
     const saved = (await store.states(ctx.sourceId, channel.id)).get(channel.id);
+    if (!saved?.monitored) return { reasonCode: "CHANNEL_NOT_MONITORED" };
     const { effectiveModels } = effectiveTestModels(channel, saved);
     if (model !== undefined && !channel.models?.includes(model) && !effectiveModels.includes(model)) {
       return { reasonCode: "MODEL_CONFIG_ERROR", status: 400 };
@@ -203,18 +211,20 @@ export function createChannelHealth(rt, {
 
   async function scan(time) {
     const config = settings();
-    const own = config.channelHealthEnabled && rt.store.list().find((station) => station.isOwn && station.type === "newapi");
+    const own = rt.store.list().find((station) => station.isOwn && station.type === "newapi");
     const ctx = own && context(own.id);
-    if (!ctx || ctx.catalogue.stale) return;
+    if (!ctx) return;
+    const source = ctx.sourceId.toString("hex");
+    const removed = removals.get(source) ?? [];
+    removals.delete(source);
     const initial = await store.states(ctx.sourceId);
     const intervalMs = config.channelHealthIntervalMinutes * 60000;
     const slotMs = Math.floor(time / intervalMs) * intervalMs;
     const pending = [];
-    if (!ownProbeRestriction(own.baseUrl, time)) {
+    if (config.channelHealthEnabled && !ctx.catalogue.stale && !ownProbeRestriction(own.baseUrl, time)) {
       for (const channel of ctx.channels.values()) {
-        if (channel.status !== 1) continue;
         const current = initial.get(channel.id);
-        if (current?.autoEnabled === false) continue;
+        if (channel.status !== 1 || current?.monitored !== true || !current.autoEnabled) continue;
         for (const model of effectiveTestModels(channel, current).effectiveModels) {
           if (activeJob(ctx, channel.id, model)) continue;
           const state = channelHealthModelState(current?.state, model);
@@ -230,16 +240,22 @@ export function createChannelHealth(rt, {
     await Promise.all(pending);
     // 一轮结束后只给仍属于同一目录来源的渠道发告警。
     const current = context(own.id);
-    if (!current || current.catalogue.stale || !current.sourceId.equals(ctx.sourceId) || !settings().channelHealthEnabled) return;
-    const states = pending.length ? await store.states(current.sourceId) : initial;
+    if (!current || !current.sourceId.equals(ctx.sourceId)) return;
     const attribution = await confirmedChannelAttribution(rt, current);
-    const items = [...current.channels.values()].map((channel) => {
+    const states = await store.states(current.sourceId);
+    const items = [...current.channels.values()].filter(({ id }) => states.get(id)?.monitored === true).map((channel) => {
       const saved = states.get(channel.id), monitoring = channelHealthMonitoring(channel, saved);
       const allHealthy = monitoring.modelStates.every((state) => state.healthState === "healthy" || state.healthState === "slow");
       const lastSuccessAt = allHealthy ? Math.max(-1, ...monitoring.modelStates.map((state) => state.lastSuccessAt ?? -1)) : -1;
       return { ...channelSummary(channel, saved, attribution.get(channel.id), monitoring), lastSuccessAt };
     });
-    await reconcileChannelHealthAlerts(rt, alertRepository, notify, current.sourceId, items, now());
+    const removedGroups = channelHealthGroupMembers([...removed].filter((id) => !states.get(id)?.monitored).map((id) => {
+      const match = attribution.get(id);
+      return { channelId: id, attribution: { upstreamAccountId: match?.accountId, sharedKeyId: match?.keyId } };
+    }));
+    await reconcileChannelHealthAlerts(rt, alertRepository, notify, current.sourceId, items, now(), {
+      enabled: !current.catalogue.stale && settings().channelHealthEnabled, removedGroups,
+    });
   }
 
   async function tick() {
@@ -255,9 +271,19 @@ export function createChannelHealth(rt, {
     return round;
   }
 
-  function wake() {
+  function wake(sourceId, removed = []) {
+    if (removed.length) {
+      const source = sourceId.toString("hex");
+      if (!removals.has(source)) removals.set(source, new Set());
+      for (const id of removed) removals.get(source).add(id);
+    }
     nextScanAt = 0;
-    tick().catch(logScanFailure);
+    if (round) {
+      // 这轮可能已读过旧清单，结束后补一轮。多次保存共用下一轮。
+      round.finally(() => {
+        if (nextScanAt === 0) tick().catch(logScanFailure);
+      }).catch(logScanFailure);
+    } else tick().catch(logScanFailure);
   }
 
   return { context, store, submit, getJob, tick, wake, now };

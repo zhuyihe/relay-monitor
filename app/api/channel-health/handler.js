@@ -29,6 +29,31 @@ export async function handleChannelHealth(request, rt, operation, params) {
   const ctx = service.context(ownStationId);
   if (!ctx) return Response.json({ error: "自营站点的渠道目录待同步", code: "CATALOGUE_UNVERIFIED" }, { status: 409 });
 
+  if (operation === "candidates") {
+    const [states, attribution] = await Promise.all([service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx)]);
+    const items = [...ctx.channels.values()].map((channel) => {
+      const saved = states.get(channel.id);
+      return {
+        channelId: channel.id, name: String(channel.name).slice(0, 160), channelStatus: channel.status,
+        upstream: attribution.get(channel.id)?.upstream ?? null, modelCount: channel.models?.length ?? 0,
+        customModelCount: saved?.testModels?.length ?? 0, monitored: saved?.monitored === true,
+      };
+    }).sort((a, b) => Number(b.monitored) - Number(a.monitored) || a.channelStatus - b.channelStatus || a.channelId - b.channelId);
+    return Response.json({ asOf: service.now(), catalogueSyncedAt: ctx.catalogue.syncedAt, items });
+  }
+
+  if (operation === "selection") {
+    const body = await request.json().catch(() => null);
+    const ids = body?.channelIds;
+    if (!Array.isArray(ids) || ids.some((id) => !ctx.channels.has(id))) return invalid();
+    const selected = new Set(ids);
+    const previous = await service.store.states(ctx.sourceId);
+    const monitoredIds = await service.store.setMonitored(ctx.sourceId, [...selected]);
+    const removed = [...previous].filter(([id, saved]) => saved.monitored && !selected.has(id)).map(([id]) => id);
+    service.wake(ctx.sourceId, removed);
+    return Response.json({ monitoredIds, monitoredCount: monitoredIds.length });
+  }
+
   if (operation === "list") {
     const state = query.get("state"), upstreamId = query.get("upstreamId");
     const stateGroup = Object.hasOwn(CHANNEL_HEALTH_STATE_GROUPS, state) ? CHANNEL_HEALTH_STATE_GROUPS[state] : null;
@@ -44,7 +69,8 @@ export async function handleChannelHealth(request, rt, operation, params) {
     const heartbeatStartMs = Math.floor(asOf / HEARTBEAT_STEP_MS) * HEARTBEAT_STEP_MS - 47 * HEARTBEAT_STEP_MS;
     const startMs = heartbeatStartMs;
     const [states, attribution] = await Promise.all([service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx)]);
-    const items = [...ctx.channels.values()].map((channel) => channelSummary(channel, states.get(channel.id), attribution.get(channel.id)));
+    const items = [...ctx.channels.values()].filter(({ id }) => states.get(id)?.monitored === true)
+      .map((channel) => channelSummary(channel, states.get(channel.id), attribution.get(channel.id)));
     const summary = { total: items.length, ...Object.fromEntries(CHANNEL_HEALTH_STATES.map((key) => [key, 0])) };
     for (const item of items) summary[item.healthState]++;
     const incidents = ["auto_disabled", "failing"].flatMap((healthState) =>
@@ -71,6 +97,7 @@ export async function handleChannelHealth(request, rt, operation, params) {
     }
     return Response.json({
       asOf, catalogueSyncedAt: ctx.catalogue.syncedAt, heartbeatStartMs, heartbeatStepMs: HEARTBEAT_STEP_MS, summary, incidents,
+      monitoredCount: items.length, totalCandidateCount: ctx.channels.size,
       items: page.map((item) => {
         const slots = channelHealthSlots((byChannel.get(item.channelId) || []).filter((row) => item.effectiveModels.includes(row.model)));
         const monitoring = channelHealthMonitoring(ctx.channels.get(item.channelId), states.get(item.channelId));
@@ -109,13 +136,16 @@ export async function handleChannelHealth(request, rt, operation, params) {
   if (operation === "config") {
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== "object" || Array.isArray(body)) return invalid();
-    const { autoEnabled, testModels } = body;
-    if (autoEnabled === undefined && testModels === undefined || autoEnabled !== undefined && typeof autoEnabled !== "boolean"
+    const { autoEnabled, testModels, monitored } = body;
+    if (autoEnabled === undefined && testModels === undefined && monitored === undefined
+        || autoEnabled !== undefined && typeof autoEnabled !== "boolean" || monitored !== undefined && typeof monitored !== "boolean"
         || testModels != null && (!Array.isArray(testModels) || testModels.some((model) => !modelName(model) || !channel.models?.includes(model)))) return invalid();
     const unique = testModels == null ? testModels : [...new Set(testModels)];
     if (unique?.length > CHANNEL_HEALTH_MAX_MODELS) return invalid();
-    const config = await service.store.updateConfig(ctx.sourceId, channelId, { autoEnabled, testModels: unique?.length === 0 ? null : unique });
-    return Response.json({ channelId, autoEnabled: config.autoEnabled, customTestModels: config.testModels ?? [] });
+    const wasMonitored = monitored === false && (await service.store.states(ctx.sourceId, channelId)).get(channelId)?.monitored;
+    const config = await service.store.updateConfig(ctx.sourceId, channelId, { autoEnabled, testModels: unique?.length === 0 ? null : unique, monitored });
+    if (monitored !== undefined) service.wake(ctx.sourceId, wasMonitored ? [channelId] : []);
+    return Response.json({ channelId, autoEnabled: config.autoEnabled, customTestModels: config.testModels ?? [], monitored: config.monitored });
   }
 
   const range = query.get("range") ?? "24h", cursor = query.get("cursor"), model = query.get("model");
