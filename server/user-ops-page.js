@@ -7,8 +7,9 @@ import { rateSnapshotOf } from "../lib/profit.js";
 import { queryOwnData } from "../lib/providers.js";
 import { ownRequestState } from "../lib/own-request-budget.js";
 import { USER_BALANCE } from "../lib/user-balance.js";
-import { USERS_VIEW, buildUserDetail, buildUsersView, dayGrid, filledFromOf, queryUsers, weekReadyOf } from "../lib/user-ops-view.js";
+import { USERS_VIEW, buildUserDetail, buildUsersView, dayGrid, filledFromOf, queryUsers } from "../lib/user-ops-view.js";
 import { USER_OPS, ownStationOf } from "./user-ops.js";
+import { currentUserSelection, userDirectoryOf, userSelectionOf } from "./user-ops-selection.js";
 
 const HOUR_MS = 3600000, DAY_MS = 86400000;
 const MODELS_TTL_MS = 10 * 60000;
@@ -31,13 +32,7 @@ function withToday(daily, recentHours, snapshot, tz) {
   return { daily: days, recentHours: hours };
 }
 
-const emptyHint = (own, rate, now) => ({ starting: true, asOf: now, syncedMs: null, tz: businessTimeZone(), rate, ownStationId: own.id, backfill: { done: false, days: 0, total: USER_OPS.BACKFILL_DAYS }, users: [], trend: [], big: { ready: false, ids: [], count: 0 }, summary: null, ready: {} });
-
-async function directoryOf(rt, store, stationId) {
-  if (rt._userOpsDirectory?.stationId === stationId) return rt._userOpsDirectory;
-  const saved = await store?.getDirectory(stationId);
-  return rt._userOpsDirectory?.stationId === stationId ? rt._userOpsDirectory : saved;
-}
+const emptyHint = (own, rate, now, selection) => ({ starting: true, asOf: now, syncedMs: null, tz: businessTimeZone(), rate, ownStationId: own.id, backfill: { done: false, days: 0, total: USER_OPS.BACKFILL_DAYS }, users: [], trend: [], big: { ready: selection?.mode === "manual", mode: selection?.mode ?? "auto", revision: selection?.revision ?? 0, ids: [], count: 0 }, summary: null, ready: {} });
 
 // 首屏不读小时用量。重启后先用库里的名单，消费和趋势等后台算完再显示。
 export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) {
@@ -45,18 +40,22 @@ export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) 
   if (!own) return { unset: true };
   const rate = rateSnapshotOf(own).cnyPerUsd;
   const paused = rt.store.settings?.userOpsEnabled === false;
-  const last = rt._userOpsPageCache?.payload;
+  const directory = await userDirectoryOf(rt, store, own.id);
+  const selection = await currentUserSelection(rt, store, own.id, now, directory);
+  const cache = rt._userOpsPageCache;
+  let last = cache?.payload;
   if (last?.ownStationId === own.id && dayKeyInTz(now, last.tz) === last.today) {
+    if ((last.big?.revision ?? 0) !== selection.revision || cache.directoryAt !== rt._userOpsDirectory?.at) {
+      last = await usersPage(rt, ops, store, { now });
+    }
     return { ...last, rate, paused, syncErrors: rt._userOpsSyncErrors || [], balanceSyncedMs: last.balanceSyncedMs ?? last.syncedMs, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, fresh: last.fresh && now - last.syncedMs <= USER_BALANCE.FRESH_MS };
   }
-  const directory = await directoryOf(rt, store, own.id);
-  if (!directory) return { ...emptyHint(own, rate, now), paused, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, directoryError: paused ? null : ops.getDirectoryError() };
-  rt._userOpsDirectory = directory;
-  const hint = emptyHint(own, rate, now);
+  const hint = emptyHint(own, rate, now, selection);
+  if (!directory) return { ...hint, paused, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, directoryError: paused ? null : ops.getDirectoryError() };
   const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === dayKeyInTz(now, hint.tz) ? rt._userOpsToday : null;
   const usage = today ? withToday(new Map(), new Map(), today, hint.tz) : { daily: new Map(), recentHours: new Map() };
   return {
-    ...buildUsersView({ now, tz: hint.tz, users: directory.users, ...usage, runways: new Map(), backfill: hint.backfill, syncedMs: today?.at ?? null }),
+    ...buildUsersView({ now, tz: hint.tz, users: directory.users, ...usage, runways: new Map(), selection, backfill: hint.backfill, syncedMs: today?.at ?? null }),
     basicOnly: true, paused, rate, ownStationId: own.id, todaySyncedMs: today?.at ?? null, balanceSyncedMs: directory.at, syncErrors: rt._userOpsSyncErrors || [], refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000,
   };
 }
@@ -65,9 +64,10 @@ export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) 
 // 地址栏的写法：scope=all、big=1、only=soon|down|new|churned、group=vip（可以多个，逗号分开）、q=搜索、sort=user|week|today|balance|days|last、dir=asc|desc、page=2
 export function usersResponse(page, params) {
   const { users, ...rest } = page;
+  const big = (!page.basicOnly || page.big?.mode === "manual") && params.get("big") === "1";
   const query = {
-    scope: page.basicOnly ? "all" : params.get("scope"),
-    big: !page.basicOnly && params.get("big") === "1",
+    scope: page.basicOnly ? "all" : params.get("scope") ?? (big ? "all" : null),
+    big,
     only: page.basicOnly ? null : params.get("only"), q: params.get("q"),
     groups: params.getAll("group").flatMap((value) => value.split(",")).map((value) => value.trim()),
     sort: params.get("sort"), dir: params.get("dir"), page: params.get("page"),
@@ -80,13 +80,15 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
   const rate = rateSnapshotOf(own).cnyPerUsd;
-  const view = ops.getView(), users = ops.getUsers();
-  if (!view || !users) return emptyHint(own, rate, now);
+  const view = ops.getView();
+  const directory = await userDirectoryOf(rt, store, own.id);
+  const saved = await userSelectionOf(rt, store, own.id);
+  if (view?.stationId !== own.id || !directory) return emptyHint(own, rate, now, saved);
   const tz = businessTimeZone();
   const liveAt = ops.getLiveAt();
   const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === dayKeyInTz(now, tz) && rt._userOpsToday.at >= liveAt ? rt._userOpsToday : null;
-  const key = `${view.quotaPerUnit}|${liveAt}|${view.balanceAt ?? liveAt}|${today?.at ?? 0}|${tz}|${own.id}|${rate}`;
-  if (rt._userOpsPageCache?.key === key) return rt._userOpsPageCache.payload;
+  const key = `${view.quotaPerUnit}|${liveAt}|${view.balanceAt ?? liveAt}|${today?.at ?? 0}|${tz}|${own.id}|${rate}|${directory.at}`;
+  if (rt._userOpsPageCache?.key === `${key}|${saved.revision}`) return rt._userOpsPageCache.payload;
 
   const previous = rt._userOpsPageCache;
   let daily, recentHours;
@@ -138,8 +140,11 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
 
   if (today) ({ daily, recentHours } = withToday(daily, recentHours, today, tz));
   // 历史统计、今日消费、余额各自保留真实同步时间。
-  const payload = { quotaPerUnit: view.quotaPerUnit, ...buildUsersView({ now, tz, users, daily, recentHours, runways: view.users, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: view.statsSyncedMs, todaySyncedMs: today?.at ?? view.statsSyncedMs, balanceSyncedMs: view.balanceAt ?? liveAt };
-  rt._userOpsPageCache = { key, payload, daily, recentHours, usageAt: liveAt };
+  const selection = await currentUserSelection(rt, store, own.id, now, directory);
+  const payload = { quotaPerUnit: view.quotaPerUnit, ...buildUsersView({ now, tz, users: directory.users, daily, recentHours, runways: view.users, selection, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: view.statsSyncedMs, todaySyncedMs: today?.at ?? view.statsSyncedMs, balanceSyncedMs: view.balanceAt ?? liveAt };
+  if (ownStationOf(rt)?.id === own.id && ops.getView()?.at === view.at) {
+    rt._userOpsPageCache = { key: `${key}|${selection.revision}`, payload, daily, recentHours, usageAt: liveAt, directoryAt: directory.at };
+  }
   return payload;
 }
 
@@ -179,7 +184,7 @@ export async function userDetail(rt, ops, store, id, { now = Date.now() } = {}) 
   if (!own) return { unset: true };
   const page = await localUsersPage(rt, ops, store, { now });
   const row = page.users?.find((item) => item.id === Number(id));
-  const list = (await directoryOf(rt, store, own.id))?.users || [];
+  const list = (await userDirectoryOf(rt, store, own.id))?.users || [];
   const user = list.find((item) => Number(item.id) === Number(id));
   if (!user || user.role >= 10) return { notFound: true };
   if (page.basicOnly) return { id: Number(id), username: user.username, user: row, rate: page.rate, ready: page.ready, backfill: page.backfill };
@@ -196,18 +201,6 @@ export async function userDetail(rt, ops, store, id, { now = Date.now() } = {}) 
   const detail = buildUserDetail({ now, tz, user, series, hours: hourMap, points });
   const models = page.paused ? { models: null, error: "USER_DATA_DISABLED" } : await userModels(rt, own, user.username, { now });
   return { ...detail, user: row || null, rate: page.rate, ready: page.ready, backfill: page.backfill, models };
-}
-
-// 告警中心「用户」一组里「现在是 N 个：……」那一句要的数：重点用户名单，按每天花得多的排；近 7 天还没补到时 ready 是 false、名单空。
-// 只读后台算好的（不读库、不读自营站点）
-export function bigUsersSummary(rt, ops, { now = Date.now() } = {}) {
-  const own = ownStationOf(rt);
-  if (!own) return { unset: true };
-  const view = ops.getView();
-  if (!view) return { ready: false, big: [] };
-  const ready = weekReadyOf(dayGrid(now, businessTimeZone()), view.backfill, now);
-  const big = ready ? [...view.users.values()].filter((user) => user.big).sort((a, b) => (b.dailyAvg || 0) - (a.dailyAvg || 0) || a.id - b.id).map((user) => ({ id: user.id, username: user.username })) : [];
-  return { ready, big };
 }
 
 export { HOUR_MS, USERS_VIEW };

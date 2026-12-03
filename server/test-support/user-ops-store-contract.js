@@ -75,6 +75,33 @@ export function defineUserOpsStoreContract({ name, create, cleanup = async () =>
       assert.equal((await store.getProgress(a)).alertPushedMs, 123456, "别的字段更新不动它");
     });
 
+    await t.test("重点名单保存与清提醒计时同一事务，冲突和其他站点不受影响", async () => {
+      const a = id("selection"), b = id("selection-other");
+      assert.deepEqual(await store.getSelection(a), { mode: "auto", userIds: [], revision: 0 });
+      const alert = { level: 1, notifiedAt: 2, soonSince: 3, lastBalanceUsd: 4 };
+      for (const [station, user] of [[a, 1], [a, 2], [b, 1]]) await store.saveAlertState(station, user, alert);
+      await store.saveProgress(a, { alertPushedMs: 5 });
+      const attempt = () => store.saveSelection(a, 0, (previous) => {
+        assert.equal(previous.revision, 0);
+        return { mode: "manual", userIds: [2], removed: [1] };
+      });
+      const outcomes = await Promise.all([attempt(), attempt()]);
+      assert.equal(outcomes.filter((out) => out.revision === 1).length, 1);
+      assert.equal(outcomes.filter((out) => out.code === "REVISION_CONFLICT").length, 1);
+      assert.deepEqual(await store.getSelection(a), { mode: "manual", userIds: [2], revision: 1 });
+      assert.deepEqual((await store.getAlertStates(a)).get(1), { ...alert, soonSince: null });
+      assert.deepEqual((await store.getAlertStates(a)).get(2), alert);
+      assert.deepEqual((await store.getAlertStates(b)).get(1), alert);
+      assert.equal((await store.getProgress(a)).alertPushedMs, 5);
+      assert.deepEqual(await store.saveSelection(a, 1, () => ({ code: "INVALID_PARAMS" })), { code: "INVALID_PARAMS" });
+      assert.deepEqual(await store.getSelection(a), { mode: "manual", userIds: [2], revision: 1 });
+      await store.saveSelection(a, 1, () => ({ mode: "manual", userIds: [], removed: [2] }));
+      assert.deepEqual(await store.getSelection(a), { mode: "manual", userIds: [], revision: 2 });
+      await store.deleteStation(a);
+      assert.deepEqual(await store.getSelection(a), { mode: "auto", userIds: [], revision: 0 });
+      assert.deepEqual((await store.getAlertStates(b)).get(1), alert);
+    });
+
     await t.test("清理：只删早的、按批；删站点全清", async () => {
       const a = id("g");
       await store.upsertUsageHours(a, [{ username: "u", hourMs: 1 * H, quota: 1, requests: 1 }, { username: "u", hourMs: 50 * H, quota: 1, requests: 1 }]);

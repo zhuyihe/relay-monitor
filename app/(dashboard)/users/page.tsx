@@ -24,6 +24,7 @@ import type { GroupQuery, UserGroupsPage } from "./user-groups-tab";
 import { useUrlParams } from "../../components/use-url-state";
 import { COPY } from "./copy";
 import type { UsersTab as TabKey } from "./copy";
+import { BigUsersDrawer } from "./big-users-drawer";
 import { ChurnTab } from "./churn-tab";
 import { OverviewTab } from "./overview-tab";
 import { UserDrawer } from "./user-drawer";
@@ -54,6 +55,7 @@ export default function UsersPageRoute() {
   const churnQuery: ChurnQuery = useMemo(() => ({ only: parseChurnOnly(params.get("only")), big: params.get("big") === "1", page: parsePageNo(params.get("page")), q }), [params.toString(), q]);
   const churnQs = churnQueryString(churnQuery);
   const userId = /^\d+$/.test(params.get("user") || "") ? Number(params.get("user")) : null;
+  const manageBigOpen = params.get("manageBig") === "1";
 
   const [page, setPage] = useState<UsersPage | null>(null);
   const pollMs = 15_000; // 只读取本地快照，源站同步仍按设置的节拍进行。
@@ -181,6 +183,9 @@ export default function UsersPageRoute() {
   const onQuery = (patch: Partial<ListQuery>) => {
     if ("q" in patch) setQ(patch.q || "");
     const next = { ...urlQuery, ...patch };
+    if (patch.big === true && !("scope" in patch) && urlQuery.scope === "active30" && page?.big?.mode === "manual") {
+      next.scope = "all";
+    }
     const defaultSort = next.sort === "balance" && next.dir === "asc";
     setParams({
       scope: next.scope === "active30" ? null : next.scope,
@@ -194,14 +199,21 @@ export default function UsersPageRoute() {
   };
   const openUser = (id: number) => setParams({ user: String(id) });
   const closeUser = () => setParams({ user: null });
+  const openManageBig = () => setParams({ manageBig: "1" });
+  const closeManageBig = () => setParams({ manageBig: null });
+  const onBigSaved = useCallback(() => {
+    void load();
+    if (churnOn) void loadChurn();
+    if (groupsOn) void loadGroups();
+  }, [load, churnOn, loadChurn, groupsOn, loadGroups]);
   // 抽屉在打开前就要有 page：没有数据时不会走到这里
-  const drawer = page && tab !== "groups" ? <UserDrawer id={userId} page={page} onClose={closeUser} /> : null;
+  const drawer = page && tab !== "groups" ? <UserDrawer id={userId} page={page} onClose={closeUser} onBigChanged={onBigSaved} /> : null;
 
   // 补数据那一行：补数据没完写进度，补完了余额还没记满 24 小时写余额那一句；两件事都好了自己消失
   const progress = tab !== "groups" && page && !page.starting && !page.basicOnly && !page.paused ? backfillLine(page, tab === "overview") || balanceWarmLine(page) : null;
   const stale = tab !== "groups" && !!page && !page.starting && !page.basicOnly && !page.paused && page.fresh === false;
   const enableSync = <Link href="/settings">{COPY.enableSync}</Link>;
-  const userTable = page && <UsersTab page={page} query={query} loading={loading} onQuery={onQuery} onOpenUser={openUser} />;
+  const userTable = page && <UsersTab page={page} query={query} loading={loading} onQuery={onQuery} onOpenUser={openUser} onManageBig={openManageBig} />;
 
   if (unset) {
     return (
@@ -288,6 +300,9 @@ export default function UsersPageRoute() {
         </div>
       )}
       {drawer}
+      {page && !page.starting && (
+        <BigUsersDrawer open={manageBigOpen} rate={page.rate} onClose={closeManageBig} onSaved={onBigSaved} />
+      )}
     </div>
   );
 }

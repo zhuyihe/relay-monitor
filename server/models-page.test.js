@@ -11,6 +11,8 @@ import { ERROR_SPEC } from "./own-log-store.js";
 import { HEADROOM } from "../lib/models-headroom.js";
 import { publicBaseUrl } from "./models-headroom.js";
 import { MemoryOwnLogStore } from "./test-support/own-log-memory-store.js";
+import { MemoryUserOpsStore } from "./test-support/user-ops-memory-store.js";
+import { saveUserSelection } from "./user-ops-selection.js";
 
 const H = 3600000;
 const NOW = Date.parse("2026-11-01T08:00:00Z");
@@ -233,9 +235,10 @@ test("抽屉：模型近 30 天没有消费（不在整页里）是 notFound", a
 });
 
 // ---- 高峰余量（模型供需第 1 步）：整页多 headroom，抽屉多 headroom；只读库里的计数，不多读自营站点 ----
-async function withStores(rt, { settings = {} } = {}) {
+async function withStores(rt, { settings = {}, extraErrors = [] } = {}) {
   const errors = new MemoryOwnLogStore(ERROR_SPEC), consume = new MemoryOwnLogStore();
   rt.pool = {}; rt._ownErrorStore = errors; rt._ownLogStore = consume;
+  rt._userOpsStore = new MemoryUserOpsStore();
   rt.store.settings = { lowBalanceUsd: 5, expectedCost: true, ...settings };
   const start = NOW - 10 * 24 * H;
   await errors.startCursor("own1", start, start); await consume.startCursor("own1", start, start);
@@ -246,7 +249,7 @@ async function withStores(rt, { settings = {} } = {}) {
     errBuckets.push({ table: "channel", slotMs: slot(day, 10), channelId: 1, model: "gpt-5", group: "g", reason: "rate_limit", status: 429, attempt: 1, retryable: 1, count: 5, sampled: 0 });
   }
   await consume.applyWindow("own1", { fromMs: start, toMs: NOW, buckets });
-  await errors.applyWindow("own1", { fromMs: start, toMs: NOW, buckets: errBuckets });
+  await errors.applyWindow("own1", { fromMs: start, toMs: NOW, buckets: [...errBuckets, ...extraErrors] });
   return { errors, consume };
 }
 
@@ -275,6 +278,34 @@ test("高峰余量：整页多 headroom（读库里的小时计数，不多读�
   assert.equal(detail.headroom.hourly.last24.length, 24);
   assert.deepEqual(pathsOf(requests.slice(before)), ["/api/perf-metrics"], "抽屉的 headroom 不多读自营站点");
   assert.equal((await modelDetail(rt, "glm", { now: NOW })).headroom.channels[0].status, "off", "断货的模型：渠道手动停用不算");
+});
+
+test("保存重点用户后复用模型和错误数据，列表及抽屉立即重标", async (t) => {
+  const { rt, requests } = makeRt(t, world());
+  const slotMs = Math.floor((NOW - H) / H) * H;
+  const { errors } = await withStores(rt, { extraErrors: [
+    { table: "channel", slotMs, channelId: 1, model: "gpt-5", group: "g", reason: "rate_limit", status: 429, attempt: 1, retryable: 0, count: 3, sampled: 0 },
+    { table: "user", slotMs, userId: 7, model: "gpt-5", reason: "rate_limit", count: 3, firstCount: 3, sampled: 0 },
+  ] });
+  await rt._userOpsStore.saveDirectory(own.id, [{ id: 7, username: "alice", role: 1, status: 1 }], NOW);
+  const reads = t.mock.method(errors, "listBuckets", errors.listBuckets);
+  const before = await modelsPage(rt, { now: NOW });
+  const detailBefore = await modelDetail(rt, "gpt-5", { now: NOW });
+  assert.equal(before.headroom.kpis.notBought.keyUsers, 0);
+  assert.equal(detailBefore.headroom.users.top[0].key, false);
+  const upstreamCount = requests.length, errorsReads = reads.mock.callCount();
+  await saveUserSelection(rt, rt._userOpsStore, own, { mode: "manual", revision: 0, userIds: [7] }, NOW);
+  const page = await modelsPage(rt, { now: NOW + 1000 });
+  const detail = await modelDetail(rt, "gpt-5", { now: NOW + 1000 });
+  assert.equal(page.asOf, before.asOf);
+  assert.equal(page.headroom.kpis.notBought.keyUsers, 1);
+  assert.equal(page.headroom.lost.kpis.last24.keyUsers, 1);
+  assert.deepEqual(page.headroom.rows.find(({ name }) => name === "gpt-5").keyUsers.top.map(({ name }) => name), ["alice"]);
+  assert.equal(detail.headroom.users.top[0].key, true);
+  assert.equal(detail.headroom.lost.keyUsers.count, 1);
+  assert.equal(detailBefore.headroom.users.top[0].key, false);
+  assert.equal(requests.length, upstreamCount);
+  assert.equal(reads.mock.callCount(), errorsReads);
 });
 
 test("高峰余量：没有数据库（或读库出错）时 headroom 是 null，整页照常；控制台里关了错误日志是 noErrorLog；没开整站消费日志能给不可用", async (t) => {

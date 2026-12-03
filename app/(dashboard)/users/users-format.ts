@@ -22,6 +22,17 @@ export type UsersList = {
   counts: { scope: { active30: number; all: number }; big: number; only: Record<Only, number | null> };
   groups: string[];
 };
+export type BigUsersMode = "auto" | "manual";
+export type InactiveSavedBigUser = { id: number; username: string | null; reason: "disabled" | "admin" | "missing" };
+export type BigUsersResponse = {
+  ready: boolean;
+  stationId: string;
+  mode: BigUsersMode;
+  revision: number;
+  userIds: number[];
+  big: { id: number; username: string }[];
+  inactiveSaved?: InactiveSavedBigUser[];
+};
 export type UsersPage = {
   starting?: boolean; unset?: boolean; asOf: number; syncedMs: number; tz: string; today: string; rate: number; ownStationId: string; level1Days?: number;
   basicOnly?: boolean; paused?: boolean; directoryError?: string | null;
@@ -29,12 +40,12 @@ export type UsersPage = {
   ready: { backfillDone?: boolean; week?: boolean; compare?: boolean; churn?: boolean; down?: boolean; balance?: boolean; prepaidCompare?: boolean };
   availableDays: number; fresh: boolean;
   backfill: { done: boolean; core?: boolean; days: number; total: number };
-  big: { ready: boolean; ids: number[]; count: number };
+  big: { ready: boolean; mode?: BigUsersMode; revision?: number; ids: number[]; count: number };
   summary: {
     todayCost: number; yesterdaySameTime: number; weekCost: number; closedWeekCost: number; prevWeekCost: number; weekUsers: number; closedWeekUsers: number; prevWeekUsers: number;
-    weekNewUsers: number; closedWeekNewUsers: number; prevWeekNewUsers: number; newUsers30: number; prevNewUsers30: number; prepaid: number; prepaidAgo: number | null; bigWeek: number;
+    weekNewUsers: number; closedWeekNewUsers: number; prevWeekNewUsers: number; newUsers30: number; prevNewUsers30: number; prepaid: number; prepaidAgo: number | null; bigWeek: number | null;
   } | null;
-  facts?: { riser: { id: number; username: string; delta: number } | null; down: { id: number; username: string }[]; soonBig: number };
+  facts?: { riser: { id: number; username: string; delta: number } | null; down: { id: number; username: string }[]; soonBig: number | null };
   trend: TrendDay[]; prevTrend: { day: string; available: boolean; cost: number; users: number; newUsers: number }[];
   list: UsersList;
 };
@@ -74,7 +85,7 @@ export const balanceWarmLine = (page: UsersPage) => (page.backfill.done && page.
 // 近 7 天消费还没补到、或全站是 0 时只写「重点用户」
 export function bigTipText(row: UsersRow, page: UsersPage): string {
   const total = page.summary?.weekCost ?? 0;
-  if (!page.ready.week || !(total > 0) || !page.summary) return COPY.bigTipPlain;
+  if (!page.ready.week || !(total > 0) || !page.summary || page.summary.bigWeek == null) return COPY.bigTipPlain;
   return COPY.bigTip(Math.round((row.week / total) * 100), page.big.count, Math.round((page.summary.bigWeek / total) * 100));
 }
 // 个数跟着前面的筛选（范围）算：count 是当前范围里的重点用户数
@@ -113,7 +124,7 @@ export function overviewSentence(page: UsersPage): SentencePart[] {
     parts.push(text(`，${Math.abs(change) < 0.0005 ? COPY.overview.same : change > 0 ? COPY.overview.more(pctText(change)) : COPY.overview.less(pctText(change))}`));
   } else parts.push(text(`，${COPY.overview.prevNone}`));
   // 集中度：几个重点用户占近 7 天消费的百分之几（「5 个重点用户」是链接，到用户页签勾上「只看重点用户」）
-  if (page.big.ready && page.big.count > 0 && s.weekCost > 0) {
+  if (page.big.ready && page.big.count > 0 && s.weekCost > 0 && s.bigWeek != null) {
     parts.push(text("，"), { kind: "big", text: COPY.overview.bigCount(page.big.count) }, text(COPY.overview.bigShare(Math.round((s.bigWeek / s.weekCost) * 100))));
   }
   // 涨得最多（近 7 天比前 7 天多得最多的那位）、在下滑的
@@ -127,7 +138,7 @@ export function overviewSentence(page: UsersPage): SentencePart[] {
     if (down.length <= 2) parts.push(text(` ${COPY.overview.down}`));
   }
   // 快用完只说重点用户；重点用户名单、余额记满 24 小时之前不提
-  if (page.big.ready && page.ready.balance) {
+  if (page.big.ready && page.ready.balance && facts?.soonBig !== null) {
     const soon = facts?.soonBig ?? 0;
     parts.push(text("；"), soon > 0 ? { kind: "soon", text: COPY.overview.soon(soon) } : text(COPY.overview.soonNone));
   }

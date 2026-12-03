@@ -527,6 +527,13 @@ export async function ensureSchema(pool) {
     updated_at_ms BIGINT NOT NULL,
     PRIMARY KEY (station_id, user_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS user_ops_key_selection (
+    station_id VARCHAR(64) NOT NULL PRIMARY KEY,
+    mode VARCHAR(16) NOT NULL DEFAULT 'auto',
+    user_ids JSON NOT NULL,
+    revision INT UNSIGNED NOT NULL DEFAULT 1,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   // 用户提醒防刷屏（用户运营）：快用完要持续 30 分钟才推，所以每个用户记「第一次判成快用完的时刻」；
   // 30 分钟内新触发的合成一条，所以每个站点记「上一条用户提醒推出去的时刻」
   await addColumnIfMissing(pool, "user_ops_alert", "soon_since_ms", "BIGINT NULL");

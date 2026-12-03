@@ -31,6 +31,12 @@ test("当前倍率优先匹配客户的账户分组，专属零倍率有效，�
   assert.equal(missing.list.rows[0].groups[0].ratio, null, "未读到配置时不假定为1倍");
 });
 
+test("客户改名或旧用户名被别人使用时，重点标记跟用户 ID", () => {
+  const renamed = [{ ...directory[0], username: "renamed" }, { ...directory[1], username: "alice" }];
+  const page = buildUserGroupPage(input({ directory: renamed, current: [{ id: 1, username: "alice", big: true }] }), { active: "false" });
+  assert.deepEqual(new Map(page.list.rows.map(({ id, big }) => [id, big])), new Map([[1, true], [2, false]]));
+});
+
 test("分组筛选保留用户全部消费和原分母，搜索大小写、余额排序、真实零与缺失值分开", () => {
   const filtered = buildUserGroupPage(input(), { channelGroup: "A社官转不带F", q: "ALICE", user: "1" });
   assert.equal(filtered.list.rows[0].shownAmount, 2); assert.equal(filtered.list.rows[0].total, 10);

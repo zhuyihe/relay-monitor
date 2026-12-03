@@ -1,12 +1,36 @@
 // UserOpsStore 的内存实现（单测用），接口和 server/user-ops-store.js 一样，跑同一组契约用例
+import { DEFAULT_USER_SELECTION } from "../user-ops-store.js";
 const PROGRESS_FIELDS = ["backfillCursorMs", "backfillTargetMs", "backfillStartedMs", "usageSyncedMs", "balanceSyncedMs", "alertPushedMs"];
 
 export class MemoryUserOpsStore {
-  constructor() { this.usage = new Map(); this.points = new Map(); this.progress = new Map(); this.alerts = new Map(); this.directories = new Map(); this.calls = { upsertUsageHours: 0, addBalancePoints: 0, listUsageHours: 0, usageRowsRead: 0 }; }
+  constructor() { this.usage = new Map(); this.points = new Map(); this.progress = new Map(); this.alerts = new Map(); this.directories = new Map(); this.selections = new Map(); this.calls = { upsertUsageHours: 0, addBalancePoints: 0, listUsageHours: 0, usageRowsRead: 0 }; }
 
   async getDirectory(stationId) { return structuredClone(this.directories.get(stationId) ?? null); }
 
   async saveDirectory(stationId, users, at) { this.directories.set(stationId, { stationId, at, users: structuredClone(users) }); }
+
+  async getSelection(stationId) { return structuredClone(this.selections.get(stationId) ?? DEFAULT_USER_SELECTION); }
+
+  async saveSelection(stationId, revision, change) {
+    const previous = this.selections.get(stationId) ?? DEFAULT_USER_SELECTION;
+    if (previous.revision !== revision) return { code: "REVISION_CONFLICT" };
+    const result = change(structuredClone(previous));
+    if (result.code) return result;
+    const selection = { mode: result.mode, userIds: result.userIds, revision: revision + 1 };
+    this.selections.set(stationId, structuredClone(selection));
+    for (const id of result.removed) {
+      const state = this.alerts.get(`${stationId}|${id}`);
+      if (state) state.soonSince = null;
+    }
+    if (result.keepTimersFor) {
+      const keep = new Set(result.keepTimersFor);
+      for (const [key, state] of this.alerts) {
+        const [station, id] = key.split("|");
+        if (station === stationId && !keep.has(Number(id))) state.soonSince = null;
+      }
+    }
+    return selection;
+  }
 
   async upsertUsageHours(stationId, rows) {
     this.calls.upsertUsageHours += 1;
@@ -79,6 +103,7 @@ export class MemoryUserOpsStore {
     for (const map of [this.usage, this.points]) for (const [key, row] of map) if (row.stationId === stationId) map.delete(key);
     this.progress.delete(stationId);
     this.directories.delete(stationId);
+    this.selections.delete(stationId);
     for (const key of [...this.alerts.keys()]) if (key.startsWith(`${stationId}|`)) this.alerts.delete(key);
   }
 }

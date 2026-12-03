@@ -48,11 +48,11 @@ const SEARCH_DELAY_MS = 300;
 const noop = () => null;
 
 export function UsersTab({
-  page, query, onQuery, onOpenUser, loading,
+  page, query, onQuery, onOpenUser, onManageBig, loading,
 }: {
   page: UsersPage; query: ListQuery; loading: boolean;
   // 改筛选：页码回到第 1 页由调用方处理（翻页本身不回）
-  onQuery: (patch: Partial<ListQuery>) => void; onOpenUser: (id: number) => void;
+  onQuery: (patch: Partial<ListQuery>) => void; onOpenUser: (id: number) => void; onManageBig?: () => void;
 }) {
   const { list } = page;
   // 搜索框里的字立刻显示，过一小会儿才去问服务端
@@ -122,10 +122,21 @@ export function UsersTab({
       className="jy-users-list-panel"
       body="flush"
       extra={
-        <Input allowClear prefix={<Icon name="search" />} placeholder={COPY.users.search} aria-label={COPY.users.search} value={text} onChange={(event) => setText(event.target.value)} className="jy-users-search" />
+        <div className="jy-users-extra">
+          {onManageBig && (
+            <Button onClick={onManageBig}>{COPY.manageBig}</Button>
+          )}
+          <Input allowClear prefix={<Icon name="search" />} placeholder={COPY.users.search} aria-label={COPY.users.search} value={text} onChange={(event) => setText(event.target.value)} className="jy-users-search" />
+        </div>
       }
     >
       <div className="jy-users-filters" aria-busy={loading || undefined}>
+        {page.basicOnly && page.big.mode === "manual" && page.big.ready && (
+          <label className="jy-users-bigcheck">
+            <input type="checkbox" checked={query.big} onChange={(event) => onQuery({ big: event.target.checked })} />
+            <span>{bigLabel(page, list.counts.big)}</span>
+          </label>
+        )}
         {!page.basicOnly && <>
         <Seg<Scope>
           size="sm"

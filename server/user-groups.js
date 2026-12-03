@@ -21,7 +21,7 @@ export function resolveUserGroupsWindow(input, now = Date.now(), tz = businessTi
 // 保留原始额度再汇总；同组内的模型、渠道和 Key 只做加总，不重新乘倍率。
 export function buildUserGroupPage({ directory, current = [], usage = [], flow = [], ready, live, startMs, endMs, asOf, balanceAt, rate, paused, error = null, intervalMs, tz, preset,
   quotaPerUnit, ratios = null, ratiosAt = null, ratiosError = null }, input = {}) {
-  const totals = new Map(), grouped = new Map(), currentByName = new Map(current.map(user => [user.username, user]));
+  const totals = new Map(), grouped = new Map(), currentById = new Map(current.map(user => [Number(user.id), user]));
   for (const row of usage) {
     const name = row.username ?? row.key;
     const total = totals.get(name) || { quota: 0, requests: 0 };
@@ -37,14 +37,14 @@ export function buildUserGroupPage({ directory, current = [], usage = [], flow =
     groups.set(row.group, group);
   }
   const allRows = directory.filter(user => user.role < 10).map(user => {
-    const previous = currentByName.get(user.username);
+    const previous = currentById.get(Number(user.id));
     const total = totals.get(user.username) || { quota: 0, requests: 0 };
     const groups = [...(grouped.get(user.username)?.values() || [])].sort((a, b) => b.quota - a.quota || String(a.name).localeCompare(String(b.name)));
     const assigned = groups.reduce((sum, group) => sum + group.quota, 0);
     const pending = ready && (assigned > total.quota || live && assigned !== total.quota);
     // 历史完整窗口内，flow 不包含未记录分组的行；差额保留。实时差额只称待补齐，不猜成未归类。
     if (ready && total.quota > assigned) groups.push({ name: null, quota: total.quota - assigned, requests: null, pending: live });
-    return { id: user.id, username: user.username, disabled: user.status !== 1, big: previous?.big || false,
+    return { id: user.id, username: user.username, disabled: user.status !== 1, big: user.status === 1 && previous?.big === true,
       balanceUsd: user.quotaUsd ?? previous?.balanceUsd ?? null, days: previous?.days ?? null, runwayState: previous?.runwayState ?? "unknown",
       total: ready ? total.quota / quotaPerUnit : null, requests: ready ? total.requests : null, pending,
       groups: !ready || assigned > total.quota ? null : groups.map(group => {
@@ -133,7 +133,9 @@ export async function userGroupsPage(rt, { own, page, directory, ops, input, ref
   const entries = await Promise.all(reads);
   await ratioEntry?.promise;
   // 余额可以比消费新；消费本身始终使用一整份缓存，不拼新总额和旧分组。
-  const current = rt._userOpsPageCache?.payload || page, liveDirectory = rt._userOpsDirectory?.stationId === own.id ? rt._userOpsDirectory : directory;
+  const cached = rt._userOpsPageCache?.payload;
+  const current = cached?.ownStationId === own.id ? cached : page;
+  const liveDirectory = rt._userOpsDirectory?.stationId === own.id ? rt._userOpsDirectory : directory;
   const ready = !!liveDirectory && entries.every(entry => entry.data);
   const data = entries.map(entry => entry.data).filter(Boolean);
   return buildUserGroupPage({ quotaPerUnit: data.at(-1)?.quotaPerUnit, directory: liveDirectory?.users || [], current: current.users || [], usage: ready ? data.flatMap(item => item.usage) : [], flow: ready ? data.flatMap(item => item.flow) : [], ready,

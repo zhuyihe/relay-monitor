@@ -16,7 +16,7 @@ const runtime = (own = true, paused = false) => {
   return { store: { auth: { isDefault: false }, settings: { userOpsEnabled: !paused }, list: () => own ? [{ id: "own", isOwn: true, type: "newapi", baseUrl: "https://own.test" }] : [] },
     sessions: { verify: token => token === "valid" ? { v: 1 } : null, sessionVersion: () => 1 }, userOps: { refreshLive: () => { throw Error("不得请求源站"); } },
     _userOpsDirectory: { stationId: "own", at: now, users: [] },
-    _userOpsPageCache: { payload: { ownStationId: "own", today: dayKeyInTz(now, "Asia/Shanghai"), tz: "Asia/Shanghai", syncedMs: now, users: [], rate: 1 } } };
+    _userOpsPageCache: { directoryAt: now, payload: { ownStationId: "own", today: dayKeyInTz(now, "Asia/Shanghai"), tz: "Asia/Shanghai", syncedMs: now, users: [], rate: 1 } } };
 };
 
 test("分组接口GET与POST均要求真实登录会话", async () => {

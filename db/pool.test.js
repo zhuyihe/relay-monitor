@@ -37,6 +37,17 @@ function schemaPool({ columns = [], indexes = [], meta = [], snapshots = [] } = 
   };
 }
 
+test("重点用户只建独立配置表，空库启动不写新的 meta 标记或名单", async () => {
+  const meta = [];
+  const pool = schemaPool({ meta });
+  await ensureSchema(pool);
+  const commands = pool.calls.filter(({ sql }) => sql.includes("user_ops_key_selection"));
+  assert.equal(commands.length, 1);
+  assert.match(commands[0].sql, /^CREATE TABLE IF NOT EXISTS user_ops_key_selection/);
+  assert.match(commands[0].sql, /station_id VARCHAR\(64\).*PRIMARY KEY/);
+  assert.deepEqual(meta.sort(), ["channel_health_monitored_v1", "reconciliation_ledger_backfill_v1"]);
+});
+
 test("对账 schema 缺列或索引时使用 MySQL 8 兼容的普通 ALTER", async () => {
   const pool = schemaPool();
   await ensureSchema(pool);

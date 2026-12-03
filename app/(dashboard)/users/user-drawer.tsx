@@ -3,7 +3,7 @@
 // 从上到下：标题和状态、四个数、近 30 天每天的消费、今天每小时、按模型分、余额变化和充值。
 // 概览那句话里点用户名、用户页签里点一行，打开的是同一个抽屉；数据来自 /api/users/[id]（页面刷新时跟着再读一次）。
 import { useEffect, useRef, useState } from "react";
-import { Button, Drawer, Grid } from "antd";
+import { App, Button, Drawer, Grid } from "antd";
 import { api } from "../../../lib/client";
 import { describeError, failureSentence } from "../../../lib/error-copy";
 import { EMPTY, axisMoney, formatDayKey, formatZonedDate, formatZonedTime, weekdayOfDayKey } from "../../../lib/format";
@@ -14,17 +14,19 @@ import { BalanceLine } from "./charts";
 import { COPY } from "./copy";
 import { BigTag, StatusTag } from "./users-tab";
 import { bigTipText, deltaText, lastUsedText, money, runwayText } from "./users-format";
-import type { UserDetail, UsersPage, UsersRow } from "./users-format";
+import type { BigUsersResponse, UserDetail, UsersPage, UsersRow } from "./users-format";
 
 const HOUR_MS = 3600000;
 
-export function UserDrawer({ id, page, onClose }: { id: number | null; page: UsersPage; onClose: () => void }) {
+export function UserDrawer({ id, page, onClose, onBigChanged }: { id: number | null; page: UsersPage; onClose: () => void; onBigChanged?: () => void }) {
+  const { message } = App.useApp();
   const open = id != null;
   const screens = Grid.useBreakpoint();
   const triggerRef = useRef<HTMLElement | null>(null);
   const [detail, setDetail] = useState<UserDetail | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "notFound" | "failed">("loading");
   const [error, setError] = useState<unknown>(null);
+  const [togglingBig, setTogglingBig] = useState(false);
   // 抽屉换了人，旧人的数先不显示
   const shownId = useRef<number | null>(null);
   const load = (userId: number, quiet: boolean) => {
@@ -52,6 +54,31 @@ export function UserDrawer({ id, page, onClose }: { id: number | null; page: Use
   const rate = currentDetail?.rate ?? page.rate, tz = page.tz;
   const m = (usd: number | null | undefined) => money(usd, rate);
   const name = currentDetail?.username || row?.username || "";
+
+  const handleToggleBig = async () => {
+    if (id == null || !row || togglingBig) return;
+    setTogglingBig(true);
+    try {
+      const info = (await api("/api/users/big")) as BigUsersResponse;
+      const current = new Set(info.mode === "manual" ? info.userIds : (info.big || []).map((user) => user.id));
+      const adding = !row.big;
+      if (adding) current.add(id);
+      else current.delete(id);
+      await api("/api/users/big", {
+        method: "PUT",
+        body: { stationId: info.stationId, revision: info.revision, mode: "manual", userIds: [...current].sort((a, b) => a - b) },
+      });
+      message.success(adding ? COPY.drawer.addedBig(name) : COPY.drawer.removedBig(name));
+      onBigChanged?.();
+      load(id, true);
+    } catch (e: any) {
+      if (e?.code === "REVISION_CONFLICT") message.warning(COPY.bigManage.conflict);
+      else if (e?.code === "STATION_CHANGED") message.warning(COPY.bigManage.stationChanged);
+      else message.error(COPY.bigManage.saveFailed);
+    } finally {
+      setTogglingBig(false);
+    }
+  };
 
   const body = () => {
     if (state === "notFound") return <p className="jy-muted">{COPY.drawer.notFound}</p>;
@@ -122,7 +149,14 @@ export function UserDrawer({ id, page, onClose }: { id: number | null; page: Use
       title={
         <div className="jy-users-drawer-title">
           <span className="who"><strong>{name}</strong>{row?.big && <BigTag tip={bigTipText(row, page)} />}{row && <StatusTag status={row.status} />}</span>
-          {row && <span className="jy-caption">{COPY.drawer.lastUsed(lastUsedText(row, page, true))}</span>}
+          <span className="actions">
+            {row && !row.disabled && state !== "notFound" && (
+              <Button size="small" loading={togglingBig} onClick={handleToggleBig}>
+                {row.big ? COPY.drawer.removeBig : COPY.drawer.addBig}
+              </Button>
+            )}
+            {row && <span className="jy-caption">{COPY.drawer.lastUsed(lastUsedText(row, page, true))}</span>}
+          </span>
         </div>
       }
     >

@@ -19,6 +19,7 @@ import { USER_BALANCE, bigUsersOf, dailyAverages, planUserAlerts, userBalanceMes
 import { getOwnUsers } from "./own-helpers.js";
 import { UserOpsStore } from "./user-ops-store.js";
 import { usersPage } from "./user-ops-page.js";
+import { applyUserSelection, queueUserOpsWrite, resolveUserSelection, userSelectionOf } from "./user-ops-selection.js";
 
 const HOUR_MS = 3600000, DAY_MS = 86400000;
 
@@ -43,13 +44,14 @@ export const ownStationOf = (rt) => rt.store?.list?.().find((station) => station
 // 先把「代数」加一：正在跑的那一轮每次 await 回来都比一下代数，变了就不再写（不然迟到的写会把进度行写回来，回补目标是空的，一路往 1970 年读；
 // 删除站点以后用户名和用量又被写回去，永远留在库里）；下一轮开头发现代数变了，把内存里的快照缓存和用户列表也清掉
 export async function forgetUserOps(rt, stationId) {
-  if (!rt?.pool) return;
+  if (!rt?.pool && !rt?._userOpsStore) return;
   rt._userOpsGen = (rt._userOpsGen || 0) + 1;
   rt._userOpsView = null;
+  if (rt._userOpsSelection?.stationId === stationId) rt._userOpsSelection = null;
   rt._userOpsDirectory = null;
   rt._userOpsToday = null;
   rt._userOpsPageCache = null; rt._userOpsDayCache = null; rt._userOpsHourCache = null; rt._userOpsModels = null; rt._userOpsChurnModels = null;
-  await (rt._userOpsStore ||= new UserOpsStore(rt.pool)).deleteStation(stationId);
+  await queueUserOpsWrite(rt, () => (rt._userOpsStore ||= new UserOpsStore(rt.pool)).deleteStation(stationId));
 }
 
 // 接口用：同一个运行时共用的后台和存储（轮询里建的就是它）
@@ -78,7 +80,13 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   const opsStore = () => store || (rt.pool ? (rt._userOpsStore ||= new UserOpsStore(rt.pool)) : null);
   const lastPoints = new Map(); // 站点 id → Map(用户 id → { t, balanceUsd })，第一次从库里读，之后在内存里跟着写
   const state = { lastRunAt: 0, lastBalanceAt: 0, lastPruneAt: 0, inflight: null, liveInflight: null, directory: null, lastUsers: null, gen: 0, error: null, runwayInputs: new Map(), usageSyncedMs: null };
-  let alive = () => {}; // 这一轮的「站点没被删、没换地址」检查，run 开头换成这一轮自己的（同一时间只跑一轮）
+
+  function stationGuard(own) {
+    const gen = rt._userOpsGen;
+    return () => {
+      if (rt._userOpsGen !== gen || ownStationOf(rt)?.id !== own.id) throw Object.assign(new Error("stale"), { code: STALE });
+    };
+  }
 
   const budgetOk = (own, needed = 1) => {
     const at = now();
@@ -89,7 +97,8 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   function readDirectory(own, store, at, since) {
     return state.directory ||= (async () => {
       const list = await getOwnUsers(rt, own, { since });
-      const users = list.filter((user) => user.role < 10);
+      // 管理员只存目录身份，用于区分已选用户升为管理员和账号消失。
+      const users = list.map((user) => user.role < 10 ? user : { id: user.id, username: user.username, role: user.role, status: user.status });
       await store.saveDirectory(own.id, users, at);
       rt._userOpsDirectory = { stationId: own.id, users, at };
       state.lastUsers = list;
@@ -172,7 +181,17 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     return { steps, done: cursor <= progress.backfillTargetMs, core: startedMs != null && cursor <= targetOf(startedMs, USER_OPS.BACKFILL_CORE_DAYS), cursor, target: progress.backfillTargetMs, startedMs };
   }
 
-  async function evaluate(ops, own, at, { backfillState, fresh }) {
+  function publishView(ops, own, view, at, check) {
+    return queueUserOpsWrite(rt, async () => {
+      const selection = await userSelectionOf(rt, ops, own.id);
+      check();
+      const resolved = resolveUserSelection(own.id, selection, rt._userOpsDirectory, view, at);
+      rt._userOpsView = applyUserSelection(view, resolved);
+      return rt._userOpsView;
+    });
+  }
+
+  async function evaluate(ops, own, at, { backfillState, fresh }, check) {
     const quotaPerUnit = await stationQuotaUnit(own);
     const tz = businessTimeZone();
     const since = at - USER_OPS.EVAL_LOOKBACK_MS;
@@ -200,13 +219,12 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     const eligible = (state.lastUsers || []).filter((user) => user.role < 10 && user.status === 1);
     const weekByName = new Map();
     for (const row of weekRows) weekByName.set(row.username, (weekByName.get(row.username) || 0) + row.usd);
-    const bigIds = bigUsersOf(eligible.map((user) => ({ id: Number(user.id), week: weekByName.get(user.username) || 0 })));
-    const bigSet = new Set(bigIds);
+    const autoBigIds = bigUsersOf(eligible.map((user) => ({ id: Number(user.id), week: weekByName.get(user.username) || 0 })));
     const users = new Map();
     for (const user of eligible) {
       const id = Number(user.id), points = pointsByUser.get(id);
       const runway = points?.length ? userRunway({ points, hours: hoursByName.get(user.username), now: at, syncedMs: progress?.usageSyncedMs ?? at, level1Days }) : { state: "warming", level: 0, days: null, burnPerDay: null, balanceUsd: user.quotaUsd, hasConsumption: false };
-      users.set(id, { id, username: user.username, big: bigSet.has(id), dailyAvg: averages.get(user.username) || 0, ...runway });
+      users.set(id, { id, username: user.username, dailyAvg: averages.get(user.username) || 0, ...runway });
     }
     const pushAllowed = fresh && backfillState.core;
     // 页面要的两个数顺手在这里算（这一轮已经读了 8 天的快照）：快照最早一条的时刻（余额记满 24 小时才判可用天数）、7 天前的预收（客户余额合计）。页面不再自己读快照
@@ -217,16 +235,46 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       prepaidAgo = 0;
       for (const list of pointsByUser.values()) { let last = null; for (const [t, usd] of list) if (t <= weekAgo) last = usd; prepaidAgo += last ?? 0; }
     }
-    rt._userOpsView = { at, statsSyncedMs: state.usageSyncedMs, quotaPerUnit, balanceAt: rt._userOpsDirectory?.at ?? at, stationId: own.id, users, bigIds, level1Days, pointsFirstMs, prepaidAgo, backfill: backfillView(backfillState), fresh, pushAllowed };
-    return rt._userOpsView;
+    return publishView(ops, own, { at, statsSyncedMs: state.usageSyncedMs, quotaPerUnit, balanceAt: rt._userOpsDirectory?.at ?? at, stationId: own.id, users, autoBigIds, level1Days, pointsFirstMs, prepaidAgo, backfill: backfillView(backfillState), fresh, pushAllowed }, at, check);
   }
 
   // 站长提醒：只推送重点用户；规矩（防刷屏）在 lib/user-balance.js 的 planUserAlerts：快用完要持续 30 分钟才推、余额用完当轮就推、
   // 上一条推出去不满 30 分钟新触发的快用完攒着合成一条、余额用完插队时带上攒着的。
   // 状态先写再推，一条都没送到就退回原状态（第一次判成快用完的时刻留着），下一轮再试；第一次判成快用完的时刻、上一条推出去的时刻都存在库里，重启以后接着算
-  async function alerts(ops, own, at, view) {
-    const rules = rt.store?.rules || {};
+  async function alerts(ops, own, at, view, check) {
     const prevStates = await ops.getAlertStates(own.id);
+    const attempt = await queueUserOpsWrite(rt, async () => {
+      const selection = await userSelectionOf(rt, ops, own.id);
+      check();
+      if (rt._userOpsView !== view || selection.revision !== view.bigRevision) return { pushed: 0 };
+      const resolved = resolveUserSelection(own.id, selection, rt._userOpsDirectory, view, at);
+      return startAlerts(ops, own, at, view, resolved.big, prevStates, check);
+    });
+    if (!attempt.delivery) return attempt;
+    const sent = await attempt.delivery;
+    return queueUserOpsWrite(rt, async () => {
+      check();
+      if (sent.some((result) => result.ok)) {
+        await ops.saveProgress(own.id, { alertPushedMs: at }, at);
+        return { pushed: attempt.push.length };
+      }
+      // 名单在投递期间改变时，只撤销这次未送出的提醒，沿用数据库里最新的计时。
+      const changed = rt._userOpsView?.bigRevision !== view.bigRevision;
+      const current = changed ? await ops.getAlertStates(own.id) : null;
+      for (const item of attempt.push) {
+        const state = current?.get(item.id);
+        if (changed && (state?.notifiedAt !== item.state.notifiedAt || state?.level !== item.state.level)) continue;
+        await ops.saveAlertState(own.id, item.id, {
+          level: item.prev?.level ?? 0, notifiedAt: item.prev?.notifiedAt ?? null, lastBalanceUsd: item.prev?.lastBalanceUsd ?? null,
+          soonSince: changed ? state.soonSince : item.state.soonSince,
+        }, at);
+      }
+      return { pushed: 0, failed: attempt.push.length };
+    });
+  }
+
+  async function startAlerts(ops, own, at, view, big, prevStates, check) {
+    const rules = rt.store?.rules || {};
     // 规则「重点用户余额用完」「重点用户快用完」两个都关、或者数据不靠谱（快照不满 24 小时、读到的数超过 30 分钟没更新、回补没完）：不推；
     // 看不见这段时间的数，不能算「持续」，第一次判成快用完的时刻也清掉，数据恢复以后重新计 30 分钟
     if (!(rules.onUserExhaust === true || rules.onUserEta === true) || !view.pushAllowed) {
@@ -234,7 +282,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       return { pushed: 0 };
     }
     const entries = [];
-    for (const id of view.bigIds) {
+    for (const { id } of big) {
       const user = view.users.get(id);
       if (!user || user.state === "warming") continue;
       // 只算开着的那几种：余额用完只看「余额用完」规则，快用完（可用天数到线）只看「快用完」规则；都没开的这位当没事
@@ -249,7 +297,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     for (const item of plan.updates) await ops.saveAlertState(own.id, item.id, item.state, at);
     if (!plan.push.length) return { pushed: 0, ...(plan.held ? { held: plan.held } : {}) };
     for (const item of plan.push) await ops.saveAlertState(own.id, item.id, item.state, at);
-    alive();
+    check();
     // 一条推出去（几位一起）：只有一种发到那种的「发到」；既有余额用完又有快用完（合成一条）发到两个「发到」的并集
     const kinds = new Set(plan.push.map((item) => item.kind));
     const byId = new Map();
@@ -257,15 +305,10 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       if (eventKey) for (const channel of channelsForEvent(rt.store?.channels, rules, eventKey)) byId.set(channel.id, channel);
     }
     const { title, body } = userBalanceMessage(plan.push.map((item) => view.users.get(item.id)), formatZonedDateTime(at, businessTimeZone()));
-    let sent = [];
-    try { sent = await send([...byId.values()], title, body); } catch { sent = []; }
-    if (sent.some((result) => result.ok)) {
-      await ops.saveProgress(own.id, { alertPushedMs: at }, at);
-      return { pushed: plan.push.length };
-    }
-    // 一条都没送到：退回级别和提醒时刻，第一次判成快用完的时刻留着，下一轮再试
-    for (const item of plan.push) await ops.saveAlertState(own.id, item.id, { level: item.prev?.level ?? 0, notifiedAt: item.prev?.notifiedAt ?? null, lastBalanceUsd: item.prev?.lastBalanceUsd ?? null, soonSince: item.state.soonSince }, at);
-    return { pushed: 0, failed: plan.push.length };
+    const delivery = (async () => {
+      try { return await send([...byId.values()], title, body); } catch { return []; }
+    })();
+    return { delivery, push: plan.push };
   }
 
   async function pruneIfDue(ops, own, at) {
@@ -283,8 +326,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     const own = ownStationOf(rt), rawOps = opsStore();
     if (!own || !rawOps) return { skipped: "no-own" };
     if (!budgetOk(own, 2)) return { skipped: "budget" };
-    const at = now(), gen = rt._userOpsGen || 0;
-    const check = () => { if ((rt._userOpsGen || 0) !== gen) throw Object.assign(new Error("stale"), { code: STALE }); };
+    const at = now(), check = stationGuard(own);
     const ops = guardedStore(rawOps, check);
     const out = { snapshots: 0, usageRows: 0, errors: [], liveOnly: true };
     state.lastBalanceAt = at;
@@ -327,10 +369,14 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
         users.set(id, { ...previous.users.get(id), id, username: user.username, ...runway });
       }
       const fresh = state.usageSyncedMs != null && at - state.usageSyncedMs <= USER_BALANCE.FRESH_MS && at - rt._userOpsDirectory.at <= USER_BALANCE.FRESH_MS;
-      const view = { ...previous, users, balanceAt: rt._userOpsDirectory.at, fresh, pushAllowed: fresh && previous.backfill.core };
-      rt._userOpsView = view;
-      await usersPage(rt, api, ops, { now: at });
-      out.alerts = await alerts(ops, own, at, view);
+      try {
+        const view = await publishView(ops, own, { ...previous, users, balanceAt: rt._userOpsDirectory.at, fresh, pushAllowed: fresh && previous.backfill.core }, at, check);
+        await usersPage(rt, api, ops, { now: at });
+        out.alerts = await alerts(ops, own, at, view, check);
+      } catch (error) {
+        if (error?.code === STALE) return { skipped: "changed" };
+        throw error;
+      }
     }
     rt._userOpsSyncErrors = out.errors;
     return out;
@@ -351,7 +397,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     // 站点被删、换了地址（forgetUserOps 把代数加一）：内存里的快照缓存、用户列表是旧站的，清掉；这一轮从头记住自己的代数
     const gen = rt._userOpsGen || 0;
     if (state.gen !== gen) { lastPoints.clear(); state.runwayInputs.clear(); state.lastUsers = null; state.error = null; state.gen = gen; }
-    alive = () => { if ((rt._userOpsGen || 0) !== gen) throw Object.assign(new Error("stale"), { code: STALE }); };
+    const alive = stationGuard(own);
     const ops = guardedStore(rawOps, alive);
     // STALE 不记成错误，一路抛到最外面结束这一轮
     const note = (out, tag, error) => { if (error?.code === STALE) throw error; out.errors.push(`${tag}:${error?.code || "ERROR"}`); };
@@ -376,10 +422,10 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
         if (progress?.usageSyncedMs == null || progress.usageSyncedMs < at - USER_BALANCE.FRESH_MS) {
           backfillState = { ...backfillState, done: false, core: false, cursor: at };
         }
-        const view = await evaluate(ops, own, at, { backfillState, fresh });
+        const view = await evaluate(ops, own, at, { backfillState, fresh }, alive);
         alive();
         try { await usersPage(rt, api, ops, { now: at }); } catch (error) { note(out, "page", error); }
-        out.alerts = await alerts(ops, own, at, view);
+        out.alerts = await alerts(ops, own, at, view, alive);
         await pruneIfDue(ops, own, at);
       } catch (error) { note(out, "evaluate", error); }
       out.backfill = backfillState;
@@ -405,10 +451,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       const own = ownStationOf(rt), rawOps = opsStore();
       if (!own || !rawOps) return { code: "USER_DATA_UNAVAILABLE", status: 503 };
       if (!budgetOk(own)) return { code: "USER_DATA_BUSY", status: 503 };
-      const at = now(), gen = rt._userOpsGen || 0;
-      const store = guardedStore(rawOps, () => {
-        if ((rt._userOpsGen || 0) !== gen) throw Object.assign(new Error("stale"), { code: STALE });
-      });
+      const at = now(), store = guardedStore(rawOps, stationGuard(own));
       try {
         await readDirectory(own, store, at, at);
         return {};

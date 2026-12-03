@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createUserOps, forgetUserOps } from "./user-ops.js";
-import { bigUsersSummary, localUsersPage, userDetail, usersPage, usersResponse } from "./user-ops-page.js";
+import { localUsersPage, userDetail, usersPage, usersResponse } from "./user-ops-page.js";
+import { currentUserSelection, saveUserSelection } from "./user-ops-selection.js";
 import { churnResponse } from "./user-ops-churn.js";
 import { MemoryUserOpsStore } from "./test-support/user-ops-memory-store.js";
 import { noteOwnRequest, resetOwnRequestBudget } from "../lib/own-request-budget.js";
@@ -551,18 +552,91 @@ test("防刷屏：重启以后接着算——第一次判成快用完的时刻�
   assert.equal(f.sent.length, 1);
 });
 
-test("告警中心那句「现在是 N 个重点用户」的名单：近 7 天补到以后才有，按每天花得多的排；没补到是 ready: false、名单空；没设置自营站点是 unset", async (t) => {
+test("自动重点名单等 7 天数据，按日均消费从高到低排", async (t) => {
   const f = makeSite(t, crowd());
-  assert.deepEqual(bigUsersSummary(f.rt, f.ops, { now: f.clock.now }), { ready: false, big: [] }, "一轮都没跑");
+  const read = () => currentUserSelection(f.rt, f.store, own.id, f.clock.now);
+  const empty = { ready: false, stationId: own.id, mode: "auto", revision: 0, userIds: [], big: [], inactiveSaved: [] };
+  assert.deepEqual(await read(), empty, "一轮都没跑");
   await f.step();
-  assert.deepEqual(bigUsersSummary(f.rt, f.ops, { now: f.clock.now }), { ready: false, big: [] }, "回补才补了 3 天");
+  assert.deepEqual(await read(), empty, "回补才补了 3 天");
   for (let run = 0; run < 2; run += 1) await f.step();
-  const half = bigUsersSummary(f.rt, f.ops, { now: f.clock.now });
+  const half = await read();
   assert.equal(half.ready, true, "补到 7 个整天（第 3 轮 9 天）就能算");
   assert.deepEqual(half.big.slice(0, 2).map((user) => user.username), ["big1", "big2"], "每天花得多的在前（big1 日均 120、big2 72）");
   assert.ok(half.big.length >= 3);
-  const none = { store: { list: () => [], settings: {}, rules: {}, channels: [] } };
-  assert.equal(bigUsersSummary(none, f.ops).unset, true);
+});
+
+test("保存名单同时更新用户视图和本地页面，保留消费缓存及仍在名单里的计时", async (t) => {
+  const f = makeSite(t, crowd());
+  await f.stepsTo(6);
+  const previous = await pageOf(f);
+  const priorHours = f.store.calls.listUsageHours;
+  const priorRequests = f.site.requests.length;
+  for (const id of [1, 2]) await f.store.saveAlertState(own.id, id, { level: 1, notifiedAt: 7, soonSince: 9, lastBalanceUsd: 10 });
+  await f.store.saveProgress(own.id, { alertPushedMs: 11 });
+  const result = await saveUserSelection(f.rt, f.store, own, { mode: "manual", revision: 0, userIds: [2, 31] }, f.clock.now);
+  assert.deepEqual(result.big.map(({ id }) => id), [2, 31]);
+  assert.deepEqual(f.rt._userOpsView.bigIds, [2, 31]);
+  assert.equal(f.rt._userOpsView.users.get(1).big, false);
+  const page = await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now });
+  assert.deepEqual(page.big, { ready: true, mode: "manual", revision: 1, ids: [2, 31], count: 2 });
+  assert.equal(page.summary.weekCost, previous.summary.weekCost);
+  assert.deepEqual(usersResponse(page, new URLSearchParams("big=1&sort=user")).list.rows.map(({ id }) => id), [2, 31]);
+  const states = await f.store.getAlertStates(own.id);
+  assert.deepEqual([states.get(1).soonSince, states.get(2).soonSince, states.get(1).notifiedAt], [null, 9, 7]);
+  assert.equal((await f.store.getProgress(own.id)).alertPushedMs, 11);
+  assert.equal(f.store.calls.listUsageHours, priorHours);
+  assert.equal(f.site.requests.length, priorRequests);
+});
+
+test("运行中的旧告警看到名单变更后，不能推送或写回移出用户的计时；重启后保留自选空名单", async (t) => {
+  const f = makeSite(t, crowd());
+  await f.stepsTo(24.5);
+  const orig = f.store.getAlertStates.bind(f.store);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.mock.method(f.store, "getAlertStates", async (id) => {
+    const states = await orig(id);
+    entered.resolve();
+    await release.promise;
+    return states;
+  });
+  const pending = f.step();
+  await entered.promise;
+  const previousSends = f.sent.length;
+  const selection = await saveUserSelection(f.rt, f.store, own, { mode: "manual", revision: 0, userIds: [] }, f.clock.now);
+  assert.deepEqual(selection.big, []);
+  assert.deepEqual(f.rt._userOpsView.bigIds, []);
+  release.resolve();
+  await pending;
+  assert.equal(f.sent.length, previousSends);
+  assert.equal((await orig(own.id)).get(1).soonSince, null);
+  const restarted = { store: f.rt.store };
+  const ops = createUserOps(restarted, { store: f.store, send: async () => assert.fail("空名单没有提醒对象") });
+  await ops.runOnce({ force: true });
+  assert.equal(ops.getView().bigMode, "manual");
+  assert.deepEqual(ops.getView().bigIds, []);
+  assert.equal((await currentUserSelection(restarted, f.store, own.id, f.clock.now)).revision, 1);
+});
+
+test("历史计算进行中保存自选名单，较晚发布的视图仍使用最新修订号", async (t) => {
+  const f = makeSite(t, crowd());
+  await f.stepsTo(1);
+  const original = f.store.listBalancePoints.bind(f.store);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  t.mock.method(f.store, "listBalancePoints", async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return original(...args);
+  });
+  const pending = f.step();
+  await entered.promise;
+  await saveUserSelection(f.rt, f.store, own, { mode: "manual", revision: 0, userIds: [31] }, f.clock.now);
+  release.resolve();
+  await pending;
+  assert.deepEqual(f.ops.getView().bigIds, [31]);
+  assert.equal(f.ops.getView().bigRevision, 1);
+  assert.equal(f.ops.getView().users.get(1).big, false);
+  assert.equal(f.ops.getView().users.get(31).big, true);
 });
 
 test("预收「比 7 天前」：快照满 7 天才有；7 天前的预收 = 那一刻每个用户最后一次记下的余额加起来（管理员不算）", async (t) => {
@@ -584,6 +658,13 @@ test("删除自营站点（或改地址）时正在跑的那一轮：迟到的�
   f.rt.pool = {};
   f.rt._userOpsStore = f.store;
   await f.step();
+  await saveUserSelection(f.rt, f.store, own, { mode: "manual", revision: 0, userIds: [1] }, f.clock.now);
+  const another = { ...own, id: "own2" };
+  await f.store.saveDirectory(another.id, [{ id: 1, username: "different-user", role: 1, status: 1 }], f.clock.now);
+  f.rt.store.list = () => [another];
+  assert.deepEqual((await currentUserSelection(f.rt, f.store, another.id, f.clock.now)).big, []);
+  assert.equal((await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now })).users[0].big, false);
+  f.rt.store.list = () => [own];
   assert.ok((await f.store.listUsageHours("own1", 0)).length > 0);
   let release;
   f.site.gate = new Promise((resolve) => { release = resolve; });
@@ -595,6 +676,7 @@ test("删除自营站点（或改地址）时正在跑的那一轮：迟到的�
   assert.equal((await f.store.listUsageHours("own1", 0)).length, 0);
   assert.equal((await f.store.listBalancePoints("own1", 0)).size, 0);
   assert.equal(await f.store.getProgress("own1"), null, "进度行没有被写回来（写回来的话回补目标是空的，一路往 1970 年读）");
+  assert.deepEqual(await f.store.getSelection(own.id), { mode: "auto", revision: 0, userIds: [] });
   assert.equal(f.ops.getView(), null);
   f.site.gate = null;
   const next = await f.step();
@@ -631,7 +713,8 @@ test("手动首次同步只读名单，重启仍能看到名单和余额，历�
   assert.equal(f.store.calls.listUsageHours, 0);
   const directory = await f.store.getDirectory(own.id);
   assert.equal(directory.at, f.clock.now);
-  assert.equal(directory.users.length, 14, "只存普通用户的数据");
+  assert.equal(directory.users.length, 15);
+  assert.deepEqual(directory.users.find((user) => user.role >= 10), { id: 99, username: "root", role: 100, status: 1 }, "管理员只存目录身份");
 
   const restarted = { store: f.rt.store };
   const restartedOps = createUserOps(restarted, { store: f.store });

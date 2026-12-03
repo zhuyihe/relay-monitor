@@ -1,8 +1,9 @@
-// 用户运营的存储（第一步：数据和后台）。四张表，都按站点分开，不加外键：
+// 用户运营的存储，按站点分开：
 //   user_balance_points：每个用户的余额快照（站点、用户 id、时刻、美元）。变了才写，没变每天补一条；留 14 天（7 天窗口 + 余量）
 //   user_usage_hours：每个用户按小时的用量（站点、用户名、小时起点、quota、请求数）。每 10 分钟读最近 3 小时、按小时覆盖写；回补 60 天；留 65 天
 //   user_ops_progress：每个站点一行：回补读到哪儿了、快照和用量最近一次读成的时刻、上一条用户提醒推出去的时刻（30 分钟内新触发的合成一条）
 //   user_ops_alert：每个用户提醒到哪一级了、什么时候提醒的、上次的余额、第一次判成快用完的时刻（要持续 30 分钟才推；重启以后接着算）
+//   user_ops_directory / user_ops_key_selection：同步的用户目录 / 运营配置的重点用户名单
 // 内存实现（server/test-support/user-ops-memory-store.js）和这个跑同一组契约用例。
 const PROGRESS_FIELDS = Object.freeze({
   backfillCursorMs: "backfill_cursor_ms", backfillTargetMs: "backfill_target_ms", backfillStartedMs: "backfill_started_ms",
@@ -11,6 +12,8 @@ const PROGRESS_FIELDS = Object.freeze({
 const num = (value) => (value == null ? null : Number(value));
 const progressFromRow = (row) => (row ? Object.fromEntries([["stationId", row.station_id], ...Object.entries(PROGRESS_FIELDS).map(([field, column]) => [field, num(row[column])])]) : null);
 const CHUNK = 2000;
+export const DEFAULT_USER_SELECTION = Object.freeze({ mode: "auto", userIds: Object.freeze([]), revision: 0 });
+const selectionFromRow = (row) => row ? { mode: row.mode, userIds: row.user_ids, revision: Number(row.revision) } : DEFAULT_USER_SELECTION;
 
 export class UserOpsStore {
   constructor(pool) { this.pool = pool; }
@@ -24,6 +27,46 @@ export class UserOpsStore {
     await this.pool.query(
       "INSERT INTO user_ops_directory (station_id, synced_ms, users) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE synced_ms = VALUES(synced_ms), users = VALUES(users)",
       [stationId, at, JSON.stringify(users)]);
+  }
+
+  async getSelection(stationId) {
+    const [[row]] = await this.pool.query("SELECT mode, user_ids, revision FROM user_ops_key_selection WHERE station_id = ?", [stationId]);
+    return selectionFromRow(row);
+  }
+
+  // 插入初始行同时锁定首次保存；校验失败时回滚，空站仍然没有配置行。
+  async saveSelection(stationId, revision, change) {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query(`INSERT INTO user_ops_key_selection (station_id, user_ids, revision) VALUES (?, JSON_ARRAY(), 0)
+        ON DUPLICATE KEY UPDATE station_id = station_id`, [stationId]);
+      const [[row]] = await conn.query("SELECT mode, user_ids, revision FROM user_ops_key_selection WHERE station_id = ? FOR UPDATE", [stationId]);
+      const previous = selectionFromRow(row);
+      const result = previous.revision === revision ? change(previous) : { code: "REVISION_CONFLICT" };
+      if (result.code) {
+        await conn.rollback();
+        return result;
+      }
+      const { mode, userIds, removed, keepTimersFor } = result;
+      const selection = { mode, userIds, revision: revision + 1 };
+      await conn.query("UPDATE user_ops_key_selection SET mode = ?, user_ids = ?, revision = ? WHERE station_id = ?",
+        [mode, JSON.stringify(userIds), selection.revision, stationId]);
+      if (keepTimersFor) {
+        const outside = keepTimersFor.length ? " AND user_id NOT IN (?)" : "";
+        await conn.query(`UPDATE user_ops_alert SET soon_since_ms = NULL WHERE station_id = ? AND soon_since_ms IS NOT NULL${outside}`,
+          outside ? [stationId, keepTimersFor] : [stationId]);
+      } else if (removed.length) {
+        await conn.query("UPDATE user_ops_alert SET soon_since_ms = NULL WHERE station_id = ? AND user_id IN (?) AND soon_since_ms IS NOT NULL", [stationId, removed]);
+      }
+      await conn.commit();
+      return selection;
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
   }
 
   async upsertUsageHours(stationId, rows) {
@@ -124,7 +167,7 @@ export class UserOpsStore {
 
   // 站点彻底删除、或者自营站点换了地址（同一个 id 读另一个站）：全清
   async deleteStation(stationId) {
-    for (const table of ["user_balance_points", "user_usage_hours", "user_ops_progress", "user_ops_alert", "user_ops_directory"]) {
+    for (const table of ["user_balance_points", "user_usage_hours", "user_ops_progress", "user_ops_alert", "user_ops_directory", "user_ops_key_selection"]) {
       await this.pool.query(`DELETE FROM ${table} WHERE station_id = ?`, [stationId]);
     }
   }

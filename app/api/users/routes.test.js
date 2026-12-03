@@ -11,17 +11,19 @@ const hook = registerHooks({ load(url, context, nextLoad) {
     source: "export const withAuth = handler => handler; export const json = (value, status = 200) => Response.json(value, {status});" };
   return nextLoad(url, context);
 } });
-let list, sync, balance, one, big, churn;
+let list, sync, balance, one, big, setBig, churn;
 try {
   ({ GET: list, POST: sync } = await import("./route.js"));
   balance = (await import("./[id]/balance/route.js")).POST;
   one = (await import("./[id]/route.js")).GET;
-  big = (await import("./big/route.js")).GET;
+  ({ GET: big, PUT: setBig } = await import("./big/route.js"));
   churn = (await import("./churn/route.js")).GET;
 } finally { hook.deregister(); }
 
 const own = { id: "own1", name: "我的站点", isOwn: true, type: "newapi", baseUrl: "https://own.test", accessToken: "tok" };
 const request = (path) => new Request(`https://local.test${path}`);
+const bigRequest = (body) => new Request("https://local.test/api/users/big", { method: "PUT", body: JSON.stringify(body) });
+const emptyBig = { ready: false, stationId: own.id, mode: "auto", revision: 0, userIds: [], big: [], inactiveSaved: [] };
 // 有自营站点、有存储、后台一轮都没跑过
 const fresh = () => {
   const rt = { store: { list: () => [own], settings: {}, rules: {}, channels: [] }, pool: {} };
@@ -34,7 +36,7 @@ const none = () => ({ store: { list: () => [], settings: {}, rules: {}, channels
 test("没设置自营站点：四个接口都是 400 OWN_STATION_UNSET（页面走设置引导）", async () => {
   const rt = none();
   rt.userOps = createUserOps(rt, { store: rt._userOpsStore });
-  for (const response of [await list(request("/api/users"), rt), await one(request("/api/users/1"), rt, { id: "1" }), await big(request("/api/users/big"), rt), await churn(request("/api/users/churn"), rt)]) {
+  for (const response of [await list(request("/api/users"), rt), await one(request("/api/users/1"), rt, { id: "1" }), await big(request("/api/users/big"), rt), await setBig(bigRequest({}), rt), await churn(request("/api/users/churn"), rt)]) {
     assert.equal(response.status, 400);
     assert.equal((await response.json()).code, "OWN_STATION_UNSET");
   }
@@ -48,7 +50,7 @@ test("后台还没读到过数：整页是 starting（页面写数据补全中�
   assert.equal(page.users, undefined, "整页不再带全部用户，只有筛出来的一页");
   assert.equal(typeof page.tz, "string");
   assert.equal(page.summary, null);
-  assert.deepEqual(await (await big(request("/api/users/big"), rt)).json(), { ready: false, big: [] });
+  assert.deepEqual(await (await big(request("/api/users/big"), rt)).json(), emptyBig);
   assert.equal((await (await churn(request("/api/users/churn"), rt)).json()).starting, true, "流失页也是 starting");
   const missing = await one(request("/api/users/7"), rt, { id: "7" });
   assert.equal(missing.status, 404);
@@ -105,8 +107,74 @@ test("没有数据库（rt.pool 空）：不报错，整页是 starting，抽屉
   assert.equal((await (await list(request("/api/users"), rt)).json()).starting, true);
   assert.equal((await one(request("/api/users/1"), rt, { id: "1" })).status, 404);
   assert.equal((await (await churn(request("/api/users/churn"), rt)).json()).starting, true);
-  assert.deepEqual(await (await big(request("/api/users/big"), rt)).json(), { ready: false, big: [] });
+  assert.deepEqual(await (await big(request("/api/users/big"), rt)).json(), emptyBig);
   const unset = { store: { list: () => [], settings: {}, rules: {}, channels: [] } };
   assert.equal((await list(request("/api/users"), unset)).status, 400);
   assert.equal((await one(request("/api/users/1"), unset, { id: "1" })).status, 400);
+});
+
+test("自选名单校验站点、目录和修订号，冷启动时按目录显示且可筛选", async (t) => {
+  const rt = fresh();
+  const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail("自选名单只读本地"));
+  const save = (patch) => setBig(bigRequest({ stationId: own.id, mode: "manual", revision: 0, userIds: [1], ...patch }), rt);
+  for (const [patch, status, code] of [
+    [{ stationId: "other" }, 409, "STATION_CHANGED"],
+    [{ revision: -1 }, 400, "INVALID_PARAMS"],
+    [{ userIds: ["1"] }, 400, "INVALID_PARAMS"],
+    [{ mode: "both" }, 400, "INVALID_PARAMS"],
+    [{}, 409, "DIRECTORY_NOT_READY"],
+  ]) {
+    const response = await save(patch);
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).code, code);
+  }
+  const users = [
+    { id: 1, username: "alice", role: 1, status: 1 },
+    { id: 2, username: "bob", role: 1, status: 1 },
+    { id: 3, username: "carol", role: 1, status: 1 },
+    { id: 4, username: "dan", role: 1, status: 1 },
+    { id: 99, username: "admin", role: 10, status: 1 },
+  ];
+  await rt._userOpsStore.saveDirectory(own.id, users, 1);
+  for (const id of [99, 100]) {
+    const invalid = await save({ userIds: [id] });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).error, "包含无效的用户");
+  }
+  const saved = await save({ userIds: [4, 3, 1, 2, 1] });
+  assert.equal(saved.status, 200);
+  const first = await saved.json();
+  assert.deepEqual(first, { ready: true, stationId: own.id, mode: "manual", revision: 1,
+    userIds: [1, 2, 3, 4], big: users.slice(0, 4).map(({ id, username }) => ({ id, username })), inactiveSaved: [] });
+  const conflict = await save({});
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).code, "REVISION_CONFLICT");
+
+  await rt._userOpsStore.saveDirectory(own.id, [
+    { ...users[0], username: "alice-renamed" }, { ...users[1], status: 2 }, { ...users[2], role: 10 },
+  ], 2);
+  const restart = fresh();
+  restart._userOpsStore = rt._userOpsStore;
+  restart.userOps = createUserOps(restart, { store: restart._userOpsStore });
+  const summary = await (await big(request("/api/users/big"), restart)).json();
+  assert.deepEqual(summary.big, [{ id: 1, username: "alice-renamed" }]);
+  assert.deepEqual(summary.inactiveSaved, [
+    { id: 2, username: "bob", reason: "disabled" },
+    { id: 3, username: "carol", reason: "admin" },
+    { id: 4, username: null, reason: "missing" },
+  ]);
+  const page = await (await list(request("/api/users?big=1"), restart)).json();
+  assert.equal(page.basicOnly, true);
+  assert.deepEqual(page.big, { ready: true, mode: "manual", revision: 1, ids: [1], count: 1 });
+  assert.equal(page.list.rows[0].big, true);
+  assert.deepEqual(page.list.rows.map(({ id }) => id), [1]);
+  assert.equal(page.summary.bigWeek, null);
+  assert.equal(page.facts.soonBig, null);
+
+  const kept = await save({ revision: 1, userIds: [1, 4] });
+  assert.equal(kept.status, 200);
+  assert.deepEqual((await kept.json()).userIds, [1, 4]);
+  const auto = await save({ revision: 2, mode: "auto" });
+  assert.deepEqual(await auto.json(), { ...emptyBig, revision: 3 });
+  assert.equal(fetch.mock.callCount(), 0);
 });

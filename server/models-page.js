@@ -79,17 +79,17 @@ async function read(rt, own, now, tz, rate, refresh) {
     perf: perf.status === "fulfilled" ? new Map(perf.value.models.map((item) => [item.model, item.successRate])) : null, userIds: userIdsOf(rt),
   });
   // 高峰余量（模型供需第 1 步）：只读库里已有的计数和上面读到的数；读不到（没有数据库、读库出错）是 null，老字段照常
-  const headroom = await readHeadroom(rt, { own, now, tz, modelRows: rows.value, channels: channels.value, rules: rules.status === "fulfilled" ? rules.value.rules : [], upstreams,
+  const projectHeadroom = await readHeadroom(rt, { own, now, tz, modelRows: rows.value, channels: channels.value, rules: rules.status === "fulfilled" ? rules.value.rules : [], upstreams,
     weekUsd: new Map(view.rows.map((row) => [row.name, row.week])), small: view.small, outModels: view.outModels });
   // 页面不用的判断中间量（flags、lost）不放进响应：一百个模型能少 1/4 的字节
-  const payload = { asOf: now, tz, rate, critDays: etaWindowDays(rt.store.rules), rows: view.rows.map(({ flags, lost, ...row }) => row), summary: view.summary, flowReadable: view.flowReadable, perfReadable: view.perfReadable, perfEmpty: view.perfEmpty, headroom: headroom?.page ?? null };
+  const payload = { asOf: now, tz, rate, critDays: etaWindowDays(rt.store.rules), rows: view.rows.map(({ flags, lost, ...row }) => row), summary: view.summary, flowReadable: view.flowReadable, perfReadable: view.perfReadable, perfEmpty: view.perfEmpty };
   // 成功率被额度、断路拦下（不是读失败）：这一页先给，但不缓存，额度回来再开就读
   const blocked = perf.status === "rejected" && perf.reason?.code === "BUSY" || flow.status === "rejected" && flow.reason?.code === "BUSY";
-  return { payload, headroom, details: view.details, upstreams, rules: rules.status === "fulfilled" ? rules.value.rules : [], modelRows: rows.value, grid: view.grid, at: now, blocked };
+  return { payload, projectHeadroom, details: view.details, upstreams, rules: rules.status === "fulfilled" ? rules.value.rules : [], modelRows: rows.value, grid: view.grid, at: now, blocked };
 }
 
 // 整页（带抽屉要的）：10 分钟内不重读；同一时间来几个请求只读一次；读失败的 2 分钟内不重读（直接给同一个错），被额度、断路拦下的不记
-async function context(rt, { now = Date.now(), refresh = false } = {}) {
+async function modelsData(rt, { now = Date.now(), refresh = false } = {}) {
   const own = ownOf(rt);
   if (!own) return { unset: true };
   const tz = businessTimeZone();
@@ -111,6 +111,16 @@ async function context(rt, { now = Date.now(), refresh = false } = {}) {
     if (rt._modelsPage?.promise === promise) rt._modelsPage = error?.code === "BUSY" ? null : { key, error, at: now };
     throw error;
   }
+}
+
+async function context(rt, options) {
+  const data = await modelsData(rt, options);
+  if (data.unset) return data;
+  let headroom;
+  try { headroom = await data.projectHeadroom?.(options?.now ?? Date.now()); } catch (error) {
+    console.debug("models-headroom", error?.code || "user-directory");
+  }
+  return { ...data, headroom, payload: { ...data.payload, headroom: headroom?.page ?? null } };
 }
 
 export async function modelsPage(rt, options) {

@@ -227,7 +227,7 @@ export default function NotificationsPage() {
   });
   const [channelsFor, setChannelsFor] = useState<Record<string, string[]>>({});
   // 重点用户名单（/api/users/big，后台算好的）：「用户」一组的第一行字要写现在是哪几位；没设置自营站点或读不到就不放这一组
-  const [bigUsers, setBigUsers] = useState<{ ready: boolean; big: { id: number; username: string }[] } | null>(null);
+  const [bigUsers, setBigUsers] = useState<{ ready: boolean; mode?: "auto" | "manual"; big: { id: number; username: string }[] } | null>(null);
 
   // 日报的预览、立即发送
   const [previewing, setPreviewing] = useState(false);
@@ -287,11 +287,26 @@ export default function NotificationsPage() {
     }
   }, []);
 
+  const loadBigUsers = useCallback(() => {
+    api("/api/users/big").then(setBigUsers).catch(() => setBigUsers(null));
+  }, []);
+
   useEffect(() => {
     loadNotif();
     loadMeta();
-    api("/api/users/big").then(setBigUsers).catch(() => setBigUsers(null));
-  }, [loadNotif, loadMeta]);
+    loadBigUsers();
+  }, [loadNotif, loadMeta, loadBigUsers]);
+
+  // 从用户运营页改完重点名单切回来时，告警中心同步刷新名单。
+  useEffect(() => {
+    const onVisible = () => { if (document.visibilityState === "visible") loadBigUsers(); };
+    window.addEventListener("focus", loadBigUsers);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", loadBigUsers);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [loadBigUsers]);
 
   // 重新拉取渠道数据：同步渠道绑定（删除渠道时服务端会清理其中的死 id），但不动阈值输入
   const reloadChannels = async () => {
@@ -885,19 +900,24 @@ export default function NotificationsPage() {
                       <h3>{COPY.users.group}</h3>
                       <p>
                         {bigUsers.ready ? (
-                          <>
-                            {COPY.users.bigLead(bigUsers.big.length)}
-                            {bigUsers.big.map((user, index) => (
-                              <span key={user.id}>
-                                {index ? "、" : ""}
-                                <Link className="jy-link" href={`/users?user=${user.id}`}>{user.username}</Link>
-                              </span>
-                            ))}
-                            {COPY.users.bigTail}
-                          </>
+                          bigUsers.mode === "manual" && bigUsers.big.length === 0 ? (
+                            COPY.users.bigManualEmpty
+                          ) : (
+                            <>
+                              {bigUsers.mode === "manual" ? COPY.users.bigManualLead(bigUsers.big.length) : COPY.users.bigLead(bigUsers.big.length)}
+                              {bigUsers.big.map((user, index) => (
+                                <span key={user.id}>
+                                  {index ? "、" : ""}
+                                  <Link className="jy-link" href={`/users?user=${user.id}`}>{user.username}</Link>
+                                </span>
+                              ))}
+                              {bigUsers.mode === "manual" ? COPY.users.bigManualTail : COPY.users.bigTail}
+                            </>
+                          )
                         ) : (
                           COPY.users.bigFilling
-                        )}
+                        )}{" "}
+                        <Link className="jy-link" href="/users?tab=users&manageBig=1">{COPY.users.manageBig}</Link>
                       </p>
                       <p>{COPY.users.onlyBig}</p>
                     </td>
