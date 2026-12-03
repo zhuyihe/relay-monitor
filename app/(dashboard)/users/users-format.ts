@@ -168,7 +168,7 @@ export function overviewKpis(page: UsersPage): Kpi[] {
 // ---- 地址栏 ----
 export const parseTab = (raw: string | null): UsersTab => (raw === "users" || raw === "groups" || raw === "churn" ? raw : "overview");
 export const parseOnly = (raw: string | null): Only => ((ONLY_VALUES as readonly string[]).includes(raw ?? "") ? (raw as Only) : "all");
-export const parseScope = (raw: string | null): Scope => (raw === "all" ? "all" : "active30");
+export const parseScope = (raw: string | null, big = false): Scope => (raw === "all" ? "all" : raw === "active30" ? "active30" : big ? "all" : "active30");
 export const SORT_KEYS: readonly SortKey[] = ["user", "week", "today", "balance", "days", "last"];
 export const parseSort = (raw: string | null, dir: string | null): { key: SortKey; dir: "asc" | "desc" } =>
   ((SORT_KEYS as readonly string[]).includes(raw ?? "") ? { key: raw as SortKey, dir: dir === "asc" ? "asc" : dir === "desc" ? "desc" : ["balance", "days", "user"].includes(raw!) ? "asc" : "desc" } : { key: "balance", dir: "asc" });
@@ -180,6 +180,7 @@ export type ListQuery = { scope: Scope; big: boolean; only: Only; groups: string
 export function listQueryString(query: ListQuery): string {
   const params = new URLSearchParams();
   if (query.scope === "all") params.set("scope", "all");
+  else if (query.big) params.set("scope", "active30");
   if (query.big) params.set("big", "1");
   if (query.only !== "all") params.set("only", query.only);
   if (query.groups.length) params.set("group", query.groups.join(","));

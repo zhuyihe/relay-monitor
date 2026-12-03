@@ -287,8 +287,16 @@ export default function NotificationsPage() {
     }
   }, []);
 
+  const bigUsersSeqRef = useRef(0);
   const loadBigUsers = useCallback(() => {
-    api("/api/users/big").then(setBigUsers).catch(() => setBigUsers(null));
+    const seq = ++bigUsersSeqRef.current;
+    api("/api/users/big")
+      .then((res) => { if (seq === bigUsersSeqRef.current) setBigUsers(res); })
+      .catch((e: any) => {
+        if (seq !== bigUsersSeqRef.current) return;
+        // 仅在确实未设置自营站点时隐藏「用户」提醒组，瞬时网络波动保留已有显示。
+        if (e?.code === "OWN_STATION_UNSET" || e?.status === 400) setBigUsers(null);
+      });
   }, []);
 
   useEffect(() => {
@@ -300,12 +308,8 @@ export default function NotificationsPage() {
   // 从用户运营页改完重点名单切回来时，告警中心同步刷新名单。
   useEffect(() => {
     const onVisible = () => { if (document.visibilityState === "visible") loadBigUsers(); };
-    window.addEventListener("focus", loadBigUsers);
     document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      window.removeEventListener("focus", loadBigUsers);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
+    return () => { document.removeEventListener("visibilitychange", onVisible); };
   }, [loadBigUsers]);
 
   // 重新拉取渠道数据：同步渠道绑定（删除渠道时服务端会清理其中的死 id），但不动阈值输入
@@ -900,8 +904,8 @@ export default function NotificationsPage() {
                       <h3>{COPY.users.group}</h3>
                       <p>
                         {bigUsers.ready ? (
-                          bigUsers.mode === "manual" && bigUsers.big.length === 0 ? (
-                            COPY.users.bigManualEmpty
+                          bigUsers.big.length === 0 ? (
+                            bigUsers.mode === "manual" ? COPY.users.bigManualEmpty : COPY.users.bigAutoEmpty
                           ) : (
                             <>
                               {bigUsers.mode === "manual" ? COPY.users.bigManualLead(bigUsers.big.length) : COPY.users.bigLead(bigUsers.big.length)}

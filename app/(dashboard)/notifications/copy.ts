@@ -58,6 +58,7 @@ export const COPY = Object.freeze({
     group: "用户",
     bigLead: (n: number) => `合起来占全站消费八成的用户算重点用户（至少 3 个），现在是 ${n} 个：`,
     bigTail: "。当前按近 7 天的消费自动选出。",
+    bigAutoEmpty: "近 7 天还没有产生消费的用户，当前没有重点用户。",
     bigManualLead: (n: number) => `当前使用自选重点用户名单，共 ${n} 个：`,
     bigManualTail: "。",
     bigManualEmpty: "当前自选名单为空，下面两条提醒暂不推送。",

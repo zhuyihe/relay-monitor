@@ -6,6 +6,18 @@ import { UserOpsStore } from "./user-ops-store.js";
 
 defineUserOpsStoreContract({ name: "memory", create: () => new MemoryUserOpsStore() });
 
+test("MySQL 目录和名单兼容字符串 JSON，损坏的 JSON 会报错", async () => {
+  const directory = { synced_ms: "123", users: '[{"id":1,"username":"u"}]' };
+  const selection = { mode: "manual", user_ids: "[1,2]", revision: "3" };
+  const store = new UserOpsStore({ query: async (sql) => [[sql.includes("user_ops_directory") ? directory : selection]] });
+  assert.deepEqual(await store.getDirectory("own"), { stationId: "own", at: 123, users: [{ id: 1, username: "u" }] });
+  assert.deepEqual(await store.getSelection("own"), { mode: "manual", userIds: [1, 2], revision: 3 });
+  directory.users = "[{";
+  selection.user_ids = "[1,";
+  await assert.rejects(() => store.getDirectory("own"), SyntaxError);
+  await assert.rejects(() => store.getSelection("own"), SyntaxError);
+});
+
 test("MySQL 名单和提醒计时同一事务，写入出错会回滚", async () => {
   const calls = [];
   let fail = false;
@@ -13,7 +25,7 @@ test("MySQL 名单和提醒计时同一事务，写入出错会回滚", async ()
     beginTransaction: async () => { calls.push("begin"); },
     async query(sql, values) {
       calls.push([sql, values]);
-      if (sql.includes("FOR UPDATE")) return [[{ mode: "manual", user_ids: [1, 2], revision: 1 }]];
+      if (sql.includes("FOR UPDATE")) return [[{ mode: "manual", user_ids: "[1,2]", revision: 1 }]];
       if (fail && sql.startsWith("UPDATE user_ops_alert")) throw new Error("alert update failed");
       return [{}];
     },

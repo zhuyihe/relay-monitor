@@ -48,13 +48,17 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [searchError, setSearchError] = useState(false);
   const [filterTab, setFilterTab] = useState<FilterTab>("all");
   const [searchInput, setSearchInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
 
   // 记住已读过的用户基础信息，切到「已选」时即使对方在后面的分页里也能展示名字。
   const knownRef = useRef<Map<number, KnownUser>>(new Map());
+  const sessionSeqRef = useRef(0);
   const listSeqRef = useRef(0);
+  const stationIdRef = useRef<string | null>(null);
+  const loadingListRef = useRef(false);
 
   const rememberUsers = useCallback((list: KnownUser[]) => {
     for (const item of list) {
@@ -64,14 +68,25 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
   }, []);
 
   const fetchCandidates = useCallback(async (q: string, targetPage: number, append: boolean) => {
+    if (append && loadingListRef.current) return;
+    const session = sessionSeqRef.current;
     const seq = ++listSeqRef.current;
     if (append) setLoadingMore(true);
-    else setLoadingList(true);
+    else {
+      loadingListRef.current = true;
+      setLoadingList(true);
+      setSearchError(false);
+    }
     try {
       const params = new URLSearchParams({ scope: "all", sort: "week", dir: "desc", page: String(targetPage) });
       if (q.trim()) params.set("q", q.trim());
       const res = (await api(`/api/users?${params.toString()}`)) as UsersPage;
-      if (seq !== listSeqRef.current) return;
+      if (session !== sessionSeqRef.current || seq !== listSeqRef.current) return;
+      if (stationIdRef.current && res.ownStationId && res.ownStationId !== stationIdRef.current) {
+        message.warning(COPY.bigManage.stationChanged);
+        setSearchError(true);
+        return;
+      }
       const fetched = res.list?.rows || [];
       rememberUsers(fetched.map((row) => ({
         id: row.id,
@@ -84,30 +99,50 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
       setWeekReady(!!res.ready?.week);
       setPageNo(res.list?.page || targetPage);
       setPages(res.list?.pages || 1);
+      setSearchError(false);
       setRows((prev) => {
         if (!append) return fetched;
         const seen = new Set(prev.map((item) => item.id));
         return [...prev, ...fetched.filter((item) => !seen.has(item.id))];
       });
     } catch {
-      if (seq === listSeqRef.current && !append) setLoadFailed(true);
+      if (session === sessionSeqRef.current && seq === listSeqRef.current) {
+        if (!append) setSearchError(true);
+        else message.error(COPY.bigManage.searchFailed);
+      }
     } finally {
-      if (seq === listSeqRef.current) {
+      if (session === sessionSeqRef.current && seq === listSeqRef.current) {
+        loadingListRef.current = false;
         setLoadingList(false);
         setLoadingMore(false);
       }
     }
-  }, [rememberUsers]);
+  }, [rememberUsers, message]);
 
   const loadInitial = useCallback(async () => {
     if (!open) return;
+    const session = ++sessionSeqRef.current;
+    listSeqRef.current += 1;
+    loadingListRef.current = false;
+    knownRef.current.clear();
+    stationIdRef.current = null;
     setLoading(true);
+    setLoadingList(false);
+    setLoadingMore(false);
     setLoadFailed(false);
+    setSearchError(false);
     try {
       const [bigRes, listRes] = await Promise.all([
         api("/api/users/big") as Promise<BigUsersResponse>,
         api("/api/users?scope=all&sort=week&dir=desc&page=1") as Promise<UsersPage>,
       ]);
+      if (session !== sessionSeqRef.current) return;
+      if (listRes.ownStationId && listRes.ownStationId !== bigRes.stationId) {
+        setLoadFailed(true);
+        message.warning(COPY.bigManage.stationChanged);
+        return;
+      }
+      stationIdRef.current = bigRes.stationId;
       setBigInfo(bigRes);
       const initial = bigRes.mode === "manual"
         ? new Set(bigRes.userIds)
@@ -136,14 +171,17 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
       setPageNo(listRes.list?.page || 1);
       setPages(listRes.list?.pages || 1);
     } catch {
-      setLoadFailed(true);
+      if (session === sessionSeqRef.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (session === sessionSeqRef.current) setLoading(false);
     }
-  }, [open, rememberUsers]);
+  }, [open, rememberUsers, message]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      sessionSeqRef.current += 1;
+      return;
+    }
     setFilterTab("all");
     setSearchInput("");
     setSearchQuery("");
@@ -151,14 +189,14 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
   }, [open, loadInitial]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || filterTab !== "all") return;
     if (searchInput === searchQuery) return;
     const timer = setTimeout(() => {
       setSearchQuery(searchInput);
       fetchCandidates(searchInput, 1, false);
     }, SEARCH_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [open, searchInput, searchQuery, fetchCandidates]);
+  }, [open, filterTab, searchInput, searchQuery, fetchCandidates]);
 
   const inactiveMap = useMemo(() => {
     const map = new Map<number, InactiveSavedBigUser>();
@@ -204,8 +242,16 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
       const payload = mode === "manual"
         ? { stationId: bigInfo.stationId, revision: bigInfo.revision, mode, userIds: userIds ?? [] }
         : { stationId: bigInfo.stationId, revision: bigInfo.revision, mode };
-      await api("/api/users/big", { method: "PUT", body: payload });
-      message.success(mode === "manual" ? COPY.bigManage.savedManual(userIds?.length ?? 0) : COPY.bigManage.savedAuto);
+      const saved = (await api("/api/users/big", { method: "PUT", body: payload })) as BigUsersResponse;
+      if (mode === "auto") {
+        message.success(COPY.bigManage.savedAuto);
+      } else if (saved.big.length > 0) {
+        message.success(COPY.bigManage.savedManual(saved.big.length));
+      } else if ((saved.inactiveSaved?.length ?? 0) > 0) {
+        message.success(COPY.bigManage.savedManualNoActive(saved.inactiveSaved!.length));
+      } else {
+        message.success(COPY.bigManage.savedManualEmpty);
+      }
       onSaved();
       onClose();
     } catch (e: any) {
@@ -230,6 +276,7 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
     return submitSelection("manual", ids);
   };
 
+  const activeSelectedCount = Math.max(0, selectedIds.size - remainingInactive.length);
   const visibleRows: KnownUser[] = filterTab === "selected" ? selectedRows : rows;
 
   return (
@@ -249,7 +296,11 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
       footer={
         <div className="jy-users-manage-foot">
           <div className="jy-users-manage-foot-left">
-            <span className="jy-caption">{COPY.bigManage.selectedCount(selectedIds.size)}</span>
+            <span className="jy-caption">
+              {remainingInactive.length > 0
+                ? COPY.bigManage.selectedCountWithInactive(activeSelectedCount, remainingInactive.length)
+                : COPY.bigManage.selectedCount(activeSelectedCount)}
+            </span>
             {bigInfo?.mode === "manual" && (
               <Popconfirm
                 title={COPY.bigManage.restoreAutoTitle}
@@ -322,20 +373,33 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
               size="sm"
               label={COPY.bigManage.title}
               value={filterTab}
-              onChange={setFilterTab}
+              onChange={(nextTab) => {
+                setFilterTab(nextTab);
+                if (nextTab === "all" && searchInput !== searchQuery) {
+                  setSearchQuery(searchInput);
+                  fetchCandidates(searchInput, 1, false);
+                }
+              }}
               options={[
                 { value: "all", label: COPY.bigManage.filterAll },
-                { value: "selected", label: COPY.bigManage.filterSelected, count: Math.max(0, selectedIds.size - remainingInactive.length) },
+                { value: "selected", label: COPY.bigManage.filterSelected, count: activeSelectedCount },
               ]}
             />
           </div>
 
-          {selectedIds.size === 0 && (
+          {activeSelectedCount === 0 && (
             <p className="jy-users-manage-desc">{COPY.bigManage.emptySelected}</p>
           )}
 
-          {loadingList ? (
+          {filterTab === "all" && loadingList ? (
             <div style={{ padding: 32, textAlign: "center" }}><Spin /></div>
+          ) : filterTab === "all" && searchError ? (
+            <div className="jy-state jy-state--center" style={{ padding: 24 }}>
+              <p className="jy-caption">{COPY.bigManage.searchFailed}</p>
+              <div className="actions">
+                <Button size="small" onClick={() => fetchCandidates(searchInput, 1, false)}>{COPY.bigManage.retry}</Button>
+              </div>
+            </div>
           ) : visibleRows.length === 0 ? (
             <p className="jy-users-empty jy-muted">
               {searchInput.trim() ? COPY.bigManage.emptySearch : filterTab === "selected" ? COPY.bigManage.emptySelected : COPY.bigManage.emptyDirectory}
@@ -371,9 +435,9 @@ export function BigUsersDrawer({ open, rate, onClose, onSaved }: Props) {
             </ul>
           )}
 
-          {filterTab === "all" && pageNo < pages && (
+          {filterTab === "all" && pageNo < pages && !searchError && (
             <div className="jy-users-manage-more">
-              <Button size="small" loading={loadingMore} onClick={() => fetchCandidates(searchQuery, pageNo + 1, true)}>
+              <Button size="small" loading={loadingMore} disabled={loadingList || loadingMore} onClick={() => fetchCandidates(searchQuery, pageNo + 1, true)}>
                 {COPY.bigManage.loadMore}
               </Button>
             </div>

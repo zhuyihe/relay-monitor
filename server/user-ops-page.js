@@ -45,7 +45,7 @@ export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) 
   const cache = rt._userOpsPageCache;
   let last = cache?.payload;
   if (last?.ownStationId === own.id && dayKeyInTz(now, last.tz) === last.today) {
-    if ((last.big?.revision ?? 0) !== selection.revision || cache.directoryAt !== rt._userOpsDirectory?.at) {
+    if ((last.big?.revision ?? 0) !== selection.revision || cache.directoryAt !== directory?.at) {
       last = await usersPage(rt, ops, store, { now });
     }
     return { ...last, rate, paused, syncErrors: rt._userOpsSyncErrors || [], balanceSyncedMs: last.balanceSyncedMs ?? last.syncedMs, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, fresh: last.fresh && now - last.syncedMs <= USER_BALANCE.FRESH_MS };
@@ -66,7 +66,7 @@ export function usersResponse(page, params) {
   const { users, ...rest } = page;
   const big = (!page.basicOnly || page.big?.mode === "manual") && params.get("big") === "1";
   const query = {
-    scope: page.basicOnly ? "all" : params.get("scope") ?? (big ? "all" : null),
+    scope: page.basicOnly ? "all" : params.get("scope") || (big ? "all" : null),
     big,
     only: page.basicOnly ? null : params.get("only"), q: params.get("q"),
     groups: params.getAll("group").flatMap((value) => value.split(",")).map((value) => value.trim()),

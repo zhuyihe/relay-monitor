@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createUserOps, forgetUserOps } from "./user-ops.js";
 import { localUsersPage, userDetail, usersPage, usersResponse } from "./user-ops-page.js";
-import { currentUserSelection, saveUserSelection } from "./user-ops-selection.js";
+import { currentUserSelection, saveUserSelection, userDirectoryOf } from "./user-ops-selection.js";
 import { churnResponse } from "./user-ops-churn.js";
 import { MemoryUserOpsStore } from "./test-support/user-ops-memory-store.js";
 import { noteOwnRequest, resetOwnRequestBudget } from "../lib/own-request-budget.js";
@@ -581,7 +581,10 @@ test("保存名单同时更新用户视图和本地页面，保留消费缓存�
   const page = await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now });
   assert.deepEqual(page.big, { ready: true, mode: "manual", revision: 1, ids: [2, 31], count: 2 });
   assert.equal(page.summary.weekCost, previous.summary.weekCost);
-  assert.deepEqual(usersResponse(page, new URLSearchParams("big=1&sort=user")).list.rows.map(({ id }) => id), [2, 31]);
+  for (const scope of ["", "&scope=", "&scope=all"]) {
+    assert.deepEqual(usersResponse(page, new URLSearchParams(`big=1&sort=user${scope}`)).list.rows.map(({ id }) => id), [2, 31]);
+  }
+  assert.deepEqual(usersResponse(page, new URLSearchParams("big=1&scope=active30")).list.rows.map(({ id }) => id), [2]);
   const states = await f.store.getAlertStates(own.id);
   assert.deepEqual([states.get(1).soonSince, states.get(2).soonSince, states.get(1).notifiedAt], [null, 9, 7]);
   assert.equal((await f.store.getProgress(own.id)).alertPushedMs, 11);
@@ -592,24 +595,31 @@ test("保存名单同时更新用户视图和本地页面，保留消费缓存�
 test("运行中的旧告警看到名单变更后，不能推送或写回移出用户的计时；重启后保留自选空名单", async (t) => {
   const f = makeSite(t, crowd());
   await f.stepsTo(24.5);
-  const orig = f.store.getAlertStates.bind(f.store);
+  const readAlerts = t.mock.method(f.store, "getAlertStates");
+  const readSelection = f.store.getSelection.bind(f.store);
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  t.mock.method(f.store, "getAlertStates", async (id) => {
-    const states = await orig(id);
-    entered.resolve();
-    await release.promise;
-    return states;
+  let held = false;
+  t.mock.method(f.store, "getSelection", async (id) => {
+    // 视图发布后，页面回填先读名单，此时本轮告警尚未进入写入队列。
+    if (!held && f.rt._userOpsView?.at === f.clock.now) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return readSelection(id);
   });
+  await f.store.saveAlertState(own.id, 1, { level: 0, soonSince: f.clock.now - 31 * MIN, lastBalanceUsd: 100 });
   const pending = f.step();
   await entered.promise;
   const previousSends = f.sent.length;
-  const selection = await saveUserSelection(f.rt, f.store, own, { mode: "manual", revision: 0, userIds: [] }, f.clock.now);
+  const selection = await saveUserSelection(f.rt, f.store, own, { mode: "manual", revision: 0, userIds: [] }, f.clock.now)
+    .finally(release.resolve);
   assert.deepEqual(selection.big, []);
   assert.deepEqual(f.rt._userOpsView.bigIds, []);
-  release.resolve();
   await pending;
   assert.equal(f.sent.length, previousSends);
-  assert.equal((await orig(own.id)).get(1).soonSince, null);
+  assert.equal(readAlerts.mock.callCount(), 0, "旧视图在读取提醒状态前就被跳过");
+  assert.equal((await f.store.getAlertStates(own.id)).get(1).soonSince, null);
   const restarted = { store: f.rt.store };
   const ops = createUserOps(restarted, { store: f.store, send: async () => assert.fail("空名单没有提醒对象") });
   await ops.runOnce({ force: true });
@@ -718,10 +728,13 @@ test("手动首次同步只读名单，重启仍能看到名单和余额，历�
 
   const restarted = { store: f.rt.store };
   const restartedOps = createUserOps(restarted, { store: f.store });
+  const readDirectory = t.mock.method(f.store, "getDirectory");
   const basic = await localUsersPage(restarted, restartedOps, f.store, { now: f.clock.now });
   assert.equal(basic.basicOnly, true);
   assert.equal(basic.users.find((row) => row.username === "big1").balanceUsd, 280);
   assert.equal(usersResponse(basic, new URLSearchParams()).list.total, 14);
+  await localUsersPage(restarted, restartedOps, f.store, { now: f.clock.now });
+  assert.equal(readDirectory.mock.callCount(), 1, "连续读取冷启动页面只查一次目录");
   assert.equal(f.store.calls.listUsageHours, 0, "冷首屏不读小时表");
   assert.deepEqual(f.site.requests, ["/api/user/"]);
 
@@ -733,6 +746,25 @@ test("手动首次同步只读名单，重启仍能看到名单和余额，历�
   assert.deepEqual(f.site.requests.slice(after), ["/api/user/", "/api/data/users?day"]);
   f.clock.now += 5 * MIN;
   assert.equal((await f.ops.runOnce()).backfill.steps, 3);
+});
+
+test("目录读库期间优先使用采集到的新目录，站点清理后不回填旧目录", async () => {
+  const old = { stationId: own.id, at: START, users: [] };
+  const latest = { ...old, at: START + MIN };
+  const read = Promise.withResolvers();
+  const store = { getDirectory: () => read.promise, deleteStation: async () => {} };
+  const rt = { store: { list: () => [own] }, _userOpsStore: store };
+  const reading = userDirectoryOf(rt, store, own.id);
+  rt._userOpsDirectory = latest;
+  read.resolve(old);
+  assert.equal(await reading, latest);
+  assert.equal(rt._userOpsDirectory, latest);
+
+  rt._userOpsDirectory = null;
+  const readingBeforeForget = userDirectoryOf(rt, store, own.id);
+  await forgetUserOps(rt, own.id);
+  await readingBeforeForget;
+  assert.equal(rt._userOpsDirectory, null);
 });
 
 test("余额按刷新间隔自动更新，绕过旧名单缓存，首页和客户详情读到同一份新余额", async (t) => {

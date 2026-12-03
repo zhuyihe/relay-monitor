@@ -242,11 +242,11 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   // 上一条推出去不满 30 分钟新触发的快用完攒着合成一条、余额用完插队时带上攒着的。
   // 状态先写再推，一条都没送到就退回原状态（第一次判成快用完的时刻留着），下一轮再试；第一次判成快用完的时刻、上一条推出去的时刻都存在库里，重启以后接着算
   async function alerts(ops, own, at, view, check) {
-    const prevStates = await ops.getAlertStates(own.id);
     const attempt = await queueUserOpsWrite(rt, async () => {
       const selection = await userSelectionOf(rt, ops, own.id);
       check();
       if (rt._userOpsView !== view || selection.revision !== view.bigRevision) return { pushed: 0 };
+      const prevStates = await ops.getAlertStates(own.id);
       const resolved = resolveUserSelection(own.id, selection, rt._userOpsDirectory, view, at);
       return startAlerts(ops, own, at, view, resolved.big, prevStates, check);
     });

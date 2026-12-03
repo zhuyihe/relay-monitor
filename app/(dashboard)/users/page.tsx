@@ -44,8 +44,9 @@ export default function UsersPageRoute() {
   const [params, setParams] = useUrlParams();
   const tab = parseTab(params.get("tab"));
   const sort = parseSort(params.get("sort"), params.get("dir"));
+  const bigParam = params.get("big") === "1";
   const urlQuery: Omit<ListQuery, "q"> = {
-    scope: parseScope(params.get("scope")), big: params.get("big") === "1", only: parseOnly(params.get("only")), groups: parseGroups(params.get("group")),
+    scope: parseScope(params.get("scope"), bigParam), big: bigParam, only: parseOnly(params.get("only")), groups: parseGroups(params.get("group")),
     sort: sort.key, dir: sort.dir, page: parsePageNo(params.get("page")),
   };
   // 搜索的字不进地址栏（打一个字改一次地址太吵），只跟着这一屏走
@@ -172,7 +173,7 @@ export default function UsersPageRoute() {
   // 换页签：两个表的筛选各是各的，地址栏里的筛选、页码、排法、搜索的字都清掉
   const setTab = (next: TabKey) => {
     setQ(""); setGroupSearch("");
-    setParams({ tab: next === "overview" ? null : next, scope: null, big: null, only: null, group: null, sort: null, dir: null, page: null, channelGroup: null, groupsActive: null, groupsSort: null, groupsDir: null, groupsPage: null, user: null });
+    setParams({ tab: next === "overview" ? null : next, scope: null, big: null, only: null, group: null, sort: null, dir: null, page: null, channelGroup: null, groupsActive: null, groupsSort: null, groupsDir: null, groupsPage: null, user: null, manageBig: null });
   };
   const onChurnQuery = (patch: Partial<ChurnQuery>) => {
     if ("q" in patch) setQ(patch.q || "");
@@ -183,12 +184,12 @@ export default function UsersPageRoute() {
   const onQuery = (patch: Partial<ListQuery>) => {
     if ("q" in patch) setQ(patch.q || "");
     const next = { ...urlQuery, ...patch };
-    if (patch.big === true && !("scope" in patch) && urlQuery.scope === "active30" && page?.big?.mode === "manual") {
-      next.scope = "all";
-    }
+    if (patch.big === true && !("scope" in patch)) next.scope = "all";
+    else if (patch.big === false && !("scope" in patch) && !params.get("scope")) next.scope = "active30";
     const defaultSort = next.sort === "balance" && next.dir === "asc";
+    const scopeParam = next.big ? (next.scope === "active30" ? "active30" : null) : (next.scope === "all" ? "all" : null);
     setParams({
-      scope: next.scope === "active30" ? null : next.scope,
+      scope: scopeParam,
       big: next.big ? "1" : null,
       only: next.only === "all" ? null : next.only,
       group: next.groups.length ? next.groups.join(",") : null,
@@ -207,7 +208,7 @@ export default function UsersPageRoute() {
     if (groupsOn) void loadGroups();
   }, [load, churnOn, loadChurn, groupsOn, loadGroups]);
   // 抽屉在打开前就要有 page：没有数据时不会走到这里
-  const drawer = page && tab !== "groups" ? <UserDrawer id={userId} page={page} onClose={closeUser} onBigChanged={onBigSaved} /> : null;
+  const drawer = page && tab !== "groups" ? <UserDrawer id={userId} page={page} onClose={closeUser} onBigChanged={onBigSaved} onManageBig={openManageBig} /> : null;
 
   // 补数据那一行：补数据没完写进度，补完了余额还没记满 24 小时写余额那一句；两件事都好了自己消失
   const progress = tab !== "groups" && page && !page.starting && !page.basicOnly && !page.paused ? backfillLine(page, tab === "overview") || balanceWarmLine(page) : null;

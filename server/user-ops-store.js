@@ -10,17 +10,18 @@ const PROGRESS_FIELDS = Object.freeze({
   usageSyncedMs: "usage_synced_ms", balanceSyncedMs: "balance_synced_ms", alertPushedMs: "alert_pushed_ms",
 });
 const num = (value) => (value == null ? null : Number(value));
+const parseJsonColumn = (value) => typeof value === "string" ? JSON.parse(value) : value;
 const progressFromRow = (row) => (row ? Object.fromEntries([["stationId", row.station_id], ...Object.entries(PROGRESS_FIELDS).map(([field, column]) => [field, num(row[column])])]) : null);
 const CHUNK = 2000;
 export const DEFAULT_USER_SELECTION = Object.freeze({ mode: "auto", userIds: Object.freeze([]), revision: 0 });
-const selectionFromRow = (row) => row ? { mode: row.mode, userIds: row.user_ids, revision: Number(row.revision) } : DEFAULT_USER_SELECTION;
+const selectionFromRow = (row) => row ? { mode: row.mode, userIds: parseJsonColumn(row.user_ids), revision: Number(row.revision) } : DEFAULT_USER_SELECTION;
 
 export class UserOpsStore {
   constructor(pool) { this.pool = pool; }
 
   async getDirectory(stationId) {
     const [[row]] = await this.pool.query("SELECT synced_ms, users FROM user_ops_directory WHERE station_id = ?", [stationId]);
-    return row ? { stationId, at: Number(row.synced_ms), users: row.users } : null;
+    return row ? { stationId, at: Number(row.synced_ms), users: parseJsonColumn(row.users) } : null;
   }
 
   async saveDirectory(stationId, users, at) {

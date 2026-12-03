@@ -18,63 +18,95 @@ import type { BigUsersResponse, UserDetail, UsersPage, UsersRow } from "./users-
 
 const HOUR_MS = 3600000;
 
-export function UserDrawer({ id, page, onClose, onBigChanged }: { id: number | null; page: UsersPage; onClose: () => void; onBigChanged?: () => void }) {
+export function UserDrawer({ id, page, onClose, onBigChanged, onManageBig }: { id: number | null; page: UsersPage; onClose: () => void; onBigChanged?: () => void; onManageBig?: () => void }) {
   const { message } = App.useApp();
   const open = id != null;
   const screens = Grid.useBreakpoint();
   const triggerRef = useRef<HTMLElement | null>(null);
-  const [detail, setDetail] = useState<UserDetail | null>(null);
+  const [detail, setDetail] = useState<{ stationId: string; data: UserDetail } | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "notFound" | "failed">("loading");
   const [error, setError] = useState<unknown>(null);
   const [togglingBig, setTogglingBig] = useState(false);
-  // 抽屉换了人，旧人的数先不显示
-  const shownId = useRef<number | null>(null);
-  const load = (userId: number, quiet: boolean) => {
+  // 抽屉换人或切换自营站点时，旧详情与旧请求结果一并作废。
+  const shownKey = useRef<string | null>(null);
+  const currentKey = id != null ? `${page.ownStationId}:${id}` : null;
+  const load = (stationId: string, userId: number, quiet: boolean) => {
+    const reqKey = `${stationId}:${userId}`;
     if (!quiet) { setState("loading"); setDetail(null); }
     api(`/api/users/${userId}`)
-      .then((res) => { if (shownId.current === userId) { setDetail(res); setState("ready"); } })
+      .then((res) => { if (shownKey.current === reqKey) { setDetail({ stationId, data: res }); setState("ready"); } })
       .catch((e: any) => {
-        if (shownId.current !== userId) return;
+        if (shownKey.current !== reqKey) return;
         if (e?.code === "USER_NOT_FOUND" || e?.status === 404) setState("notFound");
         else if (!quiet) { setError(e); setState("failed"); }
       });
   };
   useEffect(() => {
-    shownId.current = id;
-    if (id == null) return;
+    shownKey.current = currentKey;
+    if (id == null) { setDetail(null); return; }
     if (!triggerRef.current) triggerRef.current = document.activeElement as HTMLElement | null;
-    load(id, false);
-  }, [id]);
+    load(page.ownStationId, id, false);
+  }, [id, page.ownStationId]);
   // 自动余额更新时，已打开的用户详情也跟着更新。
-  useEffect(() => { if (id != null && state === "ready") load(id, true); }, [page.balanceSyncedMs ?? page.asOf]);
+  useEffect(() => { if (id != null && state === "ready") load(page.ownStationId, id, true); }, [page.balanceSyncedMs ?? page.asOf]);
   useDrawerEscape(open, onClose);
 
-  const currentDetail = detail?.id === id ? detail : null;
+  const currentDetail = detail && detail.stationId === page.ownStationId && detail.data.id === id ? detail.data : null;
   const row: UsersRow | null = page.list.rows.find((user) => user.id === id) || currentDetail?.user || null;
   const rate = currentDetail?.rate ?? page.rate, tz = page.tz;
   const m = (usd: number | null | undefined) => money(usd, rate);
   const name = currentDetail?.username || row?.username || "";
+  const isManual = page.big?.mode === "manual";
 
   const handleToggleBig = async () => {
     if (id == null || !row || togglingBig) return;
+    // 自动模式下不静默把整站切成单人自选，打开管理抽屉让用户确认完整名单。
+    if (!isManual) {
+      onManageBig?.();
+      return;
+    }
+    const expectedStation = page.ownStationId;
+    const expectedRevision = page.big?.revision;
+    const reqKey = `${expectedStation}:${id}`;
     setTogglingBig(true);
     try {
       const info = (await api("/api/users/big")) as BigUsersResponse;
-      const current = new Set(info.mode === "manual" ? info.userIds : (info.big || []).map((user) => user.id));
+      if (shownKey.current !== reqKey) return;
+      if (info.stationId !== expectedStation) {
+        message.warning(COPY.bigManage.stationChanged);
+        onBigChanged?.();
+        return;
+      }
+      if (info.mode !== "manual" || (expectedRevision != null && info.revision !== expectedRevision)) {
+        message.warning(COPY.bigManage.conflict);
+        onBigChanged?.();
+        load(expectedStation, id, true);
+        return;
+      }
+      const current = new Set(info.userIds);
       const adding = !row.big;
       if (adding) current.add(id);
       else current.delete(id);
       await api("/api/users/big", {
         method: "PUT",
-        body: { stationId: info.stationId, revision: info.revision, mode: "manual", userIds: [...current].sort((a, b) => a - b) },
+        body: { stationId: expectedStation, revision: info.revision, mode: "manual", userIds: [...current].sort((a, b) => a - b) },
       });
+      if (shownKey.current !== reqKey) return;
       message.success(adding ? COPY.drawer.addedBig(name) : COPY.drawer.removedBig(name));
       onBigChanged?.();
-      load(id, true);
+      load(expectedStation, id, true);
     } catch (e: any) {
-      if (e?.code === "REVISION_CONFLICT") message.warning(COPY.bigManage.conflict);
-      else if (e?.code === "STATION_CHANGED") message.warning(COPY.bigManage.stationChanged);
-      else message.error(COPY.bigManage.saveFailed);
+      if (shownKey.current !== reqKey) return;
+      if (e?.code === "REVISION_CONFLICT") {
+        message.warning(COPY.bigManage.conflict);
+        onBigChanged?.();
+        load(expectedStation, id, true);
+      } else if (e?.code === "STATION_CHANGED") {
+        message.warning(COPY.bigManage.stationChanged);
+        onBigChanged?.();
+      } else {
+        message.error(COPY.bigManage.saveFailed);
+      }
     } finally {
       setTogglingBig(false);
     }
@@ -82,7 +114,7 @@ export function UserDrawer({ id, page, onClose, onBigChanged }: { id: number | n
 
   const body = () => {
     if (state === "notFound") return <p className="jy-muted">{COPY.drawer.notFound}</p>;
-    if (state === "failed") return <ErrorState what={COPY.drawer.failed} error={error} onRetry={id != null ? () => load(id, false) : undefined} />;
+    if (state === "failed") return <ErrorState what={COPY.drawer.failed} error={error} onRetry={id != null ? () => load(page.ownStationId, id, false) : undefined} />;
     if (page.basicOnly) return <p className="jy-muted">{COPY.basicOnly}</p>;
     const detail = currentDetail;
     if (state === "loading" || !detail?.dayBars) return <div className="jy-stack" aria-busy="true"><Skeleton height={140} /><Skeleton height={140} /></div>;
@@ -152,7 +184,7 @@ export function UserDrawer({ id, page, onClose, onBigChanged }: { id: number | n
           <span className="actions">
             {row && !row.disabled && state !== "notFound" && (
               <Button size="small" loading={togglingBig} onClick={handleToggleBig}>
-                {row.big ? COPY.drawer.removeBig : COPY.drawer.addBig}
+                {isManual ? (row.big ? COPY.drawer.removeBig : COPY.drawer.addBig) : COPY.manageBig}
               </Button>
             )}
             {row && <span className="jy-caption">{COPY.drawer.lastUsed(lastUsedText(row, page, true))}</span>}

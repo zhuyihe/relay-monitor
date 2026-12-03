@@ -240,6 +240,9 @@ test("用户表的查询串：默认值不写，和接口、地址栏同一套�
   const base = { scope: "active30", big: false, only: "all", groups: [], sort: "balance", dir: "asc", page: 1, q: "" };
   assert.equal(listQueryString(base), "");
   assert.equal(listQueryString({ ...base, scope: "all", big: true, only: "soon", groups: ["vip", "default"], sort: "user", dir: "asc", page: 2, q: " ali " }), "scope=all&big=1&only=soon&group=vip%2Cdefault&sort=user&dir=asc&page=2&q=ali");
+  assert.equal(listQueryString({ ...base, scope: "active30", big: true }), "scope=active30&big=1", "只看重点用户时显式保留近 30 天范围");
+  assert.equal(parseScope(null, true), "all", "big=1 且省略 scope 时默认按全部解析");
+  assert.equal(parseScope("active30", true), "active30");
   assert.equal(listQueryString({ ...base, sort: "week", dir: "asc" }), "sort=week&dir=asc", "近 7 天消费从低到高也要写出来");
   assert.equal(listQueryString({ ...base, sort: "week", dir: "desc" }), "sort=week&dir=desc", "近 7 天消费从高到低已不是默认，需要保留查询参数");
   assert.equal(listQueryString({ ...base, sort: "today", dir: "asc" }), "sort=today&dir=asc");

@@ -12,7 +12,13 @@ export function queueUserOpsWrite(rt, write) {
 
 export async function userDirectoryOf(rt, store, stationId) {
   if (rt._userOpsDirectory?.stationId === stationId) return rt._userOpsDirectory;
+  const gen = rt._userOpsGen;
   const saved = await store?.getDirectory(stationId);
+  const cached = rt._userOpsDirectory;
+  if (saved && rt._userOpsGen === gen && ownStationOf(rt)?.id === stationId
+    && (cached?.stationId !== stationId || (cached.at ?? 0) < saved.at)) {
+    rt._userOpsDirectory = saved;
+  }
   return rt._userOpsDirectory?.stationId === stationId ? rt._userOpsDirectory : saved;
 }
 
