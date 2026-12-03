@@ -90,6 +90,8 @@ export const COPY = Object.freeze({
   customTag: "自定义",
   expandModels: "展开模型",
   collapseModels: "收起模型",
+  expandAll: "全部展开",
+  collapseAll: "全部收起",
   groupModelBadge: (count: number) => `${count} 个模型`,
   modelsBelowHint: "各模型心跳见下方",
   failedModelsHint: (failed: number, total: number, reason: string) =>

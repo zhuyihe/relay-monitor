@@ -85,7 +85,8 @@ export default function ChannelHealthPage() {
   const [loadError, setLoadError] = useState<unknown>(null);
 
   const [probingMap, setProbingMap] = useState<Record<number, string | null>>({});
-  const [collapsedMap, setCollapsedMap] = useState<Record<number, boolean>>({});
+  // 默认全部折叠，一屏可扫读更多渠道；按需点箭头单独展开或工具栏一键展开
+  const [expandedMap, setExpandedMap] = useState<Record<number, boolean>>({});
   const [detailTarget, setDetailTarget] = useState<{ channelId: number; model?: string | null } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const aliveRef = useRef(true);
@@ -314,6 +315,15 @@ export default function ChannelHealthPage() {
     [data?.incidents],
   );
 
+  const multiChannelIds = useMemo(
+    () => items.filter((item) => (item.models?.length || 0) > 1).map((item) => item.channelId),
+    [items],
+  );
+  const allMultiExpanded = multiChannelIds.length > 0 && multiChannelIds.every((id) => !!expandedMap[id]);
+  const toggleExpandAll = () => {
+    setExpandedMap(allMultiExpanded ? {} : Object.fromEntries(multiChannelIds.map((id) => [id, true])));
+  };
+
   if (bootLoading) return <PanelSkeleton lines={6} />;
 
   if (!ownStations.length) {
@@ -416,6 +426,11 @@ export default function ChannelHealthPage() {
               })}
             </div>
             <div className="jy-ch-controls">
+              {multiChannelIds.length > 0 && (
+                <Button size="small" onClick={toggleExpandAll}>
+                  {allMultiExpanded ? COPY.collapseAll : COPY.expandAll}
+                </Button>
+              )}
               <Select
                 size="small"
                 value={upstreamFilter}
@@ -463,7 +478,7 @@ export default function ChannelHealthPage() {
                       const probingModel = probingMap[item.channelId];
                       const modelRows = item.models && item.models.length ? item.models : [];
                       const isMulti = modelRows.length > 1;
-                      const expanded = isMulti && !collapsedMap[item.channelId];
+                      const expanded = isMulti && !!expandedMap[item.channelId];
                       const rawReason = reasonLabel(item.reasonCode);
                       const subReason =
                         item.healthState === "failing"
@@ -472,7 +487,7 @@ export default function ChannelHealthPage() {
                       const singleDetail = !isMulti ? (modelRows[0]?.reasonDetail || item.reasonDetail || "") : "";
                       const toggleExpand = (e: React.MouseEvent) => {
                         e.stopPropagation();
-                        setCollapsedMap((prev) => ({ ...prev, [item.channelId]: !prev[item.channelId] }));
+                        setExpandedMap((prev) => ({ ...prev, [item.channelId]: !prev[item.channelId] }));
                       };
                       return (
                         <Fragment key={item.channelId}>
@@ -485,11 +500,14 @@ export default function ChannelHealthPage() {
                                 {isMulti && (
                                   <button
                                     type="button"
-                                    className="jy-ch-fold-btn"
+                                    className={`jy-ch-fold-btn${expanded ? " is-expanded" : ""}`}
                                     aria-label={expanded ? COPY.collapseModels : COPY.expandModels}
+                                    aria-expanded={expanded}
                                     onClick={toggleExpand}
                                   >
-                                    {expanded ? "▾" : "▸"}
+                                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                      <path d="M6 3.5 10.5 8 6 12.5" />
+                                    </svg>
                                   </button>
                                 )}
                                 <div style={{ minWidth: 0 }}>
@@ -502,19 +520,14 @@ export default function ChannelHealthPage() {
                               </div>
                             </td>
                             <td>
-                              <StatusTag level={levelOfHealthState(item.healthState)}>
-                                {COPY.stateLabel[item.healthState] || item.healthState}
-                              </StatusTag>
-                              {subReason && (
-                                <Tooltip title={singleDetail || subReason}>
-                                  <div className="jy-ch-sub">{subReason}</div>
-                                </Tooltip>
-                              )}
-                              {singleDetail && (
-                                <Tooltip title={singleDetail}>
-                                  <div className="jy-ch-reason-detail">{singleDetail}</div>
-                                </Tooltip>
-                              )}
+                              <Tooltip title={singleDetail || subReason || undefined}>
+                                <div className="jy-ch-status-inline">
+                                  <StatusTag level={levelOfHealthState(item.healthState)}>
+                                    {COPY.stateLabel[item.healthState] || item.healthState}
+                                  </StatusTag>
+                                  {subReason && <span className="jy-ch-inline-reason">{subReason}</span>}
+                                </div>
+                              </Tooltip>
                             </td>
                             <td>
                               {expanded ? (
@@ -572,19 +585,16 @@ export default function ChannelHealthPage() {
                                     </div>
                                   </td>
                                   <td>
-                                    <StatusTag level={levelOfHealthState(m.healthState)}>
-                                      {COPY.stateLabel[m.healthState] || m.healthState}
-                                    </StatusTag>
-                                    {mReason && (
-                                      <Tooltip title={mDetail || mReason}>
-                                        <div className="jy-ch-sub">{mReason}</div>
-                                      </Tooltip>
-                                    )}
-                                    {mDetail && (
-                                      <Tooltip title={mDetail}>
-                                        <div className="jy-ch-reason-detail">{mDetail}</div>
-                                      </Tooltip>
-                                    )}
+                                    <Tooltip title={mDetail || mReason || undefined}>
+                                      <div className="jy-ch-status-inline">
+                                        <StatusTag level={levelOfHealthState(m.healthState)}>
+                                          {COPY.stateLabel[m.healthState] || m.healthState}
+                                        </StatusTag>
+                                        {(mReason || mDetail) && (
+                                          <span className="jy-ch-inline-reason">{mReason || mDetail}</span>
+                                        )}
+                                      </div>
+                                    </Tooltip>
                                   </td>
                                   <td>
                                     <HeartbeatStrip
@@ -617,6 +627,15 @@ export default function ChannelHealthPage() {
                         </Fragment>
                       );
                     })}
+                    {nextCursor && (
+                      <tr className="jy-ch-more-tr">
+                        <td colSpan={7}>
+                          <Button size="small" loading={loadingMore} onClick={() => loadList(nextCursor)}>
+                            {COPY.loadMore}
+                          </Button>
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -705,15 +724,14 @@ export default function ChannelHealthPage() {
                     </div>
                   );
                 })}
+                {nextCursor && (
+                  <div className="jy-ch-more-row">
+                    <Button size="small" loading={loadingMore} onClick={() => loadList(nextCursor)}>
+                      {COPY.loadMore}
+                    </Button>
+                  </div>
+                )}
               </div>
-
-              {nextCursor && (
-                <div className="jy-ch-more-row">
-                  <Button loading={loadingMore} onClick={() => loadList(nextCursor)}>
-                    {COPY.loadMore}
-                  </Button>
-                </div>
-              )}
             </>
           )}
         </Panel>
