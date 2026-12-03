@@ -9,6 +9,7 @@ import { forgetOwnLog } from "../../../../server/own-log-store.js";
 import { forgetUserOps } from "../../../../server/user-ops.js";
 import { forgetUpstreamSpend } from "../../../../server/upstream-spend.js";
 import { sameEndpoint } from "../../../../lib/endpoint.js";
+import { consumeTestedSub2Session } from "../../../../server/tested-sub2-sessions.js";
 
 async function updateStation(request, rt, params) {
   const b = (await request.json().catch(() => null)) || {};
@@ -21,6 +22,7 @@ async function updateStation(request, rt, params) {
   const before = previous ? { isOwn: !!previous.isOwn, baseUrl: previous.baseUrl } : null;
   let s;
   try {
+    consumeTestedSub2Session(rt, b, { type: b.type ?? previous?.type, baseUrl: b.baseUrl ?? previous?.baseUrl, stationId: params.id });
     s = await rt.store.update(params.id, b, options);
   } catch (error) {
     if (["AUTHORIZATION_CHANGED", "RESOURCE_CHANGED", "SECRET_TOO_SHORT", "SECRET_TOO_WEAK", "KEY_AGENT_URL_NOT_HTTPS", "INVALID_SUB2_SESSION"].includes(error.code)) return json({ error: error.message, code: error.code }, 400);

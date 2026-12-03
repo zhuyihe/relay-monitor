@@ -953,6 +953,17 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
 
   const ownStation = () => rt.store.list().find((station) => station.isOwn && station.type === "newapi") || null;
   const upstreamStation = (id) => rt.store.get(id) || null;
+  function withSub2SessionPersistence(station) {
+    if (!station?.type?.startsWith("sub2api")) return station;
+    const saved = upstreamStation(station.id);
+    // 手工预览的候选登录信息不可写回现有上游，只有共用已保存会话的连接才落库。
+    if (!saved || (station !== saved && (!station.s2Tokens || station.s2Tokens !== saved.s2Tokens))) return station;
+    if (station.type !== "sub2api-password" && station.authMode !== "password" && !station.s2Tokens?.refreshToken) return station;
+    const tokens = (saved.s2Tokens ||= {});
+    return { ...station, s2Tokens: tokens, onSub2SessionChanged: () => {
+      if (upstreamStation(station.id)?.s2Tokens === tokens) return rt.store.save?.(station.id).catch(() => {});
+    } };
+  }
   const observationCredential = (rule, upstream, own) => {
     const source = sourceState(rule);
     if (source.version === "legacy" || !isScopedBillingPolicy(rule.billingPolicy) && !Object.keys(rule.sourceBinding || {}).length) return sourceCredentialFingerprint(upstream, own);
@@ -980,7 +991,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (!force && same && now - cached.at < CATALOGUE_TTL_MS && (!reuseIdentity || identityCurrent)) return { value: cached.value, identityReused: true };
     const known = !force && reuseIdentity && identityCurrent ? { accountId: cached.value.accountId,
       status: cached.value.platform === "newapi" ? { quotaPerUnit: cached.value.quotaPerUnit, version: cached.value.version } : null } : null;
-    const value = await queryReconciliationMetadata({ ...station }, { timezone: zone, capabilityStore: billingCapabilityStore, known });
+    const value = await queryReconciliationMetadata(withSub2SessionPersistence(station), { timezone: zone, capabilityStore: billingCapabilityStore, known });
     value.readAt = Date.now();
     // 只缓存读全了的：分组没读到（groupsAvailable 为 false）的这份不留，下一轮照常重读（读失败的本来就不缓存）
     if (value?.groupsAvailable === false) metadataCache.delete(cacheKey);
@@ -997,7 +1008,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     const cached = identityCache.get(station.id);
     if (!force && cached?.credential === credential && Date.now() - cached.at < maxAgeMs) return cached.value;
     // 自营站点的账号身份和它的后台轮询、渠道目录同步共用一次 /api/user/self（强制重读时真读）
-    const value = await queryAccountIdentity(station, { shareOwnSelf: !!station.isOwn && !force });
+    const value = await queryAccountIdentity(withSub2SessionPersistence(station), { shareOwnSelf: !!station.isOwn && !force });
     identityCache.set(station.id, { at: Date.now(), credential, value });
     return value;
   }
@@ -2119,7 +2130,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     const idBilling = upstream.type === "newapi" && needsKeyIdBilling(rule, token, canonicalBillingKey(upstream, metadata, token?.id));
     const key = JSON.stringify([credentialFingerprint(upstream), canonicalBillingKey(upstream, metadata, token?.id), token?.name, idBilling, rule?.rotationEndMs != null, window.startMs, window.endMs, window.timezone]);
     if (registry?.keyBills.has(key)) return registry.keyBills.get(key);
-    const read = queryKeyReconciliationStat(upstream, {
+    const read = queryKeyReconciliationStat(withSub2SessionPersistence(upstream), {
       token, metadata, historicalToken: rule?.rotationEndMs != null, timezone: window.timezone, capabilityStore: billingCapabilityStore, readOnly, statTimeoutMs,
       ...(idBilling ? { newApiStat: () => keyLog.read(upstream, { token, metadata, ...window, readOnly, statTimeoutMs, freshAfterMs }) } : {}),
       startMs: window.startMs,
@@ -2180,7 +2191,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const configured = upstreamStation(rule.upstreamStationId);
       if (!billingStation(configured)) throw codedError("COST_OWNER_UNVERIFIED", issueText("COST_OWNER_UNVERIFIED"));
       if (!identities.has(configured.id)) identities.set(configured.id,
-        previewRead(readContext, { ...configured }, "identity", () => queryAccountIdentity({ ...configured })));
+        previewRead(readContext, { ...configured }, "identity", () => queryAccountIdentity(withSub2SessionPersistence(configured))));
       const identity = await identities.get(configured.id);
       if (canonicalBillingKey(configured, identity, tokenId) !== canonicalKey) return rule.upstreamStationId === upstream.id ? rule : null;
       if (rule.canonicalKey && rule.canonicalKey !== canonicalKey && rule.upstreamStationId !== upstream.id) {
@@ -2413,7 +2424,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       if (previewGuard) valid = await validateInput(input, { excludeRuleId: id, existingRule: existing, replaceScope: true });
       else {
         const [mutable, identity, ownIdentity] = await Promise.all([validateMutableRuleInput(existing, input),
-          queryAccountIdentity({ ...upstreamStation(existing.upstreamStationId) }), queryAccountIdentity({ ...upstreamStation(existing.ownStationId) })]);
+          queryAccountIdentity(withSub2SessionPersistence(upstreamStation(existing.upstreamStationId))), queryAccountIdentity({ ...upstreamStation(existing.ownStationId) })]);
         if ((existing.canonicalKey && canonicalBillingKey(upstreamStation(existing.upstreamStationId), identity, existing.tokenId) !== existing.canonicalKey)
           || (existing.ownSource && ownSourceFor(upstreamStation(existing.ownStationId), ownIdentity).namespaceKey !== existing.ownSource.namespaceKey)) {
           throw codedError("SOURCE_BINDING_UNCONFIRMED", issueText("SOURCE_BINDING_UNCONFIRMED"));
@@ -4089,7 +4100,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         }
       };
       let identity, metadata;
-      try { identity = await queryAccountIdentity(connection); }
+      try { identity = await queryAccountIdentity(withSub2SessionPersistence(connection)); }
       catch { assertCurrent(); throw codedError("KEY_PROBE_UNAVAILABLE", "上游暂时读不到，请稍后再试"); }
       assertCurrent();
       identity = { provider: identity.provider, baseUrl: identity.baseUrl, accountId: String(identity.accountId) };
@@ -4115,7 +4126,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         }
         let stat;
         // 选定 Key 是用户显式发起的核验，核验结果写入账单能力表，重启后仍有效。
-        try { stat = await queryKeyReconciliationStat(connection, { token, metadata, capabilityStore: billingCapabilityStore, ...completedBillingDayWindow(zone) }); }
+        try { stat = await queryKeyReconciliationStat(withSub2SessionPersistence(connection), { token, metadata, capabilityStore: billingCapabilityStore, ...completedBillingDayWindow(zone) }); }
         catch { assertCurrent(); throw codedError("KEY_PROBE_UNAVAILABLE", "上游暂时读不到，请稍后再试"); }
         assertCurrent();
         const number = (value) => typeof value === "number" && Number.isFinite(value) ? value : null;

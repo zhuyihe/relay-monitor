@@ -5,6 +5,8 @@ import { sameEndpoint, staleSecrets } from "../../../../lib/endpoint.js";
 import { queryStation, STATION_TYPES } from "../../../../lib/providers.js";
 import { readKeyAgent } from "../../../../server/key-agent.js";
 import { UPSTREAM_SECRET_FIELDS, UPSTREAM_TYPES } from "../../../../lib/channel-onboarding.js";
+import { sub2SessionWithRefreshToken } from "../../../../lib/sub2-session.js";
+import { rememberTestedSub2Session } from "../../../../server/tested-sub2-sessions.js";
 
 const CONNECTION_FIELDS = ["baseUrl", "accessToken", "apiKey", "userId", "email", "password"];
 const PRESERVED_SECRET_FIELDS = new Set(UPSTREAM_SECRET_FIELDS);
@@ -20,7 +22,7 @@ function connectionValue(field, value) {
 
 function findSavedStation(store, stationId) {
   if (!stationId) return null;
-  return store.list().find((station) => station.id === stationId) || null;
+  return store.list({ includeUnmonitored: true }).find((station) => station.id === stationId) || null;
 }
 
 // 返回 { station, droppedSecret }：droppedSecret 表示换了站点、这种类型要填的已保存密钥没有重新给出，这次测试不发出去
@@ -42,14 +44,16 @@ function testStation(body, saved) {
       station[field] = secret && !keepSecrets ? "" : connectionValue(field, saved?.[field]);
     }
   }
-  if (keepSecrets && saved.type === "sub2api" && saved.s2Tokens?.refreshToken
+  const refreshToken = type === "sub2api" && typeof body.refreshToken === "string" ? body.refreshToken.trim() : "";
+  if (refreshToken && station.accessToken) station.s2Tokens = sub2SessionWithRefreshToken(station.baseUrl, station.accessToken, refreshToken);
+  else if (!refreshToken && keepSecrets && saved.type === "sub2api" && saved.s2Tokens?.refreshToken
       && (!text(body.accessToken) || text(body.accessToken) === saved.accessToken)) station.s2Tokens = saved.s2Tokens;
 
   // 只看这种类型要填的密钥：老数据里残留的、用不到的字段照样不发，但不因此卡住
   const needs = UPSTREAM_TYPES.find((item) => item.value === type)?.needs || [];
   const droppedSecret = sameType && !sameSite
     && staleSecrets(UPSTREAM_SECRET_FIELDS.filter((field) => needs.includes(field)), saved, body).length > 0;
-  return { station, droppedSecret };
+  return { station, droppedSecret, refreshToken };
 }
 
 export const POST = withAuth(async (request, rt) => {
@@ -57,7 +61,7 @@ export const POST = withAuth(async (request, rt) => {
   const saved = findSavedStation(rt.store, text(body.stationId));
   if (body.stationId && !saved) return json({ error: "找不到这个上游", code: "UPSTREAM_NOT_FOUND" }, 404);
 
-  const { station, droppedSecret } = testStation(body, saved);
+  const { station, droppedSecret, refreshToken } = testStation(body, saved);
   if (!STATION_TYPES.some((item) => item.value === station.type)) {
     return json({ error: "请选上游类型", code: "UNSUPPORTED_UPSTREAM_TYPE" }, 400);
   }
@@ -87,6 +91,7 @@ export const POST = withAuth(async (request, rt) => {
     remaining: result.remaining,
     currency: result.currency || null,
   };
+  if (refreshToken && tokensChanged) response.testedSessionId = rememberTestedSub2Session(rt, saved?.id ?? null, station.s2Tokens);
   // 渠道 Key 读取服务（K2a）：只在自营站点、填了地址和令牌时才顺带测，不影响上游本身的测试结果
   if (station.type === "newapi" && body.isOwn === true) {
     const keyAgentUrl = text(body.keyAgentUrl);

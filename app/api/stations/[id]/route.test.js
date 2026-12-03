@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { purgeStation } from "./purge.js";
 import { registerHooks } from "node:module";
 import { Store, stationBusinessVersion } from "../../../../db/store.js";
+import { isCiphertext, openText, secretKeyOf, secretValue } from "../../../../db/secrets.js";
+import { fakePool } from "../../../../db/test-support/fake-pool.js";
 import { businessTimeZone } from "../../../../lib/business-time.js";
 
 async function stationRoute() {
@@ -12,8 +14,116 @@ async function stationRoute() {
       source: "export const withAuth = handler => handler; export const json = (value, status = 200) => Response.json(value, {status});" };
     return nextLoad(url, context);
   } });
-  try { return await import("./route.js"); } finally { hook.deregister(); }
+  try {
+    const { PUT, DELETE } = await import("./route.js");
+    const { POST } = await import("../route.js");
+    const { POST: testRead } = await import("../test/route.js");
+    return { PUT, DELETE, POST, testRead };
+  } finally { hook.deregister(); }
 }
+
+test("新增和编辑的可选续期令牌加密保存，缺失或过期的 exp 触发立即续期", async (t) => {
+  const { POST, PUT } = await stationRoute();
+  const pool = fakePool(), connection = await pool.getConnection();
+  const key = secretKeyOf(Buffer.alloc(32, 7).toString("base64"));
+  const store = new Store(pool, { secretKey: key });
+  let written;
+  t.mock.method(connection, "query", async (sql, params) => {
+    if (sql.startsWith("INSERT INTO stations")) written = JSON.parse(params[0][0][2]);
+    return [[]];
+  });
+  const rt = { store, history: { predict: () => null, sparkline: () => [], usedSince: () => 0, dailySpendView: () => ({ state: "pending", days: [] }) } };
+  const req = (method, body) => new Request("https://local.test/api/stations", { method, body: JSON.stringify(body) });
+  const access = (payload) => `header.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.signature`;
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const original = access({ exp });
+  const read = async (response, refreshToken) => {
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.station.hasRefreshToken, true);
+    assert.doesNotMatch(JSON.stringify(payload), /fixture-refresh|s2Tokens|accessToken/);
+    assert.equal(isCiphertext(written.s2Tokens), true);
+    assert.equal(isCiphertext(written.accessToken), true);
+    const saved = secretValue(openText(key, written.s2Tokens, `station:${written.id}:s2Tokens`));
+    assert.equal(saved.refreshToken, refreshToken);
+    return saved;
+  };
+  assert.deepEqual(await read(await POST(req("POST", {
+    type: "sub2api", baseUrl: "https://session.test", monitorEnabled: false, accessToken: original, refreshToken: " fixture-refresh ",
+  }), rt), "fixture-refresh"), { site: "https://session.test:443", accessToken: original, refreshToken: "fixture-refresh", expiresAt: exp * 1000 });
+  const { id } = written;
+  const edit = (body) => PUT(req("PUT", body), rt, { id });
+  assert.equal((await read(await edit({ accessToken: "", refreshToken: "fixture-refresh-added" }), "fixture-refresh-added")).accessToken, original);
+  const session = store.get(id).s2Tokens;
+  assert.equal((await edit({ name: "改名", accessToken: "", refreshToken: "" })).status, 200);
+  assert.equal(store.get(id).s2Tokens, session);
+  for (const payload of [{}, { exp: exp - 7200 }, { exp: "12345" }]) {
+    const token = access(payload);
+    assert.equal((await read(await edit({ accessToken: token, refreshToken: "fixture-refresh-next" }), "fixture-refresh-next")).expiresAt, 1);
+  }
+  const cleared = await edit({ accessToken: "replacement-only" });
+  assert.equal((await cleared.json()).station.hasRefreshToken, false);
+  assert.equal(store.get(id).s2Tokens, null);
+});
+
+test("测试读取轮换会话交给同一编辑站点一次，过期、换站和复用均被拒绝", async (t) => {
+  const { PUT, POST, testRead } = await stationRoute();
+  const pool = fakePool(), connection = await pool.getConnection(), store = new Store(pool);
+  const input = { type: "sub2api", baseUrl: "https://session.test", monitorEnabled: false };
+  const station = await store.add({ ...input, accessToken: "old-access", refreshToken: "old-refresh" });
+  const other = await store.add({ ...input, accessToken: "other-access" });
+  const rt = { store, history: { predict: () => null, sparkline: () => [], usedSince: () => 0, dailySpendView: () => ({ state: "pending", days: [] }) } };
+  const writes = t.mock.method(connection, "query");
+  const original = station.s2Tokens;
+  const old = `header.${Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url")}.signature`;
+  const req = (method, body) => new Request("https://local.test/api/stations", { method, body: JSON.stringify(body) });
+  let refreshes = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/auth/refresh")) {
+      assert.equal(JSON.parse(init.body).refresh_token, "new-expiring-refresh");
+      assert.equal(init.headers.Authorization, `Bearer ${old}`);
+      refreshes++;
+      return Response.json({ code: 0, data: { access_token: "rotated-access", refresh_token: "rotated-refresh", expires_in: 3600 } });
+    }
+    assert.equal(init.headers.Authorization, "Bearer rotated-access");
+    return Response.json({ code: 0, data: { username: "fixture", balance: 7 } });
+  });
+  const testInput = { ...input, accessToken: old, refreshToken: "new-expiring-refresh" };
+  const result = await (await testRead(req("POST", { ...testInput, stationId: station.id }), rt)).json();
+  assert.ok(result.ok && result.testedSessionId);
+  assert.doesNotMatch(JSON.stringify(result), /rotated-access|rotated-refresh|new-expiring-refresh/);
+  assert.equal(station.s2Tokens, original);
+  assert.equal(writes.mock.callCount(), 0);
+
+  const patch = { testedSessionId: result.testedSessionId };
+  const put = (id, body = patch) => PUT(req("PUT", body), rt, { id });
+  const invalid = async (response) => {
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "INVALID_SUB2_SESSION");
+  };
+  await invalid(await put(other.id));
+  await invalid(await put(station.id, { ...patch, baseUrl: "https://other.test" }));
+  await invalid(await POST(req("POST", { ...input, ...patch, stationId: station.id }), rt));
+  const saved = await put(station.id);
+  assert.equal(saved.status, 200);
+  assert.equal(station.accessToken, "rotated-access");
+  assert.equal(station.s2Tokens.refreshToken, "rotated-refresh");
+  assert.doesNotMatch(JSON.stringify(await saved.json()), /rotated-access|rotated-refresh/);
+  await invalid(await put(station.id));
+  assert.equal(refreshes, 1);
+
+  const fresh = await (await testRead(req("POST", testInput), rt)).json();
+  const stale = await (await testRead(req("POST", testInput), rt)).json();
+  rt._testedSub2Sessions.get(stale.testedSessionId).validUntil = 0;
+  await invalid(await POST(req("POST", { ...input, testedSessionId: stale.testedSessionId }), rt));
+  const added = await POST(req("POST", { ...input, testedSessionId: fresh.testedSessionId }), rt);
+  assert.equal(added.status, 200);
+  const data = await added.json();
+  assert.equal(data.station.hasRefreshToken, true);
+  assert.equal(store.get(data.station.id).s2Tokens.refreshToken, "rotated-refresh");
+  assert.doesNotMatch(JSON.stringify(data), /rotated-access|rotated-refresh/);
+});
 
 test("PUT 导入人工登录授权：缓存可续期但响应不回传任何令牌，非法授权报400", async () => {
   const { PUT } = await stationRoute();
@@ -147,7 +257,7 @@ test("U04 actual authenticated GET显式includeUnmonitored可重载暂停和专�
     resolve(specifier, context, next) {
       if (specifier === "next/server") return { url: "test:u04-stations-next", shortCircuit: true };
       // Isolate the actual authentication adapter from the older PUT handler-only fixture.
-      if (specifier === "../../../lib/api.js" && context.parentURL?.endsWith("/app/api/stations/route.js")) {
+      if (specifier === "../../../lib/api.js" && context.parentURL?.includes("/app/api/stations/route.js")) {
         return { url: new URL("../../../../lib/api.js?u04-stations-get", import.meta.url).href, shortCircuit: true };
       }
       return next(specifier, context);
@@ -159,7 +269,7 @@ test("U04 actual authenticated GET显式includeUnmonitored可重载暂停和专�
     },
   });
   try {
-    const { GET } = await import("../route.js");
+    const { GET } = await import("../route.js?u04-auth");
     const get = (query = "", authenticated = true) => GET(new Request(`http://localhost/api/stations${query}`, { headers: authenticated ? { cookie: "rm_session=valid" } : {} }));
     assert.equal((await get("?includeUnmonitored=true", false)).status, 401);
     for (const query of ["", "?includeUnmonitored=false", "?includeUnmonitored=1", "?includeUnmonitored=TRUE", "?includeUnmonitored=invalid"]) {

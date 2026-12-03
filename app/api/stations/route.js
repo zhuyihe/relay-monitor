@@ -5,6 +5,7 @@ import { STATION_TYPES } from "../../../lib/providers.js";
 import { redact } from "../../../server/stations.js";
 import { refreshStation } from "../../../server/refresh.js";
 import { cachedMergeCounts } from "../../../server/upstream-merge.js";
+import { consumeTestedSub2Session } from "../../../server/tested-sub2-sessions.js";
 
 export const GET = withAuth(async (request, rt) => {
   const search = new URL(request.url).searchParams;
@@ -32,6 +33,7 @@ export const POST = withAuth(async (request, rt) => {
   if (!b.baseUrl && b.type !== "fixed") return json({ error: "请填写站点地址" }, 400);
   let s;
   try {
+    consumeTestedSub2Session(rt, b, { type: b.type, baseUrl: b.baseUrl });
     s = await rt.store.add(b);
   } catch (error) {
     if (["SECRET_TOO_SHORT", "SECRET_TOO_WEAK", "KEY_AGENT_URL_NOT_HTTPS", "INVALID_SUB2_SESSION"].includes(error.code)) return json({ error: error.message, code: error.code }, 400);

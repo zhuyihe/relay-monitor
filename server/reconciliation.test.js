@@ -3265,6 +3265,38 @@ function sub2ReconciliationFixture(t, { baseUrl, costs = {}, ...live }) {
   return { ...f, sub2, sources, restart, today: { ruleIds: [f.rule.id], preset: "today", timezone: "Asia/Shanghai" } };
 }
 
+test("对账身份核验轮换 Sub2API 会话后，即使读取失败也先落盘新会话", async (t) => {
+  const f = sub2ReconciliationFixture(t, { baseUrl: "https://sub2-reconcile-renewal.test" });
+  const station = f.stations[0];
+  station.s2Tokens = { site: "https://sub2-reconcile-renewal.test:443", accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 1 };
+  const commits = [];
+  const store = new Store({ async query(sql, [doc, id]) {
+    assert.match(sql, /^UPDATE stations SET doc/);
+    commits.push({ id, session: JSON.parse(doc).s2Tokens });
+  } });
+  store.data.stations = f.stations;
+  f.rt.store.save = store.save.bind(store);
+  const originalFetch = globalThis.fetch;
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input);
+    if (url.host !== "sub2-reconcile-renewal.test") return originalFetch(input, init);
+    paths.push(url.pathname);
+    if (url.pathname === "/api/v1/auth/refresh") {
+      assert.equal(JSON.parse(init.body).refresh_token, "old-refresh");
+      return Response.json({ code: 0, data: { access_token: "rotated-access", refresh_token: "rotated-refresh", expires_in: 3600 } });
+    }
+    assert.equal(commits[0]?.id, station.id);
+    assert.equal(commits[0]?.session.refreshToken, "rotated-refresh", "发下一次请求前已经写库");
+    assert.equal(init.headers.Authorization, "Bearer rotated-access");
+    return Response.json({ code: 1 }, { status: 503 });
+  });
+  await assert.rejects(() => f.module.getUpstreamKeys(station.id, { force: true }), { code: "KEY_PROBE_UNAVAILABLE" });
+  assert.deepEqual(paths, ["/api/v1/auth/refresh", "/api/v1/auth/me"]);
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0].session.accessToken, "rotated-access");
+});
+
 test("S3 Sub2API 账单能力：用 Store 密钥兼容旧 HMAC 的包装身份，零消费的日子不用重新核验也算完整账单", async (t) => {
   const now = Date.parse("2026-10-11T01:00:00Z");
   t.mock.method(Date, "now", () => now);

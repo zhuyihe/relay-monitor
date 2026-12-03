@@ -7,6 +7,7 @@ import { ALERT_RULE_KEYS, CHANNEL_EVENT_KEYS, CHANNEL_HEALTH_ALERT_RULES, DEFAUL
 import { createHash, randomBytes } from "node:crypto";
 import { onboardingBaseUrl, UPSTREAM_SECRET_FIELDS } from "../lib/channel-onboarding.js";
 import { endpointChangedError, endpointKey, sameEndpoint, staleSecrets } from "../lib/endpoint.js";
+import { sub2SessionWithRefreshToken } from "../lib/sub2-session.js";
 import { knownChannelConfig, resolveChannelConfig } from "../lib/notify.js";
 import { CHANNEL_HEALTH_DEFAULTS } from "../lib/channel-health.js";
 import { assertKeyAgentSecretStrength, assertKeyAgentUrl, CHANNEL_HEALTH_PROBE_SECRET, secretError } from "./secrets.js";
@@ -34,8 +35,10 @@ function clearHiddenCredentials(station) {
 
 // 人工登录后的授权一次导入；续期令牌与自动登录缓存一起加密保存。
 function importedSub2Session(input) {
-  if (input.session == null) return null;
-  const session = input.session;
+  const refreshToken = typeof input.refreshToken === "string" ? input.refreshToken.trim() : "";
+  const session = "session" in input ? input.session ?? null : input.type === "sub2api" && refreshToken
+    ? sub2SessionWithRefreshToken(input.baseUrl, String(input.accessToken ?? "").trim(), refreshToken) : undefined;
+  if (session == null) return session;
   if (!["sub2api", "sub2api-password"].includes(input.type) || typeof session.accessToken !== "string" || !session.accessToken.trim()
       || typeof session.refreshToken !== "string" || !session.refreshToken.trim()
       || !Number.isFinite(session.expiresAt) || session.expiresAt <= 0) {
@@ -664,7 +667,7 @@ export class Store {
   }
 
   async add(input, { verifiedIdentity = null, onboardingOrigin, guard } = {}) {
-    const session = importedSub2Session(input);
+    const session = importedSub2Session(input) ?? null;
     const included = input.monitorEnabled !== false && input.includeInProfit !== false;
     const station = {
       id: uid("st"),
@@ -742,12 +745,14 @@ export class Store {
         type: s.type, baseUrl: s.baseUrl, email: s.email,
         accessToken: s.accessToken, password: s.password, userId: s.userId, apiKey: s.apiKey,
       };
-      const session = "session" in patch ? importedSub2Session({ type: patch.type || s.type,
-        baseUrl: patch.baseUrl ?? s.baseUrl, session: patch.session }) : undefined;
+      const type = patch.type || s.type, baseUrl = patch.baseUrl ?? s.baseUrl;
+      const keepAccessToken = type === "sub2api" && type === s.type && sameEndpoint(baseUrl, s.baseUrl);
+      const accessToken = String(patch.accessToken ?? "").trim() || (keepAccessToken ? s.accessToken : "");
+      const session = importedSub2Session({ ...patch, type, baseUrl, accessToken });
       const fields = ["name", "type", "baseUrl", "accessToken", "userId", "apiKey", "email"];
       for (const f of fields) if (f in patch) s[f] = String(patch[f] ?? "").trim();
       if ("password" in patch) s.password = String(patch.password ?? "");
-      if (session) s.accessToken = session.accessToken;
+      if (session || keepAccessToken) s.accessToken = session?.accessToken ?? accessToken;
       if (s.type !== before.type) clearHiddenCredentials(s);
       // 换了站点（协议、主机、端口；原来没填地址也算）：已保存的令牌、密码、Key 不沿用，这次没重新填就不让保存，免得下次刷新发到新地址
       if (!sameEndpoint(before.baseUrl, s.baseUrl) && staleSecrets(UPSTREAM_SECRET_FIELDS, s,

@@ -37,7 +37,7 @@ export type StationDrawerHandle = {
 
 // 参与“有未保存的修改”判断的字段；密钥框初始为空，输入即算修改
 const FORM_KEYS = [
-  "name", "type", "baseUrl", "accessToken", "userId", "apiKey", "email", "password",
+  "name", "type", "baseUrl", "accessToken", "refreshToken", "userId", "apiKey", "email", "password",
   "lowBalanceUsd", "cnyPerUsd", "includeInProfit", "noRenewal", "token",
   "keyAgentUrl", "keyAgentSecret",
 ];
@@ -200,6 +200,7 @@ export function StationDrawer({
   const [purchases, setPurchases] = useState<any[]>([]); // 固定成本付费记录行
   const [testing, setTesting] = useState(false);
   const [connectionTest, setConnectionTest] = useState<ConnectionTestResult | null>(null);
+  const [testedSessionId, setTestedSessionId] = useState<string | null>(null);
   const [formFingerprint, setFormFingerprint] = useState("");
   const [testedFingerprint, setTestedFingerprint] = useState<string | null>(null);
   // 打开编辑时的连接指纹：当前指纹与它相同，说明连接字段没改，沿用已保存的连接即可
@@ -214,15 +215,17 @@ export function StationDrawer({
 
   const formType = Form.useWatch("type", form);
   const typedAccessToken = Form.useWatch("accessToken", form);
+  const typedRefreshToken = Form.useWatch("refreshToken", form);
   const typedApiKey = Form.useWatch("apiKey", form);
   const typedPassword = Form.useWatch("password", form);
-  const typed: Record<string, unknown> = { accessToken: typedAccessToken, apiKey: typedApiKey, password: typedPassword };
+  const typed: Record<string, unknown> = { accessToken: typedAccessToken, refreshToken: typedRefreshToken, apiKey: typedApiKey, password: typedPassword };
   const typedRate = Form.useWatch("cnyPerUsd", form);
   const typedBaseUrl = Form.useWatch("baseUrl", form);
   const typedToken = Form.useWatch("token", form);
   const typedKeyAgentSecret = Form.useWatch("keyAgentSecret", form);
 
   const needsFor = (type: string): string[] => types.find((item) => item.value === type)?.needs || [];
+  const fieldsFor = (type: string): string[] => (type === "sub2api" ? [...needsFor(type), "refreshToken"] : needsFor(type));
 
   const openDrawer = (station: any | null, trigger?: HTMLElement | null, options?: { own?: boolean; focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => {
     if (!types.length) {
@@ -244,6 +247,7 @@ export function StationDrawer({
       token: "",
       baseUrl: station?.baseUrl || "",
       accessToken: "",
+      refreshToken: "",
       userId: station?.userId || "",
       apiKey: "",
       email: station?.email || "",
@@ -256,10 +260,11 @@ export function StationDrawer({
       keyAgentSecret: "",
     };
     form.setFieldsValue(values);
-    const fingerprint = connectionFingerprint(values, station?.id, needsFor(values.type));
+    const fingerprint = connectionFingerprint(values, station?.id, fieldsFor(values.type));
     setFormFingerprint(fingerprint);
     setInitialFingerprint(fingerprint);
     setConnectionTest(null);
+    setTestedSessionId(null);
     setTestedFingerprint(null);
     // 付费记录：无记录时默认给一行、起始日期今天（同旧版）
     const list = station?.fixedPurchases;
@@ -283,10 +288,11 @@ export function StationDrawer({
   const onValuesChange = (changed: any) => {
     const all = form.getFieldsValue(true);
     if (Object.keys(changed).some((field) => CONNECTION_FIELDS.has(field))) {
-      const fingerprint = connectionFingerprint(all, editing?.id, needsFor(all.type));
+      const fingerprint = connectionFingerprint(all, editing?.id, fieldsFor(all.type));
       setFormFingerprint(fingerprint);
       if (testedFingerprint !== fingerprint) {
         setConnectionTest(null);
+        setTestedSessionId(null);
         setTestedFingerprint(null);
       }
     }
@@ -349,10 +355,11 @@ export function StationDrawer({
   const onTestConnection = async () => {
     const values = form.getFieldsValue();
     const type = String(values.type || "").trim();
-    const fields = needsFor(type);
+    const fields = fieldsFor(type);
     const fingerprint = connectionFingerprint(values, editing?.id, fields);
     setTesting(true);
     setConnectionTest(null);
+    setTestedSessionId(null);
     setTestedFingerprint(null);
     try {
       const payload: Record<string, unknown> = { stationId: editing?.id, type };
@@ -366,6 +373,7 @@ export function StationDrawer({
       }
       const result = await api("/api/stations/test", { body: payload });
       setConnectionTest(result.ok ? result : { ok: false, issue: resultIssue(result) });
+      setTestedSessionId(result.ok && result.testedSessionId ? String(result.testedSessionId) : null);
       setTestedFingerprint(fingerprint);
     } catch (e: any) {
       setConnectionTest({ ok: false, issue: resultIssue(e) });
@@ -380,7 +388,7 @@ export function StationDrawer({
     // 只填了地址和令牌：类型和名字用离开令牌栏时读到的
     if (isAuto && !autoReady) return message.warning(COPY.readFirst);
     const type = isAuto ? String(detected.type) : String(v.type || "").trim();
-    const connectionFields = needsFor(type);
+    const connectionFields = fieldsFor(type);
     const payload: any = {
       name: String(v.name || "").trim() || (isAuto ? String(detected.name || "") : ""),
       type,
@@ -405,11 +413,14 @@ export function StationDrawer({
         const raw = isAuto && (field === "accessToken" || field === "apiKey") ? v.token : v[field];
         const value = field === "password" ? String(raw || "") : String(raw ?? "").trim();
         // 编辑时敏感凭证留空表示保持已保存的值；其他当前类型字段按表单值提交
-        if (UPSTREAM_SECRET_FIELDS.includes(field)) {
+        if (UPSTREAM_SECRET_FIELDS.includes(field) || field === "refreshToken") {
           if (value) payload[field] = value;
         } else {
           payload[field] = value;
         }
+      }
+      if (type === "sub2api" && testedSessionId && testedFingerprint === formFingerprint) {
+        payload.testedSessionId = testedSessionId;
       }
     }
     // 渠道 Key 读取服务（K2a）：只对自营站点有意义，留空表示不装 / 保持已保存的令牌
@@ -506,8 +517,8 @@ export function StationDrawer({
         : COPY.hintCreate;
 
   // 登录信息的输入框：名字和说明来自 CREDENTIAL_FIELDS（§3.7）；编辑时占位「已保存」，说明随是否输入而变（审计 V1）
-  const secretItem = (name: "accessToken" | "apiKey" | "password", placeholder: string | undefined, has: boolean) => {
-    const field = credentialFieldOf(formType, name);
+  const secretItem = (name: "accessToken" | "refreshToken" | "apiKey" | "password", placeholder: string | undefined, has: boolean) => {
+    const field = credentialFieldOf(formType, name) || { label: "续期令牌", hint: "可选。填入后会在令牌到期前自动续期，不用每天重新登录" };
     const saved = !!editing && has;
     const replacing = !!String(typed[name] || "");
     return (
@@ -524,6 +535,7 @@ export function StationDrawer({
 
   const credentialItems: ReactNode[] = [];
   if (needs.includes("accessToken")) credentialItems.push(secretItem("accessToken", undefined, !!editing?.hasAccessToken));
+  if (formType === "sub2api") credentialItems.push(secretItem("refreshToken", undefined, !!editing?.hasRefreshToken));
   if (needs.includes("userId")) {
     credentialItems.push(
       <Form.Item key="userId" label={CREDENTIAL_FIELDS.userId.label} name="userId" extra={CREDENTIAL_FIELDS.userId.hint}>
@@ -682,10 +694,21 @@ export function StationDrawer({
               <div aria-live="polite">
                 {detecting ? <p className="jy-caption">{COPY.detecting}</p> : null}
                 {!detecting && detected?.ok && detectedKey === autoKey ? (
-                  <div className="jy-test-result">
-                    <Sym kind="good" />
-                    <b>{COPY.detectedLine(types.find((t) => t.value === detected.type)?.label || detected.type, detected.name, testBalanceText(detected))}</b>
-                  </div>
+                  <>
+                    <div className="jy-test-result">
+                      <Sym kind="good" />
+                      <b>{COPY.detectedLine(types.find((t) => t.value === detected.type)?.label || detected.type, detected.name, testBalanceText(detected))}</b>
+                    </div>
+                    {detected.type === "sub2api" ? (
+                      <Form.Item
+                        label={(CREDENTIAL_FIELDS as any).refreshToken?.label || "续期令牌"}
+                        name="refreshToken"
+                        extra={(CREDENTIAL_FIELDS as any).refreshToken?.hint || "可选。填入后会在令牌到期前自动续期，不用每天重新登录"}
+                      >
+                        <Input.Password autoComplete="new-password" />
+                      </Form.Item>
+                    ) : null}
+                  </>
                 ) : null}
                 {!detecting && detected && !detected.ok && !detected.needsUserId && detectedKey === autoKey ? (
                   <div className="jy-test-result jy-test-result--bad">

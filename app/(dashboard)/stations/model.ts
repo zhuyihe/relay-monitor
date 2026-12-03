@@ -32,8 +32,8 @@ const COPY = {
 // 读不到上游类型时（/api/meta 失败）：列表页的横幅和编辑页的提示同一句
 export const TYPES_MISSING_TEXT = "读不到上游类型，暂时不能新增或编辑上游";
 
-export const CONNECTION_FIELDS = new Set(["type", "baseUrl", "accessToken", "apiKey", "userId", "email", "password"]);
-export const CONNECTION_INPUT_FIELDS = ["baseUrl", "accessToken", "apiKey", "userId", "email", "password"] as const;
+export const CONNECTION_FIELDS = new Set(["type", "baseUrl", "accessToken", "refreshToken", "apiKey", "userId", "email", "password"]);
+export const CONNECTION_INPUT_FIELDS = ["baseUrl", "accessToken", "refreshToken", "apiKey", "userId", "email", "password"] as const;
 
 // 读不到余额、测试读取没成时界面上的那条：text 是归类后的一句（§8.2），raw 是原文，只进「查看详细原因」
 export type ConnectionIssue = ErrorNote;
@@ -45,6 +45,7 @@ export type ConnectionTestResult = {
   account?: string | null;
   remaining?: number;
   currency?: string | null;
+  testedSessionId?: string | null;
   issue?: ConnectionIssue;
   // 渠道 Key 读取服务（K2a）：只在自营站点、测主连接成功时顺带带出来，和主结果分开展示
   keyAgent?: { ok: boolean; channelCount?: number; code?: string };
