@@ -31,6 +31,7 @@ async function updateStation(request, rt, params) {
     throw error;
   }
   if (!s) return json({ error: "找不到这个上游", code: "UPSTREAM_NOT_FOUND" }, 404);
+  rt._ownAuditCache?.clear();
   // 自营站点换了地址：整站日志的进度和桶是旧站的，清掉从头读（应付成本 V1）
   if (before?.isOwn && s.isOwn && !sameEndpoint(before.baseUrl, s.baseUrl)) { await forgetOwnLog(rt, s.id); await forgetUserOps(rt, s.id); }
   // 上游换了地址：旧站的每天花费不是新站的，清掉重读
@@ -57,6 +58,7 @@ export const DELETE = withAuth(async (request, rt, params) => {
     const result = await purgeStation(rt, params.id);
     if (result.ok) {
       rt._ownCache?.clear();
+      rt._ownAuditCache?.clear();
       delete rt._ownChannelsCache;
       delete rt._ownUsersCache;
     }
@@ -66,6 +68,7 @@ export const DELETE = withAuth(async (request, rt, params) => {
   const station = await rt.store.archive(params.id);
   const ok = !!station;
   rt._ownCache?.clear();
+  rt._ownAuditCache?.clear();
   delete rt._ownChannelsCache;
   delete rt._ownUsersCache;
   return json({ ok, archived: ok, station: station ? redact(rt, station) : null });

@@ -51,6 +51,7 @@ export async function forgetUserOps(rt, stationId) {
   rt._userOpsDirectory = null;
   rt._userOpsToday = null;
   rt._userOpsPageCache = null; rt._userOpsDayCache = null; rt._userOpsHourCache = null; rt._userOpsModels = null; rt._userOpsChurnModels = null;
+  rt._userOpsModelsInflight = null;
   await queueUserOpsWrite(rt, () => (rt._userOpsStore ||= new UserOpsStore(rt.pool)).deleteStation(stationId));
 }
 

@@ -342,6 +342,25 @@ test("单看昨天或以前的一天：没固定就显示它的状态和原因�
   assert.equal(reads.length, 0, "过去的一天不读上游也不读自营站点");
 });
 
+test("上海凌晨看昨天：UTC 规则的另一日账单既不计入财务汇总，也不当成所选日明细", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9, 10], channelKey: { 1: 9, 2: 10 } });
+  await f.at("2026-10-10T10:00:00");
+  const start = await f.profit.start({ ownStationId: f.own.id, channelIds: [1, 2] });
+  assert.equal(start.started.length, 2);
+  // 模拟已有的 UTC 绑定，两条规则分别按自己的时区结账。
+  const utc = f.repository.tables.rules.find((rule) => Number(rule.token_id) === 10);
+  utc.timezone = "UTC";
+  await settle(f, ["2026-10-10T23:00:00", "2026-10-11T09:00:00", "2026-10-12T01:00:00"]);
+  assert.ok(f.costOn("2026-10-10").some((row) => row.rule_id === utc.id));
+  const page = await f.rt.reconciliation.profitPage({ preset: "yesterday" });
+  const utcRow = page.rows.find((row) => row.ruleIds.includes(utc.id));
+  assert.deepEqual([utcRow.counted, utcRow.actualCostMain, utcRow.daily[0].state], [false, null, "reading"]);
+  assert.deepEqual([page.accountingTotals.income, page.accountingTotals.actual, page.accountingTotals.gross, page.financialSummary.complete],
+    [2 * DAY, DAY, DAY, false]);
+  const detail = await f.rt.reconciliation.profitDetail({ ruleIds: [utc.id], day: "2026-10-11" });
+  assert.deepEqual([detail.income.usd, detail.actual.main, detail.grossProfitUsd, detail.unavailable.code], [null, null, null, "WAITING_FOR_BILL"]);
+});
+
 test("手动选 Key 兜底只在没配读取服务时判：配了读取服务的站点不判「Key 没有用量」", async (t) => {
   const SWITCH = SH("2026-10-11T09:00:00");
   const f = await setup(t, { upstreamType: "newapi", keys: [9, 20], channelKey: { 1: 9 }, windows: { 9: [-Infinity, SWITCH], 20: [SWITCH, Infinity] } });

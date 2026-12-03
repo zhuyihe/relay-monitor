@@ -4165,7 +4165,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       return facts.map(({ adminUsageUsd, ...fact }) => ({ ...fact, upstreamStationId: byId.get(fact.ruleId).upstreamStationId }));
     },
     // ---- 每日利润页 A（设计稿 #118 §9）：整页一次读；一行一天的计算明细点开才读 ----
-    // 整页：现有的 queryRules（evaluate，不写库）给整段的收入 / 实付 / 毛利，账本按天的几列给应付成本和差额（lib/profit-page.js 拼）
+    // 单日和多日都从账本或已确认的今日结果汇总，同一行的收入和成本使用同一批数据。
     async profitPage(rawInput = {}, { cacheOnly = false, passive = false, refreshToday = false, forceToday = false } = {}) {
       const input = await sinceInput(rawInput);
       // 浏览器的钟比服务器快一点（几分钟以内）不能整页报错：自选范围的终点当成「到现在」；快得多才是真的选了以后的时间
@@ -4246,6 +4246,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const page = buildProfitPage({ results, dayFacts, window, now, tz, excludedDays, liveResults: daily?.liveResults, stationOf: upstreamStation, stickyDays, keyData,
         heldDays, partialDays: daily ? daily.partialDays : new Map(),
         lastSaleOf: window.preset === "today" ? (ruleIds) => lastSaleAtOf(rt._saleSeen || new Map(), ruleIds, dayKeyInTz(now, tz)) : null });
+      if (!daily && labels.length === 1 && labels[0] < page.today && page.rows.some((row) => !row.billingComplete)) notCountedDays.count = 1;
       if (rawInput.preset === "since") page.range = { ...page.range, preset: "since" };
       // 固定成本（lib/profit-page.js fixedCostOfRange，运营总览、自营业务以后也用它）：已固定的日子读 reconciliation_fixed_cost_days 里那天记下的金额和汇率，
       // 今天和还没固定的日子按现在的购买记录算；自营站点关着收费记录碰到的日子不扣（决定记录 58）；那天是按用量算的不另扣（审核 #126 M3）。
@@ -4370,9 +4371,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const rules = currentAccountingRules(await repository.listRules({ includeArchived: true })).filter((rule) => ids.includes(rule.id));
       if (!rules.length) throw ruleNotFound();
       const pieces = [];
+      const now = Date.now(), displayToday = dayKeyInTz(now, businessTimeZone());
+      if (day > displayToday) throw codedError("TIME_RANGE_FUTURE", "不能选以后的时间");
       for (const rule of rules) {
         const startMs = dayStartInTz(day, rule.timezone), endMs = shiftedDayStartInTz(startMs, 1, rule.timezone);
-        if (hasRotation(rule) && !accountingWindow(rule, { startMs, endMs, timezone: rule.timezone })) continue;
+        if (!accountingWindow(rule, { startMs, endMs, timezone: rule.timezone })) continue;
         const saved = await repository.latestLedgerEntry(rule.id, { preset: "custom", startMs, endMs, timezone: rule.timezone });
         const entry = saved && matchesAccountingBasis(rule, saved.accountingBasis, day) ? saved : null;
         if (entry) {
@@ -4382,9 +4385,15 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           pieces.push({ rule, result: entry.detail?.result || null, expected: entry.detail?.expected || null, entry, keys, costBasis: entry.costBasis ?? null });
           continue;
         }
-        const now = Date.now();
-        if (startMs > now) throw codedError("TIME_RANGE_FUTURE", "不能选以后的时间");
-        const today = dayKeyInTz(now, rule.timezone) === day;
+        const today = day === displayToday && day === dayKeyInTz(now, rule.timezone);
+        // 业务日已结束但规则日还没结束时，不能把那段实时数当作历史明细。
+        if (!today && endMs > now) {
+          const window = { preset: "custom", startMs, endMs, timezone: rule.timezone };
+          const result = pendingResult(rule, window, issueText("WAITING_FOR_BILL"));
+          result.health.code = "WAITING_FOR_BILL";
+          pieces.push({ rule, result, entry: null });
+          continue;
+        }
         const live = await api.queryRules({ ruleIds: [rule.id], ...(today ? { preset: "today" } : { preset: "custom", startMs, endMs: Math.min(endMs, now) }) }, { mode: "evaluate", force: true, origin: "manual", noLivePast: true, archivedRuleIds: [rule.id] }); // 只有今天现读，过去没固定的天给「还在读取」和原因
         pieces.push({ rule, result: live.results[0] || null, expected: null, entry: null, keys: live.results[0]?.upstreamKeys?.length ? live.results[0].upstreamKeys : null });
       }

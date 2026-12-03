@@ -48,6 +48,25 @@ test("channels 接口：请求不对给 400 和码；模块抛的带码的错原
   assert.doesNotMatch(body.error, /secret-pat/, "原文里的令牌不能原样给出去");
 });
 
+test("选 Key 报错会脱敏目录上游和显式目标站的登录凭据", async () => {
+  const passwords = ["fixture-punctuation!pwd", "fixture-second!pwd"];
+  const email = "fixture-account@up.test";
+  const tokens = ["fixture.header.signature", "fixture-refresh!value"];
+  const { rt } = runtime({ selectKey: async () => {
+    throw new Error(`读取失败 ${[...passwords, email, ...tokens].join("、")}`);
+  } });
+  const own = rt.store.get();
+  rt.store.get = (id) => id === "own" ? own : { id, password: passwords[1] };
+  rt.store.list = (options) => {
+    assert.equal(options.includeUnmonitored, true);
+    return [{ id: "catalogue-upstream", email, password: passwords[0], s2Tokens: { accessToken: tokens[0], refreshToken: tokens[1] } }];
+  };
+  const response = await handleChannelProfitRequest(post({ ownStationId: "own", channelId: 1, upstreamStationId: "target", tokenId: 7 }), rt, "select-key");
+  const body = await response.json();
+  assert.equal(response.status, 400);
+  assert.equal(body.error, `读取失败 ${new Array(5).fill("[已隐藏]").join("、")}`);
+});
+
 test("channels options：只有 force=true 跳过倍率目录缓存", async () => {
   const calls = [];
   const { rt } = runtime({ options: async (id, options) => { calls.push({ id, ...options }); return { ok: true, channels: [] }; } });

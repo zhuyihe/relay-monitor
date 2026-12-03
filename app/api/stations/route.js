@@ -40,6 +40,7 @@ export const POST = withAuth(async (request, rt) => {
     throw error;
   }
   rt._ownCache?.clear();
+  rt._ownAuditCache?.clear();
   delete rt._ownChannelsCache;
   delete rt._ownUsersCache;
   refreshStation(rt, s).catch(() => {});

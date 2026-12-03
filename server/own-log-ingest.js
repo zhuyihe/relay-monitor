@@ -156,8 +156,9 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
     })).digest("hex");
     const result = (extra = {}) => ({ pages, windows, coveredToMs: coveredTo, skipChecked: true, ...extra });
     const invalid = (code) => Object.assign(new Error(code), { code });
+    let pending;
     try {
-      let pending = await store.getPending(own.id);
+      pending = await store.getPending(own.id);
       while (coveredTo < horizon) {
         if (pending && pending.fromMs !== coveredTo) {
           // 回滚到旧版本时它可能推进 cursor，却不认识暂存表。只清旧暂存，不退回/跳过正式进度。
@@ -239,7 +240,11 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
       }
       return result();
     } catch (error) {
-      if (["pending-total-changed", "invalid-log-row", "pending-page-not-advancing", "pending-page-overlap", "pending-count-mismatch"].includes(error?.code)) {
+      const paginationMismatch = ["pending-page-not-advancing", "pending-page-overlap", "pending-count-mismatch"].includes(error?.code);
+      if (paginationMismatch || error?.code === "invalid-log-row") {
+        if (paginationMismatch && pending) {
+          await store.discardPending(own.id, { fromMs: coveredTo, expectedRevision: pending.revision });
+        }
         log(kind.tag, own.id, "validation failed", error.code);
         return result({ error: error.code });
       }

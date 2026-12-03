@@ -13,6 +13,7 @@ import { currentUserSelection, userDirectoryOf, userSelectionOf } from "./user-o
 
 const HOUR_MS = 3600000, DAY_MS = 86400000;
 const MODELS_TTL_MS = 10 * 60000;
+const MODELS_CACHE_LIMIT = 256;
 const MODELS_SHOWN = 4; // 最多列 4 个，剩下的合成「其他 N 个模型」
 
 // 只替换今天，昨天及更早的已计算结果继续复用。
@@ -148,18 +149,26 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   return payload;
 }
 
-// 抽屉里「按模型分」：近 7 天这个用户的模型占比。按用户名缓存 10 分钟；同一用户同时点几次只读一次；额度紧、断路不读
+// 抽屉里「按模型分」：近 7 天的模型占比。同一站点、授权版本和用户名共享一次读取，缓存 10 分钟。
 export async function userModels(rt, own, username, { now = Date.now() } = {}) {
+  const { id, authVersion } = own;
+  const sourceIsCurrent = () => {
+    const current = ownStationOf(rt);
+    return current?.id === id && current.authVersion === authVersion;
+  };
+  if (!sourceIsCurrent()) return { models: null, error: "USER_DATA_UNAVAILABLE" };
+  const key = JSON.stringify([id, authVersion ?? "", username]);
   const cache = (rt._userOpsModels ||= new Map());
-  const hit = cache.get(username);
+  const hit = cache.get(key);
   if (hit && now - hit.at < MODELS_TTL_MS) return hit.value;
   const inflight = (rt._userOpsModelsInflight ||= new Map());
-  if (inflight.has(username)) return inflight.get(username);
+  if (inflight.has(key)) return inflight.get(key);
   const request = ownRequestState(String(own.baseUrl || "").replace(/\/+$/, ""), now);
-  if (request.broken || request.used + 1 > USER_OPS.BUDGET_MAX_USED) return { models: null, error: "BUSY" };
+  if (inflight.size >= MODELS_CACHE_LIMIT || request.broken || request.used + 1 > USER_OPS.BUDGET_MAX_USED) return { models: null, error: "BUSY" };
   const promise = (async () => {
     try {
-      const rows = await queryOwnData(own, dayStartInTz(shiftDayLabel(dayKeyInTz(now, businessTimeZone()), -6), businessTimeZone()), now, "model", { username });
+      const rows = await queryOwnData({ ...own }, dayStartInTz(shiftDayLabel(dayKeyInTz(now, businessTimeZone()), -6), businessTimeZone()), now, "model", { username });
+      if (!sourceIsCurrent() || rt._userOpsModels !== cache) return { models: null, error: "USER_DATA_UNAVAILABLE" };
       const byModel = new Map();
       for (const row of rows) byModel.set(row.key, (byModel.get(row.key) || 0) + row.cost);
       const sorted = [...byModel].map(([model, cost]) => ({ model, cost })).filter((item) => item.cost > 0).sort((a, b) => b.cost - a.cost || a.model.localeCompare(b.model));
@@ -168,20 +177,23 @@ export async function userModels(rt, own, username, { now = Date.now() } = {}) {
       const rest = sorted.slice(MODELS_SHOWN);
       const restCost = rest.reduce((sum, item) => sum + item.cost, 0);
       const value = { models: top, others: rest.length ? { count: rest.length, cost: restCost, share: total > 0 ? restCost / total : 0 } : null, total, error: null };
-      cache.set(username, { at: now, value });
+      cache.delete(key);
+      if (cache.size >= MODELS_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+      cache.set(key, { at: now, value });
       return value;
     } catch (error) {
       return { models: null, error: error?.code || "ERROR" };
-    } finally { inflight.delete(username); }
+    } finally { inflight.delete(key); }
   })();
-  inflight.set(username, promise);
+  inflight.set(key, promise);
   return promise;
 }
 
 // 抽屉：一个用户的详情（近 30 天每天、今天每小时、余额变化和充值、按模型分）；用户在整页的数里（状态、四个数）一并给
 export async function userDetail(rt, ops, store, id, { now = Date.now() } = {}) {
-  const own = ownStationOf(rt);
-  if (!own) return { unset: true };
+  const station = ownStationOf(rt);
+  if (!station) return { unset: true };
+  const own = { ...station };
   const page = await localUsersPage(rt, ops, store, { now });
   const row = page.users?.find((item) => item.id === Number(id));
   const list = (await userDirectoryOf(rt, store, own.id))?.users || [];

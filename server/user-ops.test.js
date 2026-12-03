@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createUserOps, forgetUserOps } from "./user-ops.js";
-import { localUsersPage, userDetail, usersPage, usersResponse } from "./user-ops-page.js";
+import { localUsersPage, userDetail, userModels, usersPage, usersResponse } from "./user-ops-page.js";
 import { currentUserSelection, saveUserSelection, userDirectoryOf } from "./user-ops-selection.js";
 import { churnResponse } from "./user-ops-churn.js";
 import { MemoryUserOpsStore } from "./test-support/user-ops-memory-store.js";
@@ -13,6 +13,46 @@ const H = 3600000, MIN = 60000;
 const START = Date.parse("2026-11-01T12:00:00Z");
 const QUOTA_PER_UNIT = 500000;
 const own = { id: "own1", name: "我的站点", isOwn: true, type: "newapi", baseUrl: "https://own.test", accessToken: "tok" };
+
+test("用户模型缓存与在途请求按站点和授权版本隔离", async (t) => {
+  resetOwnRequestBudget();
+  const first = { ...own, authVersion: 1 }, second = { ...first, id: "own2", baseUrl: "https://other.test" };
+  let current = first;
+  const rt = { store: { list: () => [current] }, _userOpsStore: new MemoryUserOpsStore() };
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const reads = [];
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ success: true, data: { quota_per_unit: QUOTA_PER_UNIT } });
+    const username = url.searchParams.get("username");
+    reads.push([url.host, username]);
+    if (url.host === "own.test" && username === "pending") {
+      started.resolve();
+      await gate.promise;
+    }
+    return Response.json({ success: true, data: [{ model_name: url.host, quota: QUOTA_PER_UNIT }] });
+  });
+  const models = (station, username) => userModels(rt, station, username, { now: START });
+  assert.equal((await models(first, "cached")).models[0].model, "own.test");
+  const oldRequest = models(first, "pending");
+  await started.promise;
+  current = second;
+  try {
+    assert.equal((await models(second, "cached")).models[0].model, "other.test");
+    assert.equal((await models(second, "pending")).models[0].model, "other.test");
+    assert.equal((await models(second, "cached")).models[0].model, "other.test");
+    second.authVersion += 1;
+    await models(second, "cached");
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual(await oldRequest, { models: null, error: "USER_DATA_UNAVAILABLE" });
+  assert.deepEqual(reads, [["own.test", "cached"], ["own.test", "pending"], ["other.test", "cached"], ["other.test", "pending"], ["other.test", "cached"]]);
+  await forgetUserOps(rt, second.id);
+  assert.equal(rt._userOpsModelsInflight, null);
+  assert.equal(rt._userOpsModels, null);
+});
 
 // users：[{ id, username, role?, status?, balance, burn（每小时花多少美元，余额每步跟着降，用量表按小时生成） }]
 function makeSite(t, users, { rules = {}, settings = {}, channels = [{ id: "c1", enabled: true, type: "webhook", name: "钉" }], send = null, tweak = {} } = {}) {

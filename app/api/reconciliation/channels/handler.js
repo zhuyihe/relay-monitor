@@ -30,7 +30,10 @@ export async function handleChannelProfitRequest(request, rt, operation) {
     return Response.json(result);
   } catch (error) {
     // 原文可能回显令牌：脱敏以后再给（和接入向导的接口一个做法）
-    const reason = connectionDiagnostic(error?.message || "操作没完成，请稍后再试", [rt.store?.get?.(ownStationId)]);
+    const upstreamId = readOnly ? search.get("upstreamStationId") : body.upstreamStationId;
+    const stations = [rt.store?.get?.(ownStationId), upstreamId && rt.store?.get?.(upstreamId),
+      ...(rt.store?.list?.({ includeUnmonitored: true }) || [])];
+    const reason = connectionDiagnostic(error?.message || "操作没完成，请稍后再试", stations);
     return Response.json({ error: reason, code: error?.code || "CHANNEL_PROFIT_FAILED" }, { status: 400 });
   }
 }

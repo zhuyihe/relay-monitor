@@ -18,9 +18,62 @@ async function stationRoute() {
     const { PUT, DELETE } = await import("./route.js");
     const { POST } = await import("../route.js");
     const { POST: testRead } = await import("../test/route.js");
-    return { PUT, DELETE, POST, testRead };
+    const { GET: audit } = await import("../../own/audit/route.js");
+    return { PUT, DELETE, POST, testRead, audit };
   } finally { hook.deregister(); }
 }
+
+test("日志精算按站、地址、授权、汇率和业务日缓存，换站后丢弃在途结果", async (t) => {
+  const { audit } = await stationRoute();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-01T03:00:00+08:00") });
+  const first = { id: "first", type: "newapi", isOwn: true, name: "甲", baseUrl: "https://audit-a.test", accessToken: "fixture-a", authVersion: 1, cnyPerUsd: 5 };
+  const second = { ...first, id: "second", name: "乙", baseUrl: "https://audit-b.test", accessToken: "fixture-b", cnyPerUsd: 7 };
+  let own = first;
+  const rt = { store: { list: () => [own] } };
+  const logs = [], started = Promise.withResolvers(), gate = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    assert.equal(url.pathname, "/api/log/");
+    logs.push(url.host);
+    if (url.searchParams.get("username") === "pending") {
+      started.resolve();
+      await gate.promise;
+    }
+    return Response.json({ success: true, data: { total: 1, items: [{ username: url.host, quota: 500000 }] } });
+  });
+  const read = (query = "") => audit(new Request(`https://console.test/api/own/audit?range=today${query}`), rt);
+  let payload = await (await read()).json();
+  assert.deepEqual([payload.station.id, payload.byUser[0].user], ["first", "audit-a.test"]);
+  await read();
+  assert.equal(logs.length, 1);
+  const stale = read("&user=pending");
+  await started.promise;
+  own = second;
+  try {
+    payload = await (await read()).json();
+    assert.deepEqual([payload.station.id, payload.byUser[0].user], ["second", "audit-b.test"]);
+    second.baseUrl = "https://audit-c.test";
+    assert.equal((await (await read()).json()).byUser[0].user, "audit-c.test");
+    second.cnyPerUsd = 8;
+    assert.equal((await (await read()).json()).station.cnyPerUsd, 8);
+    second.authVersion += 1;
+    await read();
+    assert.deepEqual(logs, ["audit-a.test", "audit-a.test", "audit-b.test", "audit-c.test", "audit-c.test", "audit-c.test"]);
+  } finally {
+    gate.resolve();
+  }
+  const rejected = await stale;
+  assert.equal(rejected.status, 409);
+  assert.equal((await rejected.json()).code, "RESOURCE_CHANGED");
+  // 跨午夜不到五分钟，两个「今天」也必须分别读取。
+  t.mock.timers.setTime(Date.parse("2026-11-01T23:59:00+08:00"));
+  const before = await (await read()).json();
+  t.mock.timers.tick(120000);
+  const after = await (await read()).json();
+  assert.notEqual(before.startMs, after.startMs);
+  assert.equal(logs.length, 8);
+});
 
 test("新增和编辑的可选续期令牌加密保存，缺失或过期的 exp 触发立即续期", async (t) => {
   const { POST, PUT } = await stationRoute();

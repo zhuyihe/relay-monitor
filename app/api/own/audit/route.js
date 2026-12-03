@@ -7,12 +7,15 @@ import { ownStationErrorCode } from "../../../../lib/error-copy.js";
 import { OWN_STATION_UNSET } from "../../../../lib/format.js";
 import { queryOwnLogAudit } from "../../../../lib/providers.js";
 import { resolveOwnWindow } from "../../../../server/own-helpers.js";
+import { ownStationOf } from "../../../../server/user-ops.js";
 
 const MAX_ROWS_CAP = 20000;
+const sourceOf = (station) => station && JSON.stringify([
+  station.id, station.baseUrl, station.userId || "", station.authVersion ?? "", station.cnyPerUsd ?? "",
+]);
 
 export const GET = withAuth(async (request, rt) => {
-  const { store } = rt;
-  const own = store.list().find((s) => s.isOwn && s.type === "newapi");
+  const own = ownStationOf(rt);
   if (!own) {
     return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   }
@@ -24,15 +27,19 @@ export const GET = withAuth(async (request, rt) => {
   const maxRows = Math.min(MAX_ROWS_CAP, Math.max(100, Number(sp.get("maxRows")) || 4000));
   const longContextTokens = Math.max(1000, Number(sp.get("longCtx")) || 200000);
 
+  const source = sourceOf(own);
+  const sourceChanged = () => sourceOf(ownStationOf(rt)) !== source;
+  const changedResponse = () => json({ error: "自营站点已变更，请刷新后重试", code: "RESOURCE_CHANGED" }, 409);
   const cache = (rt._ownAuditCache ||= new Map());
-  const cacheKey = [range, tz, model, username, group, maxRows, longContextTokens].join("|");
+  const cacheKey = JSON.stringify([source, range, tz, startMs, model, username, group, maxRows, longContextTokens]);
   const hit = cache.get(cacheKey);
   if (hit && Date.now() - hit.at < 300000) return json(hit.payload);
 
   try {
-    const audit = await queryOwnLogAudit(own, {
+    const audit = await queryOwnLogAudit({ ...own }, {
       startMs, endMs: now, model, username, group, maxRows, longContextTokens,
     });
+    if (sourceChanged()) return changedResponse();
     const payload = {
       range, tz, startMs, endMs: now,
       station: { id: own.id, name: own.name, cnyPerUsd: own.cnyPerUsd ?? null },
@@ -46,6 +53,7 @@ export const GET = withAuth(async (request, rt) => {
     cache.set(cacheKey, { at: Date.now(), payload });
     return json(payload);
   } catch (err) {
+    if (sourceChanged()) return changedResponse();
     // 读自营站点没成：码由 ownStationErrorCode 给（lib/error-copy.js，§8.2）——通用的繁忙、连不上和认不出的说「自营站点暂时读不到」，
     // 内容不对的说「自营站点返回的内容不对」，有自己那句话的码照旧
     return json({ error: err?.message || String(err), code: ownStationErrorCode(err) }, 502);

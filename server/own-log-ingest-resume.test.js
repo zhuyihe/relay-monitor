@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { INGEST, createOwnLogIngest } from "./own-log-ingest.js";
+import { CONSUME_KIND, INGEST, createOwnLogIngest } from "./own-log-ingest.js";
 import { MemoryOwnLogStore } from "./test-support/own-log-memory-store.js";
 import { ownUsersKey } from "./own-helpers.js";
 import { resetOwnRequestBudget, noteOwnRequest, OWN_RATE_LIMIT, INGEST_RESERVE } from "../lib/own-request-budget.js";
@@ -185,7 +185,7 @@ for (const kind of ["duplicate-page", "changed-total", "invalid-id", "out-of-win
     assert.ok(result.error, "inconsistent response must stop this window");
     assert.equal((await store.getCursor("own")).coveredToMs, FROM);
     assert.equal((await totals(store)).requests, 0);
-    if (kind === "changed-total") assert.equal(await store.getPending("own"), null, "changed source discards unpublished staging");
+    if (kind === "changed-total" || kind === "duplicate-page") assert.equal(await store.getPending("own"), null, "inconsistent pagination discards unpublished staging");
     else assert.equal((await store.getPending("own")).nextPage, 2, "unsafe page never becomes durable progress");
   });
 }
@@ -278,10 +278,43 @@ test("unknown total cannot silently accept a partially overlapping page", async 
   assert.ok(result.error);
   assert.equal((await store.getCursor("own")).coveredToMs, FROM);
   assert.equal((await totals(store)).requests, 0);
-  const pending = await store.getPending("own");
-  assert.equal(pending.nextPage, 2);
-  assert.equal(pending.seenIds.length, 100, "99 new rows from the unsafe page must not be persisted");
+  assert.equal(await store.getPending("own"), null, "a partial overlap discards the entire unpublished window");
 });
+
+for (const code of ["pending-page-overlap", "pending-count-mismatch"]) {
+  test(`坏分页原地从第一页重读并只入桶一次（${code}）`, async (t) => {
+    resetOwnRequestBudget();
+    const now = TO + INGEST.LAG_MS;
+    t.mock.method(Date, "now", () => now);
+    const own = { id: "own", type: "newapi", isOwn: true, baseUrl: "https://ingest-replay.test", accessToken: "fixture-token" };
+    const rt = { _ownUsersCache: { key: ownUsersKey(own), startedAt: now - 1000, list: USERS, unknown: new Map() } };
+    const store = new MemoryOwnLogStore();
+    const logs = rows(150), pages = [];
+    let broken = true;
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const url = new URL(input);
+      assert.equal(url.pathname, "/api/log/");
+      const page = Number(url.searchParams.get("p"));
+      assert.equal(Number(url.searchParams.get("start_timestamp")), FROM / 1000);
+      pages.push(page);
+      let items = logs.slice((page - 1) * INGEST.PAGE_SIZE, page * INGEST.PAGE_SIZE);
+      if (broken && page === 2) items = code === "pending-page-overlap" ? [logs[0], ...items.slice(1)] : items.slice(1);
+      return Response.json({ success: true, data: { items, total: logs.length } });
+    });
+    await store.startCursor("own", FROM);
+    const kind = { ...CONSUME_KIND, limits: { ...CONSUME_KIND.limits, minAdvanceMs: 0 } };
+    const ingest = createOwnLogIngest(rt, { store, kind, now: () => now });
+    assert.equal((await ingest.ingestOnce(own)).error, code);
+    assert.equal(await store.getPending("own"), null);
+    assert.equal((await store.getCursor("own")).coveredToMs, FROM);
+    assert.equal((await totals(store)).requests, 0);
+    broken = false;
+    await ingest.ingestOnce(own);
+    assert.deepEqual(pages, [1, 2, 1, 2]);
+    assert.equal((await store.getCursor("own")).coveredToMs, now - INGEST.LAG_MS);
+    assert.equal((await totals(store)).requests, logs.length);
+  });
+}
 
 test("staging left by an older version is discarded if the authoritative cursor advanced", async (t) => {
   resetOwnRequestBudget();
