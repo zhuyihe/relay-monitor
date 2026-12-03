@@ -53,7 +53,10 @@ export const PUT = withAuth(async (request, rt) => {
   if (!own) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   const body = await request.json().catch(() => ({}));
   const keys = dedupeResoldKeys(body?.keys);
-  await store.update(own.id, { resoldAdminKeys: keys });
+  const saved = await store.update(own.id, { resoldAdminKeys: keys });
   ownCache(rt).clear(); // 影响利润口径，清缓存让下次分析重算
-  return json({ resoldAdminKeys: own.resoldAdminKeys });
+  rt.reconciliation?.invalidateSources?.();
+  // 保存与上游读取分开：读失败也已经保存，四端等同一份新结果。
+  await rt.reconciliation?.profitPage?.({ preset: "today" }, { cacheOnly: true, refreshToday: true }).catch(() => {});
+  return json({ resoldAdminKeys: saved?.resoldAdminKeys ?? keys });
 });

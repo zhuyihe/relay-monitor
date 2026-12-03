@@ -83,6 +83,20 @@ test("分析消费和统一核算金额不同时，收入、分日金额和净�
   assert.equal(f.calls.some((u) => u.pathname === "/api/data/self"), false);
 });
 
+test("自营业务把今日、昨日和滚动范围直接交给同一个利润入口", async (t) => {
+  const f = fixture(t), { GET } = await ownAnalyticsRoute();
+  for (const range of ["today", "yesterday", "7d", "30d"]) {
+    const body = await (await GET(new Request(`https://local.test/api/own/analytics?range=${range}`), f.rt)).json();
+    assert.equal(body.range, range);
+    if (range === "yesterday") {
+      assert.equal(body.endMs, Date.parse("2026-10-20T00:00:00+08:00"));
+      assert.equal(body.startMs, Date.parse("2026-10-19T00:00:00+08:00"));
+      assert.deepEqual(body.byUser.map(({ user }) => user), ["root"]);
+    }
+    assert.deepEqual(f.financialReads.at(-1), [{ preset: range }, { cacheOnly: true, refreshToday: false, nowMs: NOW }]);
+  }
+});
+
 test("用户目录读不到时，已核实的财务账不被用户分析改写", async (t) => {
   const f = fixture(t, { failUsers: true });
   const { GET } = await ownAnalyticsRoute();

@@ -3,6 +3,7 @@
 // 所有写通过 save() 串行化写透 MySQL——消费方（26 个端点/告警/日报）零改动。
 import { hashPassword, INITIAL_PASSWORD, verifyPassword } from "../lib/auth.js";
 import { normalizeOffPeriods } from "../lib/consume-log.js";
+import { resoldAdminKeyBasis } from "../lib/own-log-bucket.js";
 import { ALERT_RULE_KEYS, CHANNEL_EVENT_KEYS, CHANNEL_HEALTH_ALERT_RULES, DEFAULT_RULES, UNNAMED_CHANNEL, resetNoRenewalAlertState } from "../lib/alert-rules.js";
 import { createHash, randomBytes } from "node:crypto";
 import { onboardingBaseUrl, UPSTREAM_SECRET_FIELDS } from "../lib/channel-onboarding.js";
@@ -780,7 +781,13 @@ export class Store {
         s.noRenewal = noRenewal;
       }
       if ("fixedPurchases" in patch) s.fixedPurchases = sanitizePurchases(patch.fixedPurchases) || [];
-      if ("resoldAdminKeys" in patch) s.resoldAdminKeys = sanitizeResoldKeys(patch.resoldAdminKeys) || [];
+      if ("resoldAdminKeys" in patch) {
+        const keys = sanitizeResoldKeys(patch.resoldAdminKeys) || [];
+        if (JSON.stringify(resoldAdminKeyBasis(keys)) !== JSON.stringify(resoldAdminKeyBasis(s.resoldAdminKeys ?? []))) {
+          s.resoldAdminKeysChangedAtMs = Date.now();
+        }
+        s.resoldAdminKeys = keys;
+      }
       if ("keyAgentUrl" in patch) {
         const url = assertKeyAgentUrl(patch.keyAgentUrl);
         if (url && s.keyAgentSecret && !sameEndpoint(s.keyAgentUrl, url) && !String(patch.keyAgentSecret ?? "").trim()) throw endpointChangedError();

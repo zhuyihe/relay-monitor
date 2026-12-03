@@ -359,6 +359,56 @@ test("上海凌晨看昨天：UTC 规则的另一日账单既不计入财务汇�
     [2 * DAY, DAY, DAY, false]);
   const detail = await f.rt.reconciliation.profitDetail({ ruleIds: [utc.id], day: "2026-10-11" });
   assert.deepEqual([detail.income.usd, detail.actual.main, detail.grossProfitUsd, detail.unavailable.code], [null, null, null, "WAITING_FOR_BILL"]);
+
+  const { computeProfit } = await import("./own-helpers.js");
+  const { overviewPage } = await import("./overview-page.js");
+  const { buildReport } = await import("./report.js");
+  const originalFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input, init) => {
+    const url = new URL(String(input));
+    if (url.host === "own.test" && ["/api/data/", "/api/data/users"].includes(url.pathname)) return Response.json({ success: true, data: [] });
+    return originalFetch(input, init);
+  });
+  f.rt.history = { usedSince: () => null, predict: () => null, dailySpendView: () => ({ state: "none", days: [] }), sparkline: () => [] };
+  const before = await computeProfit(f.rt, f.own, { preset: "yesterday", now: f.state.now });
+  assert.deepEqual(before, page.financialSummary);
+  assert.equal((await buildReport(f.rt)).degraded, true);
+  for (const preset of ["7d", "30d"]) {
+    const rolled = await f.rt.reconciliation.profitPage({ preset }, { cacheOnly: true });
+    const utcDays = rolled.rows.find((row) => row.ruleIds.includes(utc.id)).daily;
+    assert.equal(utcDays.find((day) => day.day === "2026-10-10").state, "fixed");
+    assert.equal(utcDays.find((day) => day.day === "2026-10-11").state, "reading");
+    assert.deepEqual(await computeProfit(f.rt, f.own, { preset, now: f.state.now }), rolled.financialSummary);
+  }
+
+  await f.round("2026-10-12T09:00:00");
+  assert.ok(f.costOn("2026-10-11").some((row) => row.rule_id === utc.id));
+  const fixed = (await f.rt.reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true })).financialSummary;
+  assert.equal(fixed.complete, true);
+  assert.deepEqual([fixed.incomeCny, fixed.upstreamCostCny, fixed.grossProfitCny], [4 * DAY, 2 * DAY, 2 * DAY]);
+  assert.deepEqual(await computeProfit(f.rt, f.own, { preset: "yesterday", now: f.state.now }), fixed);
+  assert.deepEqual((await overviewPage(f.rt, { preset: "yesterday" })).profit.financialSummary, fixed);
+  const report = await buildReport(f.rt, { nowMs: f.state.now });
+  assert.equal(report.degraded, false);
+  assert.match(report.text, /按各自账单时区的同一日期核算/);
+});
+
+test("规则时区先过午夜时，滚动范围保留仍属主站今天的同名固定账", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9], channelKey: { 1: 9 } });
+  await f.at("2026-10-10T10:00:00");
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
+  const [rule] = f.repository.tables.rules;
+  rule.timezone = "Asia/Tokyo";
+  await settle(f, ["2026-10-10T23:30:00", "2026-10-11T23:30:00"]);
+  assert.equal(f.costOn("2026-10-11").length, 1);
+  for (const preset of ["today", "7d", "30d"]) {
+    const page = await f.rt.reconciliation.profitPage({ preset }, { cacheOnly: true });
+    const [row] = page.rows, today = row.daily.find((day) => day.day === "2026-10-11");
+    assert.deepEqual([today.incomeUsd, today.actualCostMain, today.grossUsd], [2 * DAY, DAY, DAY]);
+    assert.ok(row.keys.length);
+    assert.equal(row.keys[0].costMain, row.actualCostMain);
+    assert.ok(page.financialSummary.warningCodes.includes("billing_timezones"));
+  }
 });
 
 test("手动选 Key 兜底只在没配读取服务时判：配了读取服务的站点不判「Key 没有用量」", async (t) => {
@@ -1916,6 +1966,20 @@ for (const upstreamType of ["newapi", "sub2api"]) {
     assert.deepEqual(await verify(), before, "反复重绑既不丢收入，也不叠加 Key 成本");
   });
 }
+
+test("没有渠道账本的固定采购日，按自营售价系数折算主站额度", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi" });
+  f.store.get(f.supplier.id).createdAt = new Date(SH("2026-10-10T00:00:00")).toISOString();
+  await f.store.update(f.own.id, { cnyPerUsd: 7.2 });
+  await f.store.update(f.supplier.id, { fixedPurchases: [{ amount: 72, days: 1, startDate: "2026-10-10" }], cnyPerUsd: 2 });
+  await f.round("2026-10-11T09:00:00");
+  assert.deepEqual(f.costOn("2026-10-10"), []);
+  const page = await f.rt.reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true });
+  assert.equal(page.financialSummary.fixedCostCny, 72);
+  assert.equal(page.accountingTotals.fixedCost, 10);
+  await f.store.update(f.own.id, { cnyPerUsd: null });
+  assert.equal((await f.rt.reconciliation.profitPage({ preset: "yesterday" })).accountingTotals.fixedCost, 72);
+});
 
 test("01 · 按量与固定双向切换，人民币范围金额等于两次单日查询，今天直接取当天用量", async (t) => {
   const f = await setup(t, { upstreamType: "newapi", keys: [9], channelKey: { 1: 9 } });

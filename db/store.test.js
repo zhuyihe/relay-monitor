@@ -8,6 +8,27 @@ import { evaluateStation } from "../lib/alerts.js";
 import { INITIAL_PASSWORD, hashPassword, verifyPassword } from "../lib/auth.js";
 import { fakePool } from "./test-support/fake-pool.js";
 
+test("转售名单的分类变更时间随站点保存，重排和等价 Key 名不重新标记", async (t) => {
+  let now = 10000;
+  t.mock.method(Date, "now", () => now);
+  const pool = fakePool(), conn = await pool.getConnection(), store = new Store(pool);
+  const station = await store.add({ type: "newapi", baseUrl: "https://own.test" });
+  let doc;
+  t.mock.method(conn, "query", async (sql, params) => {
+    if (sql.includes("INSERT INTO stations")) doc = JSON.parse(params[0][0][2]);
+    return [[]];
+  });
+  const keys = [{ username: "root", tokenName: "Sale" }, { username: "root", tokenName: "Other" }];
+  await store.update(station.id, { resoldAdminKeys: keys });
+  assert.equal(station.resoldAdminKeysChangedAtMs, now);
+  assert.equal(doc.resoldAdminKeysChangedAtMs, now);
+  now += 10000;
+  await store.update(station.id, { resoldAdminKeys: [keys[1], { username: "root", tokenName: "sale" }] });
+  assert.equal(station.resoldAdminKeysChangedAtMs, 10000);
+  await store.update(station.id, { resoldAdminKeys: [] });
+  assert.equal(doc.resoldAdminKeysChangedAtMs, now);
+});
+
 test("导入 Sub2API 人工登录授权后，改名保留续期、更新授权替换缓存、换站点不沿用授权", async () => {
   const store = new Store(fakePool());
   const session = { accessToken: "authorized-jwt", refreshToken: "authorized-refresh", expiresAt: 12345 };

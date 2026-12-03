@@ -69,7 +69,7 @@ test("首页客户消费共用用户运营快照，财务收入和覆盖金额�
   assert.equal(result.financial.asOf, f.now - 300000);
   assert.deepEqual([result.coverage.covered, result.coverage.missing], [9, 2]);
   assert.equal(result.coverage.ratio, 9 / 11);
-  assert.deepEqual(f.calls, [{ input: { preset: "today" }, options: { cacheOnly: true, passive: true } }, { input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true } }]);
+  assert.deepEqual(f.calls, [{ input: { preset: "today" }, options: { cacheOnly: true, passive: true, nowMs: f.now } }, { input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true, nowMs: f.now } }]);
   assert.equal(result.users.activity.count, 1);
   assert.equal(result.users.reminderCount, 1);
 });
@@ -78,7 +78,7 @@ test("昨天汇总只读完整历史日志，客户余额和提醒仍是当前�
   t.mock.method(globalThis, "fetch", async () => { throw Error("昨日不得触发取数或回补"); });
   const f = runtime();
   const result = await overviewPage(f.rt, { preset: "yesterday", now: f.now });
-  assert.deepEqual(f.calls, [{ input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true } }]);
+  assert.deepEqual(f.calls, [{ input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true, nowMs: f.now } }]);
   assert.equal(result.users.activity.count, 2);
   assert.deepEqual(result.users.consumption, { amount: 60, asOf: f.now });
   assert.equal(result.users.balanceAt, f.now);
@@ -142,6 +142,15 @@ test("主站昨天关闭过收费记录，即使采集游标完整也不发布�
   }
   const earlierOnly = { id: "own", consumeLogOffPeriods: [{ fromMs: startMs - 3600000, toMs: startMs }] };
   assert.equal((await readOverviewIncome(f.store, earlierOnly, { startMs, endMs, closed: true }, 500000)).amount, 12.9);
+});
+
+test("转售分类变更后，首页全站账单不读取旧分类消费桶", async () => {
+  const f = fixture(), own = { id: "own", resoldAdminKeysChangedAtMs: startMs + 3600000 };
+  const old = await readOverviewIncome(f.store, own, { startMs, endMs, closed: true }, 500000);
+  assert.equal(old.amount, null);
+  assert.deepEqual(f.reads, []);
+  const after = await readOverviewIncome(f.store, own, { startMs: startMs + 3600000, endMs, closed: true }, 500000);
+  assert.equal(after.amount, 12.9);
 });
 
 test("已计入渠道必须证明与主站昨天同起止，跨时区或没有时窗时不比较金额", async () => {

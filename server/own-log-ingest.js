@@ -120,6 +120,7 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
     if (!allowance.allowed) return { skipped: allowance.reason, pages: 0 };
     // 管理员名单读不到这轮不读（进度也不建）：桶里「管理员自用」会算错，而且错了就留在桶里（错误日志不分管理员，不要名单）
     let adminSet = new Set(), resoldKeys = [];
+    const adminKeysChangedAtMs = own.resoldAdminKeysChangedAtMs ?? null;
     if (kind.needsAdmins) {
       try { ({ adminSet } = await readOwnAdminDirectory(rt, own)); resoldKeys = resoldAdminKeysOf(own); }
       catch (error) { return { skipped: "admins", pages: 0, error: error?.code || error?.message }; }
@@ -152,7 +153,8 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
     const context = kind.prepare ? await kind.prepare({ rt, own, now: at }) : {};
     // 暂存只含编号和聚合值，不留用户名、Key 名、请求内容。管理员/转售归类改变时拒绝混用两种口径。
     const classificationKey = createHash("sha256").update(JSON.stringify({
-      kind: kind.name, extra: context.key ?? null, admins: [...adminSet].sort(), resold: resoldKeys.map((key) => [key.username, key.tokenName]).sort(),
+      kind: kind.name, extra: context.key ?? null, admins: [...adminSet].sort(),
+      resold: resoldKeys.map((key) => [key.username, key.tokenName]).sort(), ...(kind.needsAdmins && adminKeysChangedAtMs != null ? { adminKeysChangedAtMs } : {}),
     })).digest("hex");
     const result = (extra = {}) => ({ pages, windows, coveredToMs: coveredTo, skipChecked: true, ...extra });
     const invalid = (code) => Object.assign(new Error(code), { code });

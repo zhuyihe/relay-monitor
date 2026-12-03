@@ -27,7 +27,15 @@ export const GET = withAuth(async (request, rt) => {
   const accountingGeneration = rt._reconciliationBillingGeneration || 0;
   const sp = new URL(request.url).searchParams;
   // 展示窗口 + 上一等长窗口（环比用来抓「昨天 $11、今天 $152」这类跳变）
-  const { range, tz, now, todayLabel, midnight, startMs, spanDays, prevStart, prevEnd } = resolveOwnWindow(sp);
+  const business = resolveOwnWindow(sp);
+  const { tz, now, todayLabel, midnight } = business;
+  const yesterday = sp.get("range") === "yesterday";
+  const range = yesterday ? "yesterday" : business.range;
+  const startMs = yesterday ? dayStartInTz(shiftDayLabel(todayLabel, -1), tz) : business.startMs;
+  const endMs = yesterday ? midnight : now;
+  const spanDays = yesterday ? 1 : business.spanDays;
+  const prevStart = yesterday ? dayStartInTz(shiftDayLabel(todayLabel, -2), tz) : business.prevStart;
+  const prevEnd = yesterday ? startMs : business.prevEnd;
   // 日期一律按业务时区的日历天推算，不假定一天 24 小时（夏令时切换日也对得上）
   const dayStartOf = (ms) => dayStartInTz(dayKeyInTz(ms, tz), tz);
   const wideStart = dayStartInTz(shiftDayLabel(todayLabel, -34), tz); // 预测需要更长的历史
@@ -36,7 +44,7 @@ export const GET = withAuth(async (request, rt) => {
   const cacheKey = `${range}|${tz}`;
   const hit = cache.get(cacheKey);
   const refresh = request.method === "POST";
-  if (!refresh && hit && hit.accountingGeneration === accountingGeneration && Date.now() - hit.at < 60000) return json(hit.payload);
+  if (!refresh && hit && hit.payload.startMs === startMs && hit.accountingGeneration === accountingGeneration && Date.now() - hit.at < 60000) return json(hit.payload);
 
   try {
     // 模型行一次拉 35 天（窗口展示 + 日消费预测共用）；用户行只拉展示窗口。
@@ -44,14 +52,15 @@ export const GET = withAuth(async (request, rt) => {
     const prevCovered = prevStart >= wideStart;
     // 上一窗口是已经过去的小时汇总：多取到该小时末端，按真实窗口筛选，避免结束秒数变化导致每分钟重拉历史。
     const previousReadEnd = (Math.floor(prevEnd / 3600000) + 1) * 3600000;
-    const [modelRows, userRows, prevUserRows, prevModelFetched] = await Promise.all([
+    const [modelRows, windowUsers, prevUserRows, prevModelFetched] = await Promise.all([
       readOwnRows(rt, own, "model", wideStart, now, { ttlMs: 60000, refresh }),
-      readOwnRows(rt, own, "user", startMs, now, { ttlMs: 60000, refresh }),
+      readOwnRows(rt, own, "user", startMs, endMs, { ttlMs: 60000, refresh }),
       readOwnRows(rt, own, "user", prevStart, previousReadEnd, { ttlMs: 10 * 60000 }).then((rows) => rows.filter((row) => row.t < prevEnd)).catch(() => null),
       prevCovered ? null : readOwnRows(rt, own, "model", prevStart, previousReadEnd, { ttlMs: 10 * 60000 }).then((rows) => rows.filter((row) => row.t < prevEnd)).catch(() => null),
     ]);
 
-    const winModel = modelRows.filter((r) => r.t >= startMs);
+    const winModel = modelRows.filter((r) => r.t >= startMs && r.t < endMs);
+    const userRows = windowUsers.filter((r) => r.t < endMs);
     const aggBy = (rows, field) => {
       const m = new Map();
       for (const r of rows) {
@@ -126,16 +135,16 @@ export const GET = withAuth(async (request, rt) => {
       ? modelRows.filter((r) => r.t >= prevStart && r.t < prevEnd)
       : (prevModelFetched || []);
     const [profit, flow] = await Promise.all([
-      computeProfit(rt, own, { startMs, now, refreshToday: refresh }),
+      computeProfit(rt, own, { preset: range, now, refreshToday: refresh }),
       // 分组 / 渠道口径：模型行里看不出「哪个分组涨了」「换到了哪个上游渠道」
       computeFlowBreakdown(rt, own, {
-        startMs, endMs: now, prevStartMs: prevStart, prevEndMs: prevEnd,
+        startMs, endMs, prevStartMs: prevStart, prevEndMs: prevEnd,
         totalCostUsd: winModel.reduce((a, r) => a + r.cost, 0),
       }),
     ]);
 
     const payload = {
-      range, tz, startMs, endMs: now,
+      range, tz, startMs, endMs,
       prevWindow: { startMs: prevStart, endMs: prevEnd, spanDays },
       station: { id: own.id, name: own.name, cnyPerUsd: own.cnyPerUsd ?? null },
       // token 口径提示：new-api 的 quota_data.token_used 只写 prompt+completion，

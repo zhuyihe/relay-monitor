@@ -82,13 +82,13 @@ export const REPORT_TEXT = Object.freeze({
 });
 
 // 汇总前一天（业务时区的一整天）的经营情况，返回 {title, text, html, degraded}
-export async function buildReport(rt) {
+export async function buildReport(rt, { nowMs = Date.now() } = {}) {
   const { store } = rt;
   const configuredOwn = store.list().find((s) => s.isOwn && s.type === "newapi");
   // 日报正文、HTML 和利润使用同一份售价/转售配置，读取期间的修改留到下一次生成。
   const own = configuredOwn ? { ...configuredOwn, resoldAdminKeys: (configuredOwn.resoldAdminKeys || []).map((key) => ({ ...key })) } : null;
   if (!own) throw Object.assign(new Error(OWN_STATION_UNSET), { code: "OWN_STATION_UNSET" });
-  const { tz, dayStart, dayEnd, wideStart } = reportDayWindow();
+  const { tz, dayStart, dayEnd, wideStart } = reportDayWindow(nowMs);
 
   const [modelRows, userRows] = await Promise.all([
     queryOwnData(own, wideStart, dayEnd, "model"),
@@ -112,7 +112,7 @@ export async function buildReport(rt) {
   // 用户只算这天消费金额大于 0 的：只调了免费模型的不算进「活跃用户」，也不进排行
   const byUser = agg(yUserRows).filter((u) => u.cost > 0).map((u) => ({ ...u, isAdmin: adminSet.has(u.key) }));
   // 这一天的利润（成本也只算这一天）
-  const profit = await computeProfit(rt, own, { startMs: dayStart, now: dayEnd });
+  const profit = await computeProfit(rt, own, { preset: "yesterday", now: nowMs });
 
   // 日序列（近 34 天，不含今天）→ 环比、前 7 天日均与预测
   // 按日期标签逐日推进（不加 24h），夏令时时区也不会错位
@@ -447,11 +447,11 @@ export function startReportScheduler(rt) {
     if (rt._reportRunning) return;
     const cfg = rt.store.settings.dailyReport;
     if (!cfg?.enabled || !cfg.time) return;
-    const { hhmm, today } = reportClock();
+    const now = Date.now();
+    const { hhmm, today } = reportClock(now);
     if (hhmm < cfg.time || cfg.lastSent === today) return;
     const previous = rt._reportDelivery?.day === today ? rt._reportDelivery
       : cfg.delivery?.day === today ? cfg.delivery : null;
-    const now = Date.now();
     if (previous && (previous.attempts >= REPORT_MAX_ATTEMPTS || previous.nextAttemptAt > now)) return;
     const retryDelay = REPORT_RETRY_MS * 2 ** (previous?.attempts || 0);
     const delivery = {
@@ -470,7 +470,7 @@ export function startReportScheduler(rt) {
       const successful = new Set(delivery.successfulChannelIds);
       const pending = channels.filter((channel) => !successful.has(channel.id));
       if (pending.length) {
-        const { title, text, html, degraded } = await buildReport(rt);
+        const { title, text, html, degraded } = await buildReport(rt, { nowMs: now });
         // 收入或成本没读到：先按退避重试，最后一次还是这样才发降级的那份（design/ui-copy-spec.md §10）
         if (degraded && delivery.attempts < REPORT_MAX_ATTEMPTS) throw new Error("收入或成本没读到，稍后再试");
         const results = await broadcast(pending, title, text, { event: "daily-report", html });

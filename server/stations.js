@@ -20,7 +20,7 @@ export function dailySpendOf(rt, station, today = null) {
 }
 
 export function redact(rt, s) {
-  const { accessToken, refreshToken, apiKey, password, s2Tokens, keyAgentSecret, onboardingOrigin, authorizationUpdateRef, alertState, profitInclusionChanges, ...rest } = s;
+  const { accessToken, refreshToken, apiKey, password, s2Tokens, keyAgentSecret, onboardingOrigin, authorizationUpdateRef, alertState, profitInclusionChanges, resoldAdminKeysChangedAtMs, ...rest } = s;
   const balance = s.balance && !s.balance.ok
     ? { ...s.balance, error: connectionDiagnostic(s.balance.error, s) }
     : s.balance;

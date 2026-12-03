@@ -3,7 +3,7 @@
 import { businessTimeZone, dayKeyInTz, dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
 import { rateSnapshotOf } from "../lib/profit.js";
 import { consumeLogOffOverlap } from "../lib/consume-log.js";
-import { OWN_LOG_SLOT_MS } from "../lib/own-log-bucket.js";
+import { OWN_LOG_SLOT_MS, hasCurrentAdminClassification } from "../lib/own-log-bucket.js";
 import { ownStationOf, userOpsOf } from "./user-ops.js";
 import { localUsersPage } from "./user-ops-page.js";
 import { OwnLogStore } from "./own-log-store.js";
@@ -15,13 +15,16 @@ export async function readOverviewIncome(store, own, window, quotaPerUnit) {
   const off = consumeLogOffOverlap(own.consumeLogOffPeriods, window);
   if (off.open || off.closed) return { ...unread, reason: off.open ? "主站收费记录已关闭，消费金额暂不显示" : "主站曾关闭收费记录，这段消费账单不完整" };
   if (!store || !(quotaPerUnit > 0)) return unread;
+  if (!hasCurrentAdminClassification(own, window.startMs)) return unread;
   const cursor = await store.getCursor(own.id);
   if (!cursor || cursor.coveredFromMs > window.startMs || window.startMs % OWN_LOG_SLOT_MS !== 0) return unread;
   const toMs = Math.min(cursor.coveredToMs, window.endMs);
   if (toMs <= window.startMs || (window.closed && toMs < window.endMs)
     || (cursor.disabledFromMs != null && cursor.disabledFromMs < toMs && cursor.disabledToMs > window.startMs)) return unread;
   const channels = new Map();
-  for (const bucket of await store.listBuckets(own.id, window.startMs, Math.ceil(toMs / OWN_LOG_SLOT_MS) * OWN_LOG_SLOT_MS)) {
+  const buckets = await store.listBuckets(own.id, window.startMs, Math.ceil(toMs / OWN_LOG_SLOT_MS) * OWN_LOG_SLOT_MS);
+  if (!hasCurrentAdminClassification(own, window.startMs)) return unread;
+  for (const bucket of buckets) {
     const net = bucket.quota - bucket.adminQuota - bucket.testQuota;
     channels.set(bucket.channelId, (channels.get(bucket.channelId) || 0) + net / quotaPerUnit);
   }
@@ -42,8 +45,8 @@ export async function overviewPage(rt, { preset = "today", now = Date.now() } = 
   const yesterdayWindow = { startMs: dayStartInTz(yesterday, tz), endMs: dayStartInTz(today, tz), closed: true };
   const reads = await Promise.allSettled([
     localUsersPage(rt, ops, store, { now }),
-    reconciliation.profitPage({ preset }, { cacheOnly: true, passive: true }),
-    preset === "yesterday" ? null : reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true, passive: true }),
+    reconciliation.profitPage({ preset }, { cacheOnly: true, passive: true, nowMs: now }),
+    preset === "yesterday" ? null : reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true, passive: true, nowMs: now }),
     readOverviewIncome(localLog, own, window, quotaPerUnit),
     preset === "yesterday" ? null : readOverviewIncome(localLog, own, yesterdayWindow, quotaPerUnit),
   ]);

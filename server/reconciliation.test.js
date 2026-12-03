@@ -8900,6 +8900,54 @@ test("PR C2 退回逐渠道 stat 的情况：整站日志落后超过 15 分钟�
   assert.ok(stats() > 0, "关着：逐渠道 stat");
 });
 
+test("删除转售 Key 后，实时对账改读 stat，首页和自营业务复用新收入，旧账本与消费桶不改写", async (t) => {
+  const now = Date.parse("2026-10-09T03:00:00Z");
+  const f = await todayWorld(t, { expectedCost: true, now: () => now });
+  f.rt.reconciliation = f.module;
+  f.rt._ownLogStore = f.ownLogStore;
+  f.rt.history = { predict: () => null, dailySpendView: () => ({ state: "none", days: [] }), sparkline: () => [] };
+  await catchUpIngest(f);
+  await f.module.queryRules({ preset: "yesterday" }, { force: true, mode: "observe" });
+  assert.ok(f.repository.tables.ledger.length);
+  const ledger = structuredClone(f.repository.tables.ledger);
+  const startMs = resolveReconciliationWindow({ preset: "today", timezone: "Asia/Shanghai" }, now).startMs;
+  const buckets = await f.ownLogStore.listBuckets("own", startMs, now);
+  await todayChannels(f);
+  const before = (await f.module.profitPage({ preset: "today" }, { cacheOnly: true })).financialSummary;
+  assert.ok(before.incomeCny > 0);
+  f.rt._ownCache = new Map([["old", before]]);
+  f.rt.store.update = async (id, patch) => {
+    assert.equal(id, f.own.id);
+    return Object.assign(f.own, patch, { resoldAdminKeysChangedAtMs: now });
+  };
+  const { registerHooks } = await import("node:module");
+  const hook = registerHooks({ load(url, context, next) {
+    if (url.endsWith("/lib/api.js")) return { format: "module", shortCircuit: true,
+      source: "export const withAuth = handler => handler; export const json = (data, status) => Response.json(data, { status });" };
+    return next(url, context);
+  } });
+  let PUT;
+  try { ({ PUT } = await import("../app/api/own/admin-keys/route.js")); }
+  finally { hook.deregister(); }
+  f.calls.length = 0;
+  const response = await PUT(new Request("https://local.test/api/own/admin-keys", { method: "PUT", body: JSON.stringify({ keys: [] }) }), f.rt);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).resoldAdminKeys, []);
+  assert.equal(f.rt._ownCache.size, 0);
+  assert.ok(f.calls.some((call) => call.startsWith("/api/log/stat@")), "仍有旧桶时也要按新名单读 stat");
+  const revised = (await f.module.profitPage({ preset: "today" }, { cacheOnly: true })).financialSummary;
+  assert.ok(revised.incomeCny > 0 && revised.incomeCny < before.incomeCny);
+  assert.equal(revised.upstreamCostCny, before.upstreamCostCny);
+  const { computeProfit } = await import("./own-helpers.js");
+  const { overviewPage } = await import("./overview-page.js");
+  assert.deepEqual(await computeProfit(f.rt, f.own, { preset: "today", now }), revised);
+  const home = await overviewPage(f.rt, { now });
+  assert.deepEqual(home.profit.financialSummary, revised);
+  assert.equal(home.financial.amount, null, "全站对账覆盖不沿用旧分类");
+  assert.deepEqual(f.repository.tables.ledger, ledger);
+  assert.deepEqual(await f.ownLogStore.listBuckets("own", startMs, now), buckets);
+});
+
 test("PR C2 桶不全时不读桶：关着「算应付成本」那几天跳过的缺口压在今天的窗口里、桶没覆盖到今天 0 点，都退回逐渠道 stat", async (t) => {
   const nowMs = Date.parse("2026-10-09T03:00:00Z");
   const gap = await todayWorld(t, { expectedCost: true, now: () => nowMs });

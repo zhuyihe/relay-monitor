@@ -74,6 +74,21 @@ test("日报生成失败不标记已发送，并在计划分钟后重试", async
   assert.equal(h.rt.store.settings.dailyReport.lastSent, null);
 });
 
+test("定时发送跨过午夜写入进度后，日报标题和财务仍用调度时锁定的昨日", async (t) => {
+  const beforeMidnight = Date.parse("2026-10-08T23:59:58+08:00");
+  const h = setup(t, { now: beforeMidnight, channels: ["a"] }), calls = [];
+  h.database.beforeCommit = () => {
+    h.database.beforeCommit = null;
+    t.mock.timers.tick(3000);
+  };
+  h.rt.reconciliation.profitPage = async (...args) => { calls.push(args); return { financialSummary: financialSummaryFixture() }; };
+  await h.tick();
+  assert.equal(h.database.settings.dailyReport.lastSent, "2026-10-08");
+  assert.deepEqual(h.deliveries, ["a"]);
+  assert.match(JSON.stringify(h.sentBodies[0]), /10月7日|10-07/);
+  assert.deepEqual(calls, [[{ preset: "yesterday" }, { cacheOnly: true, refreshToday: false, nowMs: beforeMidnight }]]);
+});
+
 test("部分发送成功后的重启只重试未成功渠道", async (t) => {
   const h = setup(t);
   h.failures.add("b");
@@ -390,10 +405,10 @@ test("客户转售分析失败不替换日报已核实的财务金额", async (t
 test("日报转交统一核算金额，不再把用户消费重新拼成收入", async (t) => {
   const h = setup(t), calls = [];
   h.rt.reconciliation.profitPage = async (...args) => { calls.push(args); return { financialSummary: financialSummaryFixture({ incomeCny: 10, adminUsageCny: 100 }) }; };
-  const report = await buildReport(h.rt), { dayStart, dayEnd } = reportDayWindow();
+  const report = await buildReport(h.rt);
   assert.match(report.text, /收入：¥10\.00 ｜ 管理员自用：¥100\.00/);
   assert.match(report.text, /净利：¥10\.00/);
-  assert.deepEqual(calls, [[{ preset: "custom", startMs: dayStart, endMs: dayEnd, noCap: true }, { cacheOnly: true, refreshToday: false }]]);
+  assert.deepEqual(calls, [[{ preset: "yesterday" }, { cacheOnly: true, refreshToday: false, nowMs: START }]]);
 });
 
 for (const kind of ["generation", "partial"]) {
