@@ -50,7 +50,7 @@ export async function forgetUserOps(rt, stationId) {
   if (rt._userOpsSelection?.stationId === stationId) rt._userOpsSelection = null;
   rt._userOpsDirectory = null;
   rt._userOpsToday = null;
-  rt._userOpsPageCache = null; rt._userOpsDayCache = null; rt._userOpsHourCache = null; rt._userOpsModels = null; rt._userOpsChurnModels = null;
+  rt._userOpsPageCache = null; rt._userOpsDayCache = null; rt._userOpsHourCache = null; rt._userOpsModels = null; rt._userOpsChurnModels = null; rt._userOpsChurnView = null;
   rt._userOpsModelsInflight = null;
   await queueUserOpsWrite(rt, () => (rt._userOpsStore ||= new UserOpsStore(rt.pool)).deleteStation(stationId));
 }
@@ -94,10 +94,17 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     const request = ownRequestState(String(own.baseUrl || "").replace(/\/+$/, ""), at);
     return !request.broken && request.used + needed <= USER_OPS.BUDGET_MAX_USED;
   };
+  const directoryBudget = (own) => {
+    const saved = rt._userOpsDirectory;
+    // 每 100 人一页，留出额度换算和本轮用量读取。额度足够时仍按分钟核余额。
+    return Math.max(1, Math.ceil((saved?.stationId === own.id ? saved.users.length : 0) / 100)) + 2;
+  };
 
   function readDirectory(own, store, at, since) {
     return state.directory ||= (async () => {
-      const list = await getOwnUsers(rt, own, { since });
+      const list = await getOwnUsers(rt, own, { since, beforePage: (pages) => {
+        if (!budgetOk(own, pages + 1)) throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
+      } });
       // 管理员只存目录身份，用于区分已选用户升为管理员和账号消失。
       const users = list.map((user) => user.role < 10 ? user : { id: user.id, username: user.username, role: user.role, status: user.status });
       await store.saveDirectory(own.id, users, at);
@@ -162,9 +169,11 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     const tz = businessTimeZone();
     const targetOf = (startedMs, days) => dayStartInTz(shiftDayLabel(dayKeyInTz(startedMs, tz), -(days - 1)), tz);
     let progress = await ops.getProgress(own.id);
+    if (progress?.usageSyncedMs == null) return { done: false, core: false, steps: 0, cursor: at, target: at, startedMs: at };
     // 进度行没有、或者只有半截（别的字段先写进去、回补目标是空的）：重新初始化，不然目标是空就一路往 1970 年读
     if (progress?.backfillCursorMs == null || progress.backfillTargetMs == null) {
-      progress = await ops.saveProgress(own.id, { backfillCursorMs: at, backfillStartedMs: at, backfillTargetMs: targetOf(at, USER_OPS.BACKFILL_DAYS) }, at);
+      const first = progress.usageSyncedMs;
+      progress = await ops.saveProgress(own.id, { backfillCursorMs: first, backfillStartedMs: first, backfillTargetMs: targetOf(first, USER_OPS.BACKFILL_DAYS) }, at);
     } else if (progress.backfillStartedMs != null && progress.backfillTargetMs > targetOf(progress.backfillStartedMs, USER_OPS.BACKFILL_DAYS)) {
       progress = await ops.saveProgress(own.id, { backfillTargetMs: targetOf(progress.backfillStartedMs, USER_OPS.BACKFILL_DAYS) }, at);
     }
@@ -326,7 +335,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     if (rt.store?.settings?.userOpsEnabled === false) return { skipped: "off" };
     const own = ownStationOf(rt), rawOps = opsStore();
     if (!own || !rawOps) return { skipped: "no-own" };
-    if (!budgetOk(own, 2)) return { skipped: "budget" };
+    if (!state.directory && !budgetOk(own, directoryBudget(own))) return { skipped: "budget" };
     const at = now(), check = stationGuard(own);
     const ops = guardedStore(rawOps, check);
     const out = { snapshots: 0, usageRows: 0, errors: [], liveOnly: true };
@@ -351,22 +360,24 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       out.errors.push(`usage:${error?.code || "ERROR"}`);
     }
     const previous = rt._userOpsView;
-    if (previous?.stationId === own.id) {
+    if (previous?.stationId === own.id && rt._userOpsDirectory?.stationId === own.id) {
       const users = new Map();
       const todayHours = new Map();
-      if (rt._userOpsToday?.day === day) for (const row of rt._userOpsToday.rows) {
+      const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === day ? rt._userOpsToday : null;
+      const syncedMs = Math.max(state.usageSyncedMs ?? 0, today?.at ?? 0);
+      if (today) for (const row of today.rows) {
         if (!todayHours.has(row.username)) todayHours.set(row.username, []);
-        todayHours.get(row.username).push([row.hourMs, row.quota / rt._userOpsToday.quotaPerUnit]);
+        todayHours.get(row.username).push([row.hourMs, row.quota / today.quotaPerUnit]);
       }
       for (const user of (state.lastUsers || []).filter((item) => item.role < 10 && item.status === 1)) {
         const id = Number(user.id), inputs = state.runwayInputs.get(id);
         const points = inputs?.points?.length ? [...inputs.points, [rt._userOpsDirectory.at, user.quotaUsd]] : [[rt._userOpsDirectory.at, user.quotaUsd]];
         const hours = new Map(inputs?.hours);
-        if (rt._userOpsToday?.day === day) {
+        if (today) {
           for (const hour of hours.keys()) if (hour >= start) hours.delete(hour);
           for (const [hour, usd] of todayHours.get(user.username) || []) hours.set(hour, usd);
         }
-        const runway = userRunway({ points, hours, now: at, syncedMs: state.usageSyncedMs ?? 0, level1Days: previous.level1Days });
+        const runway = userRunway({ points, hours, now: at, syncedMs, level1Days: previous.level1Days });
         users.set(id, { ...previous.users.get(id), id, username: user.username, ...runway });
       }
       const fresh = state.usageSyncedMs != null && at - state.usageSyncedMs <= USER_BALANCE.FRESH_MS && at - rt._userOpsDirectory.at <= USER_BALANCE.FRESH_MS;
@@ -392,7 +403,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     const full = force || at - state.lastRunAt >= USER_OPS.INTERVAL_MS;
     if (!full && Math.floor(at / intervalMs) === Math.floor(state.lastBalanceAt / intervalMs)) return { skipped: "interval" };
     if (!full) return api.refreshLive();
-    if (!budgetOk(own, 2)) return { skipped: "budget" };
+    if (!state.directory && !budgetOk(own, directoryBudget(own))) return { skipped: "budget" };
     state.lastBalanceAt = at;
     state.lastRunAt = at;
     // 站点被删、换了地址（forgetUserOps 把代数加一）：内存里的快照缓存、用户列表是旧站的，清掉；这一轮从头记住自己的代数

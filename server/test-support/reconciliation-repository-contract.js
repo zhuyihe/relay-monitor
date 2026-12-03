@@ -1716,3 +1716,16 @@ contract("markKeyIssue: an open issue reads back as keyIssue; null clears it", a
   await repository.markKeyIssue(rule.id, null);
   assert.equal((await repository.getRule(rule.id)).keyIssue ?? null, null);
 });
+
+contract("markKeyIssue: stale binding or cleared issue cannot be overwritten", async ({ repository, fixture }) => {
+  const { id } = await fixture.createRule({ channels: [{ channelId: fixture.channel(221), name: "M" }] });
+  const rule = await repository.getRule(id);
+  const issue = { code: "KEY_ROTATION_TIME_REQUIRED", sinceMs: 12345 };
+  assert.equal(await repository.markKeyIssue(id, issue, { ...rule, scopeVersion: rule.scopeVersion + 1 }), false);
+  assert.equal(await repository.markKeyIssue(id, issue, { ...rule, canonicalKey: "stale-key" }), false);
+  assert.equal(await repository.markKeyIssue(id, issue, rule), true);
+  const withIssue = await repository.getRule(id);
+  await repository.markKeyIssue(id, null);
+  assert.equal(await repository.markKeyIssue(id, issue, withIssue), false);
+  assert.equal((await repository.getRule(id)).keyIssue ?? null, null);
+});

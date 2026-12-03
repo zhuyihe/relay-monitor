@@ -52,7 +52,7 @@ export const activeResoldKeysOf = (own, adminSet) => resoldAdminKeysOf(own).filt
 
 // since：只要这个时刻以后发出的读取，缓存和进行中的读取发出得更早就再读一次。返回 { key, startedAt, list, unknown }，
 // unknown 是重读过还对不上的名字和那次读取发出的时间
-async function readOwnUsers(rt, own, since = 0) {
+async function readOwnUsers(rt, own, since = 0, beforePage) {
   const key = ownUsersKey(own);
   const c = rt._ownUsersCache;
   if (c?.key === key && c.startedAt >= since && Date.now() - c.startedAt <= OWN_USERS_TTL_MS) return c;
@@ -64,13 +64,13 @@ async function readOwnUsers(rt, own, since = 0) {
     if (queued?.after === inflight.promise) return queued.promise;
     const promise = inflight.promise.catch(() => {}).then(() => {
       if (rt._ownUsersQueued?.promise === promise) rt._ownUsersQueued = null;
-      return readOwnUsers(rt, own, Date.now());
+      return readOwnUsers(rt, own, Date.now(), beforePage);
     });
     rt._ownUsersQueued = { after: inflight.promise, promise };
     return promise;
   }
   const startedAt = Date.now(), prev = c?.key === key ? c.unknown : null;
-  const promise = queryOwnUsers(own).then((list) => {
+  const promise = queryOwnUsers(own, { beforePage }).then((list) => {
     // 上一份里记着、还没过期、这次仍然没有的名字带过来，按这次发出的时间记（这次读取也确认了它们还对不上）
     const names = new Set(list.map((u) => u.username));
     const unknown = new Map([...(prev || [])].filter(([name, at]) => !names.has(name) && startedAt - at < UNKNOWN_USER_TTL_MS)
@@ -84,8 +84,8 @@ async function readOwnUsers(rt, own, since = 0) {
   return promise;
 }
 
-export async function getOwnUsers(rt, own, { since = 0 } = {}) {
-  return (await readOwnUsers(rt, own, since)).list;
+export async function getOwnUsers(rt, own, { since = 0, beforePage } = {}) {
+  return (await readOwnUsers(rt, own, since, beforePage)).list;
 }
 
 export function normalizeCostUrl(url) {

@@ -5,6 +5,7 @@ import { createUserOps, forgetUserOps } from "./user-ops.js";
 import { localUsersPage, userDetail, userModels, usersPage, usersResponse } from "./user-ops-page.js";
 import { currentUserSelection, saveUserSelection, userDirectoryOf } from "./user-ops-selection.js";
 import { churnResponse } from "./user-ops-churn.js";
+import { userRunway } from "../lib/user-balance.js";
 import { MemoryUserOpsStore } from "./test-support/user-ops-memory-store.js";
 import { noteOwnRequest, resetOwnRequestBudget } from "../lib/own-request-budget.js";
 import { businessTimeZone, dayKeyInTz, dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
@@ -745,6 +746,81 @@ test("回补进度行只有半截（回补目标是空的）：重新初始化�
   assert.equal(f.count("/api/data/users?day"), 3);
 });
 
+test("首次用量失败时不建回补游标，恢复后补齐中间经过的小时", async (t) => {
+  const f = makeSite(t, [{ id: 1, username: "alice", balance: 500, burn: 1 }]);
+  f.site.softUsage = true;
+  const failed = await f.step(), missedAt = f.clock.now;
+  assert.equal(failed.backfill.steps, 0);
+  const first = await f.store.getProgress(own.id);
+  assert.equal(first.usageSyncedMs, null);
+  assert.equal(first.backfillCursorMs, null);
+  f.site.softUsage = false;
+  f.clock.now += 5 * H;
+  await f.step();
+  const progress = await f.store.getProgress(own.id);
+  assert.equal(progress.backfillStartedMs, progress.usageSyncedMs);
+  const hour = Math.floor(missedAt / H) * H;
+  const usage = await f.store.listUsageHours(own.id, hour, hour + 5 * H);
+  assert.deepEqual(usage.map((row) => row.hourMs).sort((a, b) => a - b), Array.from({ length: 5 }, (_, i) => hour + i * H));
+});
+
+test("跨零点用本地统计重建用户页，回补期只读已覆盖的近几天", async (t) => {
+  const f = makeSite(t, crowd());
+  await f.step();
+  const before = await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now });
+  assert.equal(before.today, "2026-11-01");
+  const listHours = f.store.listUsageHours.bind(f.store), starts = [];
+  t.mock.method(f.store, "listUsageHours", (id, from, to) => { starts.push(from); return listHours(id, from, to); });
+  const requests = f.site.requests.length;
+  f.clock.now = Date.parse("2026-11-02T00:01:00+08:00");
+  const after = await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now });
+  assert.equal(after.today, "2026-11-02");
+  assert.equal(after.basicOnly, undefined);
+  assert.ok(after.users.length);
+  assert.equal(f.site.requests.length, requests);
+  assert.equal(starts.length, 1);
+  assert.ok(starts[0] >= f.ops.getView().backfill.cursorMs);
+});
+
+test("今日实时覆盖跨整点用于充值段的余额预测，历史水位仍保持原值", async (t) => {
+  const f = makeSite(t, [{ id: 1, username: "alice", balance: 12, burn: 6 }]);
+  await f.step();
+  const old = (await f.store.getProgress(own.id)).usageSyncedMs;
+  const hour = Math.floor(old / H) * H + H;
+  f.clock.now = hour + 40 * MIN;
+  const points = [[hour - 25 * H, 5], [hour - 5 * MIN, 5], [hour + 10 * MIN, 12]];
+  f.ops._state.runwayInputs.set(1, { points });
+  await f.ops.refreshLive();
+  const live = f.rt._userOpsToday;
+  const hours = new Map(live.rows.map(({ hourMs, quota }) => [hourMs, quota / live.quotaPerUnit]));
+  const input = { points: [...points, [f.clock.now, f.site.users[0].balance]], hours, now: f.clock.now, level1Days: f.ops.getView().level1Days };
+  const expected = userRunway({ ...input, syncedMs: live.at });
+  assert.ok(expected.burnPerDay > userRunway({ ...input, syncedMs: old }).burnPerDay);
+  assert.equal(f.ops.getView().users.get(1).burnPerDay, expected.burnPerDay);
+  assert.equal((await f.store.getProgress(own.id)).usageSyncedMs, old);
+});
+
+test("目录有 5000 人时先核对剩余分页配额，冷目录也不启动读不完的翻页", async (t) => {
+  const f = makeSite(t, []);
+  for (let i = 0; i < 180; i += 1) noteOwnRequest("https://own.test/api/other", { status: 200, now: f.clock.now });
+  const original = globalThis.fetch;
+  let pages = 0;
+  t.mock.method(globalThis, "fetch", async (url, ...args) => {
+    if (new URL(url).pathname !== "/api/user/") return original(url, ...args);
+    pages += 1;
+    return Response.json({ success: true, data: { total: 5000, items: Array.from({ length: 100 }, (_, id) => ({
+      id: id + 1, username: `member${id}`, role: 1, status: 1, quota: 0, used_quota: 0,
+    })) } });
+  });
+  const cold = await f.ops.refreshLive();
+  assert.deepEqual(cold.errors, ["users:USER_DATA_BUSY"]);
+  assert.equal(pages, 1, "从第一页获知人数后停止，不消耗余下的分页额度");
+  assert.equal(await f.store.getDirectory(own.id), null);
+  f.rt._userOpsDirectory = { stationId: own.id, users: new Array(5000), at: f.clock.now };
+  assert.deepEqual(await f.ops.refreshLive(), { skipped: "budget" });
+  assert.equal(pages, 1);
+});
+
 test("一直在充小额：余额每小时都在涨、预计天数一直在提醒线以内，不会每小时推一次", async (t) => {
   const f = makeSite(t, crowd());
   await f.stepsTo(25);
@@ -1035,7 +1111,7 @@ const flowRow = (username, model, usd, extra = {}) => ({ username, use_group: "d
 const churnUsers = () => [...crowd().filter((user) => user.id !== 2), { id: 2, username: "drop", balance: 5000, burn: 5, until: Date.parse("2026-11-01T15:59:59Z") }];
 const churnPage = (f, query = "", readModels = false) => churnResponse(f.rt, f.ops, f.store, new URLSearchParams(query), { now: f.clock.now, readModels });
 
-test("流失页：今天明显少了——读库里过去 7 天同一时段的小时用量；过去几天的小时数按天记在内存里，同一轮再来只读今天的", async (t) => {
+test("流失页：今天明显少了——读库里过去 7 天同一时段的小时用量，同轮筛选和翻页复用分类", async (t) => {
   const f = makeSite(t, churnUsers());
   assert.equal((await churnPage(f)).starting, true, "后台还没读到过数");
   await f.stepsTo(10.5); // 业务时区 06:30：昨天已经结束 6 小时，可以按天记下来
@@ -1048,10 +1124,31 @@ test("流失页：今天明显少了——读库里过去 7 天同一时段的�
   assert.deepEqual([drop.status, Math.round(drop.before), drop.after, Math.round(drop.loss)], ["todayLow", 30, 0, 120], "平时 0 点到 6 点 $30 → 今天 $0；一天少花 5 × 24 = 120");
   assert.equal(page.list.rows.some((row) => row.username === "big1"), false, "照常花的不在表里");
   const second = f.store.calls.usageRowsRead;
-  await churnPage(f);
-  assert.ok(f.store.calls.usageRowsRead - second <= 100, `同一轮再来只读今天（6 个小时 × 12 位用户）（${f.store.calls.usageRowsRead - second} 行），第一次读了 ${readFirst} 行`);
+  await churnPage(f, "only=todayLow&page=2");
+  assert.equal(f.store.calls.usageRowsRead, second, "同一轮筛选和翻页直接用缓存");
   assert.ok(readFirst > 7 * 24 * 10, "第一次读了过去 7 天的小时行");
   assert.deepEqual(page.summary.down.count, 0);
+});
+
+test("流失页读取期间缓存被清理或自营站被删除，返回就绪状态而非 500", async (t) => {
+  const f = makeSite(t, churnUsers());
+  await f.stepsTo(10.5);
+  const original = f.store.listUsageHours.bind(f.store);
+  t.mock.method(f.store, "listUsageHours", async (...args) => {
+    const rows = await original(...args);
+    f.rt._userOpsPageCache = null;
+    return rows;
+  });
+  assert.deepEqual(await churnPage(f), { starting: true });
+  t.mock.method(f.store, "listUsageHours", original);
+  await f.step();
+  f.rt._userOpsChurnView = null;
+  t.mock.method(f.store, "listUsageHours", async (...args) => {
+    const rows = await original(...args);
+    f.rt.store.list = () => [];
+    return rows;
+  });
+  assert.deepEqual(await churnPage(f), { unset: true });
 });
 
 test("流失页：每位用户主要用的模型来自 /api/data/flow 一个请求，缓存 10 分钟；额度紧时不读、写 BUSY；读失败也不拦页面", async (t) => {

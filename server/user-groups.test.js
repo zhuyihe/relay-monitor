@@ -57,6 +57,24 @@ test("实时差额只能称明细待补齐，超过总额的明细不发布虚�
   assert.equal(ahead.summary.amount, 11);
 });
 
+test("今天分组领先用量时，近 7 天仍能按已核对的历史分组筛选", () => {
+  const history = { usage: [{ key: "alice", quotaUnits: 5000000, requests: 3 }],
+    flow: [{ user: "alice", group: "历史组", quotaUnits: 4500000, requests: 2 }], live: false };
+  const today = { usage: [{ username: "alice", quota: 1000000, requests: 1 }, { username: "bob", quota: 500000, requests: 1 }],
+    flow: [{ user: "alice", group: "新组", quotaUnits: 2000000, requests: 2 }, { user: "bob", group: "新组", quotaUnits: 1000000, requests: 2 }], live: true };
+  const all = buildUserGroupPage(input({ live: true, segments: [history, today] }));
+  const aliceAll = all.list.rows.find(row => row.username === "alice"), bobAll = all.list.rows.find(row => row.username === "bob");
+  assert.equal(aliceAll.groups.reduce((sum, group) => sum + group.amount, 0), aliceAll.total);
+  assert.deepEqual(aliceAll.groups.find(group => group.pending), { name: null, amount: 2, requests: null, ratio: null, ratioSource: null, share: 2 / 12, pending: true });
+  assert.deepEqual([bobAll.total, bobAll.pending, bobAll.groups], [1, true, null]);
+  const result = buildUserGroupPage(input({ live: true, segments: [history, today] }), { channelGroup: "历史组" });
+  const [row] = result.list.rows;
+  assert.deepEqual([row.username, row.total, row.shownAmount, row.pending], ["alice", 12, 9, true]);
+  assert.deepEqual(result.channelGroups, ["历史组"]);
+  assert.equal(result.hasUnclassified, true);
+  assert.equal(result.summary.amount, 9);
+});
+
 test("完整列表超过15组合仍保留，分页、合计和用户抽屉跨页正确", () => {
   const users = Array.from({ length: 61 }, (_, id) => ({ id: id + 1, username: `customer-${id}`, role: 1, status: 1, quotaUsd: id }));
   const usage = users.map(user => ({ key: user.username, quotaUnits: 500000, requests: 1 }));

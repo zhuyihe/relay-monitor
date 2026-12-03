@@ -19,40 +19,65 @@ export function resolveUserGroupsWindow(input, now = Date.now(), tz = businessTi
 }
 
 // 保留原始额度再汇总；同组内的模型、渠道和 Key 只做加总，不重新乘倍率。
-export function buildUserGroupPage({ directory, current = [], usage = [], flow = [], ready, live, startMs, endMs, asOf, balanceAt, rate, paused, error = null, intervalMs, tz, preset,
+export function buildUserGroupPage({ directory, current = [], usage = [], flow = [], ready, live, segments = [{ usage, flow, live }], startMs, endMs, asOf, balanceAt, rate, paused, error = null, intervalMs, tz, preset,
   quotaPerUnit, ratios = null, ratiosAt = null, ratiosError = null }, input = {}) {
-  const totals = new Map(), grouped = new Map(), currentById = new Map(current.map(user => [Number(user.id), user]));
-  for (const row of usage) {
-    const name = row.username ?? row.key;
-    const total = totals.get(name) || { quota: 0, requests: 0 };
-    total.quota += row.quota ?? row.quotaUnits;
-    total.requests += row.requests;
-    totals.set(name, total);
-  }
-  for (const row of flow) {
-    let groups = grouped.get(row.user);
-    if (!groups) grouped.set(row.user, groups = new Map());
-    const group = groups.get(row.group) || { name: row.group || null, quota: 0, requests: 0 };
-    group.quota += row.quotaUnits; group.requests += row.requests;
-    groups.set(row.group, group);
-  }
+  const currentById = new Map(current.map(user => [Number(user.id), user]));
+  const bySegment = segments.map(({ usage, flow, live }) => {
+    const users = new Map();
+    const userOf = (name) => {
+      if (!users.has(name)) users.set(name, { quota: 0, requests: 0, assigned: 0, groups: new Map() });
+      return users.get(name);
+    };
+    for (const row of usage) {
+      const user = userOf(row.username ?? row.key);
+      user.quota += row.quota ?? row.quotaUnits;
+      user.requests += row.requests;
+    }
+    for (const row of flow) {
+      const user = userOf(row.user), name = row.group || null;
+      const group = user.groups.get(name) || { name, quota: 0, requests: 0 };
+      group.quota += row.quotaUnits;
+      group.requests += row.requests;
+      user.assigned += row.quotaUnits;
+      user.groups.set(name, group);
+    }
+    return { users, live };
+  });
   const allRows = directory.filter(user => user.role < 10).map(user => {
     const previous = currentById.get(Number(user.id));
-    const total = totals.get(user.username) || { quota: 0, requests: 0 };
-    const groups = [...(grouped.get(user.username)?.values() || [])].sort((a, b) => b.quota - a.quota || String(a.name).localeCompare(String(b.name)));
-    const assigned = groups.reduce((sum, group) => sum + group.quota, 0);
-    const pending = ready && (assigned > total.quota || live && assigned !== total.quota);
-    // 历史完整窗口内，flow 不包含未记录分组的行；差额保留。实时差额只称待补齐，不猜成未归类。
-    if (ready && total.quota > assigned) groups.push({ name: null, quota: total.quota - assigned, requests: null, pending: live });
+    const grouped = new Map(), gaps = new Map();
+    let quota = 0, requests = 0, pending = false, confirmed = false;
+    for (const { users, live } of bySegment) {
+      const segment = users.get(user.username);
+      if (!segment) continue;
+      quota += segment.quota; requests += segment.requests;
+      const gap = segment.quota - segment.assigned;
+      pending ||= gap < 0 || live && gap !== 0;
+      // 实时分组领先总额时只暂缓这一段，已经核对过的历史分组仍可筛选和汇总。
+      if (gap < 0) {
+        if (segment.quota > 0) gaps.set(true, (gaps.get(true) || 0) + segment.quota);
+        continue;
+      }
+      confirmed = true;
+      for (const [name, group] of segment.groups) {
+        const total = grouped.get(name) || { name, quota: 0, requests: 0 };
+        total.quota += group.quota; total.requests += group.requests;
+        grouped.set(name, total);
+      }
+      if (gap > 0) gaps.set(live === true, (gaps.get(live === true) || 0) + gap);
+    }
+    const groups = [...grouped.values()].sort((a, b) => b.quota - a.quota || String(a.name).localeCompare(String(b.name)));
+    for (const [isPending, amount] of gaps) groups.push({ name: null, quota: amount, requests: null, pending: isPending });
+    const hasGroups = ready && (confirmed || (!pending && quota === 0));
     return { id: user.id, username: user.username, disabled: user.status !== 1, big: user.status === 1 && previous?.big === true,
       balanceUsd: user.quotaUsd ?? previous?.balanceUsd ?? null, days: previous?.days ?? null, runwayState: previous?.runwayState ?? "unknown",
-      total: ready ? total.quota / quotaPerUnit : null, requests: ready ? total.requests : null, pending,
-      groups: !ready || assigned > total.quota ? null : groups.map(group => {
+      total: ready ? quota / quotaPerUnit : null, requests: ready ? requests : null, pending: ready && pending,
+      groups: !hasGroups ? null : groups.map(group => {
         const special = group.name == null ? null : ratios?.overrides[user.group]?.[group.name] ?? null;
         const ratio = special ?? (group.name == null ? null : ratios?.base[group.name] ?? null);
         return { name: group.name, amount: group.quota / quotaPerUnit, requests: group.requests, ratio,
           ratioSource: ratio == null ? null : special != null ? "user" : "group",
-          share: total.quota > 0 ? group.quota / total.quota : 0, pending: group.pending === true };
+          share: quota > 0 ? group.quota / quota : 0, pending: group.pending === true };
       }) };
   }).filter(user => !user.disabled || user.total > 0);
   const groupNames = [...new Set(allRows.flatMap(user => user.groups || []).filter(group => group.name != null).map(group => group.name))].sort((a, b) => a.localeCompare(b));
@@ -106,7 +131,7 @@ export async function userGroupsPage(rt, { own, page, directory, ops, input, ref
         } else {
           [usage, flow] = await Promise.all([readers.user(own, startMs, endMs, "user", { includeQuotaUnits: true }), readers.flow(own, startMs, endMs, { includeQuotaUnits: true })]);
         }
-        entry.data = { usage, flow, quotaPerUnit: await readers.unit(own), startMs, endMs: cutoff, at }; entry.error = null;
+        entry.data = { usage, flow, live: today, quotaPerUnit: await readers.unit(own), startMs, endMs: cutoff, at }; entry.error = null;
       } catch (error) { entry.error = error?.code || "USER_GROUPS_UNAVAILABLE"; }
       return entry;
     })().finally(() => { entry.promise = null; });
@@ -138,7 +163,7 @@ export async function userGroupsPage(rt, { own, page, directory, ops, input, ref
   const liveDirectory = rt._userOpsDirectory?.stationId === own.id ? rt._userOpsDirectory : directory;
   const ready = !!liveDirectory && entries.every(entry => entry.data);
   const data = entries.map(entry => entry.data).filter(Boolean);
-  return buildUserGroupPage({ quotaPerUnit: data.at(-1)?.quotaPerUnit, directory: liveDirectory?.users || [], current: current.users || [], usage: ready ? data.flatMap(item => item.usage) : [], flow: ready ? data.flatMap(item => item.flow) : [], ready,
+  return buildUserGroupPage({ quotaPerUnit: data.at(-1)?.quotaPerUnit, directory: liveDirectory?.users || [], current: current.users || [], segments: data, ready,
     live: window.live, preset: window.preset, startMs: window.startMs, endMs: ready ? data.at(-1).endMs : window.endMs,
     asOf: ready ? data.at(-1).at : null, balanceAt: liveDirectory?.at ?? page.balanceSyncedMs ?? null,
     rate: page.rate, paused: page.paused, error: entries.find(entry => entry.error)?.error || null, intervalMs, tz: window.tz,

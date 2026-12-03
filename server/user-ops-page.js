@@ -35,7 +35,7 @@ function withToday(daily, recentHours, snapshot, tz) {
 
 const emptyHint = (own, rate, now, selection) => ({ starting: true, asOf: now, syncedMs: null, tz: businessTimeZone(), rate, ownStationId: own.id, backfill: { done: false, days: 0, total: USER_OPS.BACKFILL_DAYS }, users: [], trend: [], big: { ready: selection?.mode === "manual", mode: selection?.mode ?? "auto", revision: selection?.revision ?? 0, ids: [], count: 0 }, summary: null, ready: {} });
 
-// 首屏不读小时用量。重启后先用库里的名单，消费和趋势等后台算完再显示。
+// 重启后先用库里的名单；已有后台结果时可以在换日后用本地小时用量重建。
 export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) {
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
@@ -43,12 +43,17 @@ export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) 
   const paused = rt.store.settings?.userOpsEnabled === false;
   const directory = await userDirectoryOf(rt, store, own.id);
   const selection = await currentUserSelection(rt, store, own.id, now, directory);
+  const current = ownStationOf(rt);
+  if (!current) return { unset: true };
+  if (current.id !== own.id) return { starting: true };
   const cache = rt._userOpsPageCache;
   let last = cache?.payload;
+  const sameDay = last?.ownStationId === own.id && dayKeyInTz(now, last.tz) === last.today;
+  if (directory && (!sameDay && ops.getView()?.stationId === own.id
+    || sameDay && ((last.big?.revision ?? 0) !== selection.revision || cache.directoryAt !== directory.at))) {
+    last = await usersPage(rt, ops, store, { now });
+  }
   if (last?.ownStationId === own.id && dayKeyInTz(now, last.tz) === last.today) {
-    if ((last.big?.revision ?? 0) !== selection.revision || cache.directoryAt !== directory?.at) {
-      last = await usersPage(rt, ops, store, { now });
-    }
     return { ...last, rate, paused, syncErrors: rt._userOpsSyncErrors || [], balanceSyncedMs: last.balanceSyncedMs ?? last.syncedMs, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, fresh: last.fresh && now - last.syncedMs <= USER_BALANCE.FRESH_MS };
   }
   const hint = emptyHint(own, rate, now, selection);
@@ -85,15 +90,15 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   const directory = await userDirectoryOf(rt, store, own.id);
   const saved = await userSelectionOf(rt, store, own.id);
   if (view?.stationId !== own.id || !directory) return emptyHint(own, rate, now, saved);
-  const tz = businessTimeZone();
+  const tz = businessTimeZone(), todayLabel = dayKeyInTz(now, tz);
   const liveAt = ops.getLiveAt();
-  const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === dayKeyInTz(now, tz) && rt._userOpsToday.at >= liveAt ? rt._userOpsToday : null;
-  const key = `${view.quotaPerUnit}|${liveAt}|${view.balanceAt ?? liveAt}|${today?.at ?? 0}|${tz}|${own.id}|${rate}|${directory.at}`;
+  const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === todayLabel && rt._userOpsToday.at >= liveAt ? rt._userOpsToday : null;
+  const key = `${view.quotaPerUnit}|${liveAt}|${view.balanceAt ?? liveAt}|${today?.at ?? 0}|${tz}|${todayLabel}|${own.id}|${rate}|${directory.at}`;
   if (rt._userOpsPageCache?.key === `${key}|${saved.revision}`) return rt._userOpsPageCache.payload;
 
   const previous = rt._userOpsPageCache;
   let daily, recentHours;
-  if (previous?.usageAt === liveAt && previous.payload.quotaPerUnit === view.quotaPerUnit && previous.payload.ownStationId === own.id && previous.payload.tz === tz && previous.payload.today === dayKeyInTz(now, tz)) {
+  if (previous?.usageAt === liveAt && previous.payload.quotaPerUnit === view.quotaPerUnit && previous.payload.ownStationId === own.id && previous.payload.tz === tz && previous.payload.today === todayLabel) {
     // 本轮只更新余额：消费和趋势复用整轮算好的数据，不重读小时表。
     ({ daily, recentHours } = previous);
   } else {
@@ -104,7 +109,7 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
     const cache = rt._userOpsDayCache?.key === `${own.id}|${tz}|${view.quotaPerUnit}` ? rt._userOpsDayCache : (rt._userOpsDayCache = { key: `${own.id}|${tz}|${view.quotaPerUnit}`, days: new Map() });
     const cacheable = (i) => i < N - 1 && grid.starts[i + 1] <= now - 6 * HOUR_MS && grid.starts[i] >= filledFrom;
     let firstUncached = N;
-    for (let i = N - 1; i >= 0; i -= 1) if (!(cacheable(i) && cache.days.has(grid.keys[i]))) firstUncached = i;
+    for (let i = N - 1; i >= 0 && grid.starts[i] >= filledFrom; i -= 1) if (!(cacheable(i) && cache.days.has(grid.keys[i]))) firstUncached = i;
     const readFrom = Math.min(grid.starts[firstUncached] ?? grid.starts[N - 1], grid.starts[N - 2]);
     const rows = await store.listUsageHours(own.id, readFrom, now + HOUR_MS);
     const fresh = new Map(); // 这次读到的按天：dayKey → Map(用户名 → 美元)

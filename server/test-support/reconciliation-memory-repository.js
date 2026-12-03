@@ -456,12 +456,16 @@ export class MemoryReconciliationRepository {
   }
 
   // 对应 MySQL 版 markKeyIssue
-  async markKeyIssue(ruleId, issue) {
-    await this.#transaction("markKeyIssue", async (tx) => {
+  async markKeyIssue(ruleId, issue, expected = null) {
+    return this.#transaction("markKeyIssue", async (tx) => {
+      await this.#lock(tx, `rule:${ruleId}`);
       const entry = this.#ruleEntry(tx, ruleId);
-      if (!entry) return;
+      if (!entry || entry.row.archived_at != null || expected && (Number(entry.row.scope_version ?? 1) !== expected.scopeVersion
+        || (entry.row.canonical_key ?? null) !== (expected.canonicalKey ?? null)
+        || (entry.row.key_issue_since_ms == null ? null : Number(entry.row.key_issue_since_ms)) !== (expected.keyIssue?.sinceMs ?? null))) return false;
       this.#update(tx, "rules", [entry], { key_issue_code: issue?.code ?? null, key_issue_since_ms: issue ? bigint(issue.sinceMs) : null,
         key_issue_detail: keyIssueDetail(issue) });
+      return true;
     });
   }
 

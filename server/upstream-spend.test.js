@@ -17,7 +17,7 @@ beforeEach(() => resetOwnRequestBudget());
 const station = (id, extra = {}) => ({ id, name: id, type: "newapi", baseUrl: `https://${id}.test`, accessToken: "t", userId: "1", monitorEnabled: true, balance: { ok: true, remaining: 100 }, ...extra });
 
 // read 默认：范围里每天 2 美元；记下每次调用的范围，并检查同一时刻只有一个读在跑
-function harness(t, { stations, start = "2026-10-24T10:00:00", read = null, store = new MemoryUpstreamSpendStore() }) {
+function harness(t, { stations, start = "2026-10-24T10:00:00", read = null, sleep = null, store = new MemoryUpstreamSpendStore() }) {
   const clock = { now: at(start) };
   t.mock.method(Date, "now", () => clock.now); // History.predict、页面上的近 30 天都读 Date.now，和这里的假时钟对齐
   const calls = [], sleeps = [], saves = [];
@@ -29,7 +29,7 @@ function harness(t, { stations, start = "2026-10-24T10:00:00", read = null, stor
   };
   const rt = { pool: {}, store: { list: () => stations, get: (id) => stations.find((item) => item.id === id), save: async () => { saves.push(1); } }, history: new History({ query: async () => [[]] }) };
   const spend = createUpstreamSpend(rt, {
-    store, now: () => clock.now, sleep: async (ms) => { sleeps.push(ms); },
+    store, now: () => clock.now, sleep: async (ms) => { sleeps.push(ms); await sleep?.(); },
     read: async (st, options) => {
       inflight += 1; if (inflight > 1) overlap = true;
       calls.push({ id: st.id, startMs: options.startMs, endMs: options.endMs, from: new Date(options.startMs + 8 * 3600000).toISOString().slice(0, 10), to: new Date(options.endMs - 1 + 8 * 3600000).toISOString().slice(0, 10) });
@@ -61,6 +61,38 @@ test("新上游：第一次读余额成功之后才读，一次读过去 30 个�
   assert.equal(h.rt.history.predict("a").burnPerDay, 2, "新上游马上有日均");
   await h.spend.tick(); await h.spend.tick();
   assert.equal(h.calls.length, 1, "没有要读的：不发请求");
+});
+
+test("等待下一站期间移除上游，不再请求已删除的地址", async (t) => {
+  const stations = [station("a"), station("b")];
+  const h = harness(t, { stations, sleep: () => stations.pop() });
+  await h.spend.tick();
+  assert.deepEqual(h.calls.map((call) => call.id), ["a"]);
+  assert.equal(h.store.states.has("b"), false);
+});
+
+test("上游读取在途时删除、停用或换地址和凭据，完成后不回写旧记录", async (t) => {
+  for (const change of ["purge", "archive", "endpoint", "auth"]) await t.test(change, async (t) => {
+    const s = station("a"), entered = Promise.withResolvers(), done = Promise.withResolvers();
+    const h = harness(t, { stations: [s], read: async () => {
+      entered.resolve();
+      await done.promise;
+      return { days: [{ day: "2026-10-23", usd: 10 }], source: "dashboard" };
+    } });
+    h.rt.upstreamSpend = h.spend;
+    h.rt._upstreamSpendStore = h.store;
+    const tick = h.spend.tick();
+    await entered.promise;
+    if (change === "purge") await forgetUpstreamSpend(h.rt, s.id);
+    else if (change === "archive") s.archivedAt = "2026-10-24";
+    else if (change === "endpoint") s.baseUrl = "https://new.test";
+    else s.authVersion = 2;
+    done.resolve();
+    assert.equal((await tick)[0].outcome, "skipped");
+    assert.equal(h.store.days.size, 0);
+    assert.equal(h.store.states.size, 0);
+    assert.equal(h.rt.history.dailySpendView("a").state, "pending");
+  });
 });
 
 test("已有的上游上线后补 30 天：一个补完再补下一个，中间隔开，同一时刻只有一个请求在跑", async (t) => {

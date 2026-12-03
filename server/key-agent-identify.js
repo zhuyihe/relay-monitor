@@ -107,10 +107,11 @@ export async function identifyChannels(rt, ownStation, { channelIds = null, requ
   const pending = [], crossHostFingerprints = new Set();
   for (const members of membersByFingerprint.values()) {
     const missing = members.filter(({ slot }) => slot.state === "not_found");
-    const known = members.find(({ slot }) => slot.state === "identified")?.slot.matches[0];
+    const matched = members.find(({ slot }) => slot.state === "identified")?.slot.matches[0];
+    const known = members.some(({ slot }) => slot.state === "identified" && slot.matches[0].via === "fingerprint");
     // 同一指纹代表同一把实际 Key。直连账号和代理的初步结果不一致时，为整组读取完整证据。
-    const mixed = known && members.some(({ slot }) => slot.state !== "identified"
-      || slot.matches[0].stationId !== known.stationId || slot.matches[0].tokenId !== known.tokenId);
+    const mixed = matched && members.some(({ slot }) => slot.state !== "identified"
+      || slot.matches[0].stationId !== matched.stationId || slot.matches[0].tokenId !== matched.tokenId);
     const acrossHosts = mixed || (missing.length && members.some((item) => item.required));
     if (acrossHosts) crossHostFingerprints.add(members[0].key.f);
     if (acrossHosts || missing.length) pending.push({ members, missing, acrossHosts, known });
@@ -130,7 +131,7 @@ export async function identifyChannels(rt, ownStation, { channelIds = null, requ
       const ownCandidates = new Set(members.flatMap((item) => item.candidateTokenLists));
       const candidateTokenLists = allTokenLists.filter((list) => ownCandidates.has(list) || (!known && list.tokens != null));
       const result = identifyKeySlot(members[0].key, { allTokenLists, candidateTokenLists }, config.fingerprintKey);
-      if (result.state === "identified" && result.matches[0].via === "mask") result.state = "ambiguous";
+      if (result.state === "identified" && result.matches[0].via !== "fingerprint") result.state = "ambiguous";
       for (const { slot } of members) {
         delete slot.matches;
         Object.assign(slot, result);
@@ -239,37 +240,43 @@ const unresolvedCount = (result) => (result?.channels || []).reduce((total, chan
 // 缓存分两份：result 是最近一次问的结果（失败了也记，4 分钟内不重复问）；lastGood 是最近一次读成功的结果、etag、原始渠道列表，
 // 失败结果不会覆盖它——一次 503 之后恢复回 304 时，沿用的还是失败之前认出的 channels，不是 null
 export async function identifyChannelsCached(rt, ownStation, options = {}) {
+  const stationId = ownStation.id;
   // cacheOnly（每日利润页）：只看有没有缓存好的，不发请求；没有就当读取服务读不到
   if (options.cacheOnly) {
-    const cache = rt._keyAgentIdentifyCache;
-    return cache && cache.stationId === ownStation.id ? cache.result : { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
+    return rt._keyAgentIdentifyCache?.get(stationId)?.result ?? { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
   }
-  // 同一个自营站点同时来几个调用（轮询、页面查询、报告）：合并成一次，别各读一遍上游目录（缓存在 await 之后才写，挡不住同时进来的）
+  // 同站点的在途请求只在覆盖所需渠道时共用。扩大范围的请求接在原请求后面，继续用同一份快照。
   const inflight = (rt._keyAgentIdentifyInflight ||= new Map());
-  if (inflight.has(ownStation.id)) {
-    if (!options.fresh) return inflight.get(ownStation.id);
-    await inflight.get(ownStation.id);
-  }
-  const promise = identifyChannelsCachedOnce(rt, ownStation, options).finally(() => inflight.delete(ownStation.id));
-  inflight.set(ownStation.id, promise);
+  const current = inflight.get(stationId), required = options.requiredChannelIds ?? [];
+  if (current && !options.fresh && required.every((id) => current.required.includes(id))) return current.promise;
+  const merged = [...new Set([...(current?.required ?? []), ...required])];
+  const generation = rt._keyAgentIdentifyGeneration;
+  const run = async () => generation === rt._keyAgentIdentifyGeneration
+    ? identifyChannelsCachedOnce(rt, ownStation, { ...options, requiredChannelIds: merged })
+    : { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
+  const promise = (current ? current.promise.catch(() => {}).then(run) : run()).finally(() => {
+    if (inflight.get(stationId)?.promise === promise) inflight.delete(stationId);
+  });
+  inflight.set(stationId, { promise, required: merged });
   return promise;
 }
 async function identifyChannelsCachedOnce(rt, ownStation, options) {
-  const cache = rt._keyAgentIdentifyCache;
+  const caches = (rt._keyAgentIdentifyCache ||= new Map());
+  const cache = caches.get(ownStation.id);
   const generation = rt._keyAgentIdentifyGeneration;
   const now = Date.now();
   // options.fresh：用户点「开始算利润」这种要拿最新结果的地方，不用 4 分钟缓存（etag 照用，读取服务没变就是 304）
-  const required = options.requiredChannelIds || [];
-  const additionalProof = cache && required.some((id) => !(cache.checkedChannelIds || []).includes(id)
+  const checked = cache?.checkedChannelIds ?? [], requested = options.requiredChannelIds;
+  const additionalProof = cache && requested.some((id) => !checked.includes(id)
     && cache.result.channels?.some((channel) => channel.channelId === id && channel.slots?.some((slot) => slot.state !== "identified")));
-  if (!options.fresh && !additionalProof && cache && cache.stationId === ownStation.id && now - cache.at < IDENTIFY_CACHE_MS) return cache.result;
-  const sameStation = cache?.stationId === ownStation.id;
-  const good = sameStation ? cache.lastGood ?? null : null;
-  const result = await identifyChannels(rt, ownStation, { ...options, etag: good?.etag ?? null,
+  if (!options.fresh && !additionalProof && cache && now - cache.at < IDENTIFY_CACHE_MS) return cache.result;
+  const required = [...new Set([...checked, ...requested])];
+  const good = cache?.lastGood ?? null;
+  const result = await identifyChannels(rt, ownStation, { ...options, requiredChannelIds: required, etag: good?.etag ?? null,
     cachedSnapshot: good && (options.fresh || additionalProof || (hasUnresolved(good.result) && now - good.comparedAt >= UNRESOLVED_RECHECK_MS)) ? { channels: good.snapshotChannels } : null });
   if (generation !== rt._keyAgentIdentifyGeneration) return { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
   trackKeyAgentReachability(rt, ownStation.id, result); // 只在真的问了一次（没命中 4 分钟缓存）才记，不按调用次数记
-  if (!result.ok) { rt._keyAgentIdentifyCache = { at: now, stationId: ownStation.id, result, lastGood: good }; return result; }
+  if (!result.ok) { caches.set(ownStation.id, { at: now, result, lastGood: good, checkedChannelIds: checked }); return result; }
   // fetchedAtMs：这一份结果是什么时候真的从读取服务拿到的（200 或 304，不带 X-Agent-Stale 才有）。缓存命中返回的还是原来那份，
   // 所以带的是原来那一刻——K2b 的驱动拿它当「读取服务上一次读成功」的时刻，由驱动在换段落库提交以后再持久化
   // （不在这里写：读完就先写，a 就成了 b，中途重启还会让它退不回去，见 server/reconciliation.js keyAgentRoundFor）
@@ -298,7 +305,7 @@ async function identifyChannelsCachedOnce(rt, ownStation, options) {
   const compared = result.channels != null && !recheckFailed;
   const nextGood = result.stale ? good : { etag: result.etag ?? good?.etag ?? null, result: resolved, snapshotChannels: result.snapshotChannels ?? good?.snapshotChannels ?? null,
     comparedAt: compared ? now : good?.comparedAt ?? now };
-  rt._keyAgentIdentifyCache = { at: now, stationId: ownStation.id, result: resolved, lastGood: nextGood, checkedChannelIds: required };
+  caches.set(ownStation.id, { at: now, result: resolved, lastGood: nextGood, checkedChannelIds: compared && !result.stale ? required : checked });
   return resolved;
 }
 

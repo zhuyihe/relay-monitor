@@ -109,22 +109,41 @@ export async function churnResponse(rt, ops, store, params, { now = Date.now(), 
   if (page.unset || page.starting) return page;
   if (page.basicOnly) return { starting: true };
   const own = ownStationOf(rt);
+  if (!own) return { unset: true };
   const tz = businessTimeZone();
   const cache = rt._userOpsPageCache;
+  if (!cache || cache.payload.ownStationId !== own.id || page.ownStationId !== own.id) return { starting: true };
   const grid = dayGrid(now, tz);
   const filledFrom = filledFromOf(page.backfill, now);
   const modelKey = [own.id, own.authVersion, grid.today].join("|");
-  const [sameTime, requestedModels] = await Promise.all([
-    sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, quotaPerUnit: page.quotaPerUnit, fresh: page.fresh !== false }),
+  const sameHour = Math.floor((now - SAME_LAG_MS - grid.starts.at(-1)) / HOUR_MS);
+  const key = `${modelKey}|${tz}|${sameHour}|${page.fresh !== false}|${page.statsSyncedMs ?? 0}`;
+  let base = rt._userOpsChurnView;
+  if (base?.cache !== cache || base.key !== key) {
+    const promise = sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, quotaPerUnit: page.quotaPerUnit, fresh: page.fresh !== false })
+      .then((sameTime) => ({
+        sameUntilMs: sameTime?.upTo ?? null,
+        view: buildChurnView({ now, tz, rows: page.users, daily: cache.daily, sameTime: sameTime?.users ?? null, ready: page.ready, backfill: page.backfill }),
+      })).catch((error) => {
+        if (rt._userOpsChurnView?.promise === promise) rt._userOpsChurnView = null;
+        throw error;
+      });
+    base = rt._userOpsChurnView = { cache, key, promise };
+  }
+  const [{ view, sameUntilMs }, requestedModels] = await Promise.all([
+    base.promise,
     readModels && !page.paused ? mainModels(rt, own, { now, tz }) : null,
   ]);
+  const current = ownStationOf(rt);
+  if (!current) return { unset: true };
+  if (current.id !== own.id || rt._userOpsPageCache !== cache) return { starting: true };
   if (requestedModels) rt._userOpsChurnModels = { key: modelKey, ...requestedModels };
   const models = rt._userOpsChurnModels?.key === modelKey ? rt._userOpsChurnModels : null;
-  const view = buildChurnView({ now, tz, rows: page.users, daily: cache.daily, sameTime: sameTime?.users ?? null, models: models?.models, ready: page.ready, backfill: page.backfill });
   const query = { only: params.get("only"), big: params.get("big") === "1", q: params.get("q"), page: params.get("page") };
+  const list = queryChurn(view, query);
+  if (models?.models) list.rows = list.rows.map((item) => ({ ...item, model: models.models.get(item.username) ?? null }));
   return {
     asOf: page.asOf, syncedMs: page.syncedMs, tz, rate: page.rate, ownStationId: page.ownStationId, fresh: page.fresh,
-    backfill: page.backfill, ready: view.ready, sameUntilMs: sameTime?.upTo ?? null, summary: view.summary, modelsError: models?.error ?? null,
-    list: queryChurn(view, query),
+    backfill: page.backfill, ready: view.ready, sameUntilMs, summary: view.summary, modelsError: models?.error ?? null, list,
   };
 }

@@ -12,6 +12,7 @@ import { queryUpstreamDailySpend, SPEND_DENIED_CODES } from "../lib/providers.js
 import { INGEST_RESERVE, OWN_RATE_LIMIT, ownRequestState } from "../lib/own-request-budget.js";
 import { UPSTREAM_SPEND, spendReadable } from "../lib/upstream-spend.js";
 import { UpstreamSpendStore } from "./upstream-spend-store.js";
+import { stationBusinessVersion } from "../db/store.js";
 
 const defaultSleep = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
@@ -21,16 +22,18 @@ export function createUpstreamSpend(rt, {
 } = {}) {
   const states = new Map(); // 站点 id → 库里那一行（status、source、readThrough、checkedAt）
   const retry = new Map(); // 站点 id → { fails, until }：读失败后什么时候再试（只放内存，重启就重新试）
+  const revisions = new Map(); // 清理先作废在途任务，删站路由最后才移除资源文档
   let running = false;
   let timer = null, kickTimer = null;
 
   const keepFrom = (today) => shiftDayLabel(today, -UPSTREAM_SPEND.KEEP_DAYS);
 
   // 库里这些站点的天数推给 history.predict 用
-  async function publish(stationIds) {
+  async function publish(stationIds, current = () => true) {
     const today = dayKeyInTz(now(), businessTimeZone());
     const rows = await store.listDays(stationIds, keepFrom(today), today);
     for (const id of stationIds) {
+      if (!current()) return;
       const mine = rows.filter((row) => row.stationId === id).map(({ day, usd }) => ({ day, usd }));
       rt.history.setDailySpend(id, mine, { denied: states.get(id)?.status === "denied" });
     }
@@ -64,42 +67,51 @@ export function createUpstreamSpend(rt, {
   }
 
   // 读一个上游。返回 "read" / "denied" / "failed" / "skipped"
-  async function readOne(station, { from, through }) {
+  async function readOne(station, { from, through }, current) {
     const at = now();
     const budget = ownRequestState(station.baseUrl, at);
     if (budget.broken || budget.used > OWN_RATE_LIMIT - INGEST_RESERVE) return "skipped";
     const tz = businessTimeZone();
     const before = states.get(station.id);
+    const locked = (write) => rt.store.withStationLocks ? rt.store.withStationLocks([station.id], write) : write();
+    const session = station.type === "sub2api-password" || station.authMode === "password" ? (station.s2Tokens ||= {}) : station.s2Tokens;
+    const connection = { ...station, s2Tokens: session };
+    let result;
     try {
-      const result = await read(station, {
+      result = await read(connection, {
         startMs: dayStartInTz(from, tz), endMs: dayStartInTz(shiftDayLabel(through, 1), tz), timezone: tz,
-        sleep, gapMs: UPSTREAM_SPEND.STAT_GAP_MS, shouldPause: () => ownRequestState(station.baseUrl, now()).broken,
+        sleep, gapMs: UPSTREAM_SPEND.STAT_GAP_MS, shouldPause: () => !current() || ownRequestState(station.baseUrl, now()).broken,
       });
-      if (station.type.startsWith("sub2api")) await rt.store.save(station.id).catch(() => {}); // 密码模式读的时候可能换了令牌
-      const checkedAt = now();
-      await store.putDays(station.id, result.days);
-      const state = { status: "ok", source: result.source, readThrough: through, deniedCode: null, checkedAt };
-      await store.saveState(station.id, state);
-      states.set(station.id, { stationId: station.id, ...state });
-      retry.delete(station.id);
-      await store.prune(keepFrom(dayKeyInTz(checkedAt, tz)));
-      await publish([station.id]);
-      return "read";
     } catch (error) {
+      result = { error };
+    }
+    // 拉取不持锁。提交和发布时与站点更换、删除串行，并复核本次拉取的凭据版本。
+    return locked(async () => {
+      if (!current()) return "skipped";
       if (station.type.startsWith("sub2api")) await rt.store.save(station.id).catch(() => {});
+      if (!current()) return "skipped";
       const checkedAt = now();
-      // 第一次就不给读：记下来，不反复试。已经读成功过的上游偶尔读不了（多半是临时的）只退避重试，不改成「不给读」
-      if (!before?.readThrough && SPEND_DENIED_CODES.includes(error?.code)) {
-        const state = { status: "denied", source: null, readThrough: null, deniedCode: error.code, checkedAt };
-        await store.saveState(station.id, state).catch(() => {});
+      try {
+        if (result.error) {
+          // 读成功过的上游偶发失败只退避，维持已有的日用量状态。
+          if (before?.readThrough || !SPEND_DENIED_CODES.includes(result.error.code)) throw result.error;
+        } else await store.putDays(station.id, result.days);
+        if (!current()) return "skipped";
+        const state = result.error
+          ? { status: "denied", source: null, readThrough: null, deniedCode: result.error.code, checkedAt }
+          : { status: "ok", source: result.source, readThrough: through, deniedCode: null, checkedAt };
+        await store.saveState(station.id, state);
         states.set(station.id, { stationId: station.id, ...state });
         retry.delete(station.id);
-        await publish([station.id]).catch(() => {});
-        return "denied";
+        if (!result.error) await store.prune(keepFrom(dayKeyInTz(checkedAt, tz)));
+        await publish([station.id], current);
+        return result.error ? "denied" : "read";
+      } catch (error) {
+        if (!current()) return "skipped";
+        failed(station, error, checkedAt);
+        return "failed";
       }
-      failed(station, error, checkedAt);
-      return "failed";
-    }
+    });
   }
 
   // 看一遍有没有要读的；没有就不发任何请求。一个上游读完再读下一个，之间隔开
@@ -112,9 +124,16 @@ export function createUpstreamSpend(rt, {
       for (const station of rt.store.list({ includeArchived: false })) {
         const todo = plan(station, now());
         if (!todo) continue;
+        const version = stationBusinessVersion(station);
+        const revision = revisions.get(station.id);
+        const current = () => {
+          const saved = rt.store.get(station.id);
+          return !!saved && !saved.archivedAt && stationBusinessVersion(saved) === version && revisions.get(station.id) === revision;
+        };
         if (!first) await sleep(UPSTREAM_SPEND.BACKFILL_GAP_MS);
+        if (!current()) continue;
         first = false;
-        done.push({ id: station.id, outcome: await readOne(rt.store.get(station.id) || station, todo), ...todo });
+        done.push({ id: station.id, outcome: await readOne(rt.store.get(station.id), todo, current), ...todo });
       }
     } finally {
       running = false;
@@ -134,12 +153,17 @@ export function createUpstreamSpend(rt, {
     kickTimer.unref?.();
   }
 
+  function forget(stationId) {
+    revisions.set(stationId, (revisions.get(stationId) || 0) + 1);
+    states.delete(stationId);
+    retry.delete(stationId);
+  }
   return {
     tick, load, kick,
     // 刷新余额成功时问一声：这个上游还没读过，就尽快读（第一次读余额成功以后读过去 30 天）
     noteBalanceOk(station) { if (spendReadable(station) && !states.has(station.id)) kick(); },
     stateOf: (stationId) => states.get(stationId) ?? null,
-    forget(stationId) { states.delete(stationId); retry.delete(stationId); },
+    forget,
     start() {
       if (timer) return;
       timer = setInterval(() => { tick().catch(() => {}); }, UPSTREAM_SPEND.TICK_MS);
@@ -162,7 +186,10 @@ export async function startUpstreamSpend(rt) {
 // 站点彻底删除、或上游换了地址（同一个 id 读另一个站，旧的天数不能留）时一起删
 export async function forgetUpstreamSpend(rt, stationId) {
   if (!rt?.pool) return;
-  await (rt._upstreamSpendStore ||= new UpstreamSpendStore(rt.pool)).deleteStation(stationId);
   rt.upstreamSpend?.forget(stationId);
-  rt.history.setDailySpend(stationId, []);
+  const clear = async () => {
+    await (rt._upstreamSpendStore ||= new UpstreamSpendStore(rt.pool)).deleteStation(stationId);
+    rt.history.setDailySpend(stationId, []);
+  };
+  return rt.store.withStationLocks ? rt.store.withStationLocks([stationId], clear) : clear();
 }

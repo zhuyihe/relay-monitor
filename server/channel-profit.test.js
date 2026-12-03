@@ -245,6 +245,16 @@ test("autoStart：缓存识别里不在停过的组里、fresh 识别里却认�
   assert.equal(f.rt._autoStartBackoff.size, 0, "不是失败，不退避");
 });
 
+test("一键开始把所选渠道交给读取服务核验，代理地址只在指定渠道时可认出", async () => {
+  const f = fixture({ channels: [1], stations: [own, mine], identified: [] });
+  const module = createChannelProfitModule(f.rt, { identify: async (rt, station, options) => {
+    assert.deepEqual(options.requiredChannelIds, [1]);
+    return { ok: true, channels: [{ channelId: 1, slots: [slot("up1", 11)] }] };
+  }, randomId: () => "request-1" });
+  const result = await module.start({ ownStationId: "own", channelIds: [1, 1] });
+  assert.equal(result.started.length, 1);
+});
+
 test("autoStart：一轮最多 3 组，合成一次预览和确认；剩下的下一轮再做", async () => {
   const ids = [1, 2, 3, 4, 5];
   const f = fixture({ channels: ids, stations: [own, mine], identified: ids.map((id) => ({ channelId: id, keyless: false, slots: [slot("up1", 10 + id)] })) });

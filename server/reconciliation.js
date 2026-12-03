@@ -1158,8 +1158,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const issue = keyIssues.get(rule.id) ?? null, previous = openIssue(rule);
       if (["code", "sinceMs", "observedByMs", "lastConfirmedAtMs", "channelId", "upstreamStationId", "tokenId", "multipleChanges"].some((field) => (issue?.[field] ?? null) !== (previous?.[field] ?? null))
         || JSON.stringify(issue?.moves) !== JSON.stringify(previous?.moves)) {
-        await repository.markKeyIssue(rule.id, issue);
-        clearBillingResults(rule.id);
+        if (await repository.markKeyIssue(rule.id, issue, rule)) clearBillingResults(rule.id);
+        else {
+          keyIssues.delete(rule.id);
+          applied = true;
+        }
       }
     }));
     return { keyIssues, keyAgentDown, rules: applied ? await repository.listRules().catch(() => rules) : rules };
@@ -2265,10 +2268,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       return { ...result, window };
     }
     const idBilling = upstream.type === "newapi" && needsKeyIdBilling(rule, token, canonicalBillingKey(upstream, metadata, token?.id));
-    const key = JSON.stringify([credentialFingerprint(upstream), canonicalBillingKey(upstream, metadata, token?.id), token?.name, idBilling, rule?.rotationEndMs != null, window.startMs, window.endMs, window.timezone]);
+    const historicalToken = rule?.rotationEndMs != null || !!rule?.archivedAt;
+    const key = JSON.stringify([credentialFingerprint(upstream), canonicalBillingKey(upstream, metadata, token?.id), token?.name, idBilling, historicalToken, window.startMs, window.endMs, window.timezone]);
     if (registry?.keyBills.has(key)) return registry.keyBills.get(key);
     const read = queryKeyReconciliationStat(withSub2SessionPersistence(upstream), {
-      token, metadata, historicalToken: rule?.rotationEndMs != null, timezone: window.timezone, capabilityStore: billingCapabilityStore, readOnly, statTimeoutMs,
+      token, metadata, historicalToken, timezone: window.timezone, capabilityStore: billingCapabilityStore, readOnly, statTimeoutMs,
       ...(idBilling ? { newApiStat: () => keyLog.read(upstream, { token, metadata, ...window, readOnly: cacheOnly, statTimeoutMs, freshAfterMs }) } : {}),
       startMs: window.startMs,
       endMs: window.endMs,
@@ -2912,7 +2916,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const metadata = upstreamResource?.metadata;
       const metadataError = upstreamResource?.error;
       const catalogToken = metadata?.tokens.find((item) => item.id === rule.tokenId);
-      const historicalToken = !!(rule.rotationEndMs != null && rule.canonicalKey && metadata && upstreamResource.identity
+      const historicalToken = !!((rule.rotationEndMs != null || rule.archivedAt) && rule.canonicalKey && metadata && upstreamResource.identity
         && canonicalBillingKey(upstream, metadata, rule.tokenId) === rule.canonicalKey
         && canonicalBillingKey(upstream, upstreamResource.identity, rule.tokenId) === rule.canonicalKey);
       // 已结束的轮换期间，目录状态描述今天。已删的 Key 只能按原账号和不可变 ID 读取历史扣费。

@@ -110,7 +110,7 @@ test("identifyChannelsCached：缓存期内不再问读取服务；缓存期过�
   const second = await identifyChannelsCached(rt, ownStation);
   assert.equal(fetchCalls, 1, "缓存期内不再问");
   assert.deepEqual(second, first);
-  rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1; // 模拟缓存过期
+  rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1; // 模拟缓存过期
   await identifyChannelsCached(rt, ownStation);
   assert.equal(fetchCalls, 2, "过期后再问一次");
   assert.equal(etags[1], '"v1"', "带上次的 etag");
@@ -133,7 +133,7 @@ test("identifyChannelsCached：两个自营站点交替问，各拿各的结果�
   assert.deepEqual(a1.channels.map((c) => c.channelId), [1]);
   assert.deepEqual(b1.channels.map((c) => c.channelId), [2], "站点 B 拿到的是自己的渠道，不是 A 缓存的");
   assert.deepEqual(a2.channels.map((c) => c.channelId), [1], "换回 A：还是 A 自己的渠道，不是 B 的");
-  assert.deepEqual(fetched.map((u) => new URL(u).host), ["own.test", "own-b.test", "own.test"], "换站点不命中对方的缓存，各问各的读取服务");
+  assert.deepEqual(fetched.map((u) => new URL(u).host), ["own.test", "own-b.test"], "各站点使用自己的缓存");
 });
 
 test("identifyChannelsCached：304（读取服务那一侧没变）沿用上一次认出的结果，不重读候选上游的 Key 目录", async (t) => {
@@ -149,12 +149,71 @@ test("identifyChannelsCached：304（读取服务那一侧没变）沿用上一�
   const first = await identifyChannelsCached(rt, ownStation,
     { queryMetadata: async () => ({ tokens: [{ id: 9, name: "oai", maskedKey: fullKey }] }) });
   assert.equal(first.channels[0].slots[0].state, "identified");
-  rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1;
+  rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1;
   let metadataCalls = 0;
   const second = await identifyChannelsCached(rt, ownStation,
     { queryMetadata: async () => { metadataCalls++; return { tokens: [] }; } });
   assert.equal(metadataCalls, 0, "304 时不该再问候选上游");
   assert.deepEqual(second.channels, first.channels, "沿用上一次认出的结果");
+});
+
+test("并发所需渠道不同先排队扩充校验，同站后续调用复用并集结果", async (t) => {
+  const another = "sk-" + "Yy47".repeat(10);
+  const snapshot = { v: 1, db: "mysql", channels: [fullKey, another].map((key, index) => ({
+    id: index + 1, baseUrl: "https://proxy.test", keys: [{ i: 0, m: maskKey(key), f: fingerprintKey(key, fpBytes) }],
+  })) };
+  const entered = [Promise.withResolvers(), Promise.withResolvers()], done = [Promise.withResolvers(), Promise.withResolvers()];
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    const index = calls++;
+    assert.ok(index < 2, "后续调用复用在途请求");
+    entered[index].resolve();
+    await done[index].promise;
+    return fakeFetch(snapshot, { status: index === 0 ? 200 : 304, headers: { etag: '"fixed"' } })();
+  });
+  const upstream = { id: "up1", type: "newapi", baseUrl: "https://up.test" };
+  const rt = { store: { list: () => [ownStation, upstream] } };
+  const queryMetadata = async () => ({ tokens: [fullKey, another].map((key, index) => ({ id: index + 1, name: `k${index}`, maskedKey: maskKey(key) })) });
+  const revealKeys = async (station, ids) => Object.fromEntries(ids.map((id) => [id, [fullKey, another][id - 1]]));
+  const identify = (id) => identifyChannelsCached(rt, ownStation, { requiredChannelIds: [id], queryMetadata, revealKeys });
+  const one = identify(1);
+  await entered[0].promise;
+  const two = identify(2);
+  done[0].resolve();
+  const [first, second] = (await one).channels;
+  assert.equal(first.slots[0].state, "identified");
+  assert.equal(second.slots[0].state, "not_found");
+  await entered[1].promise;
+  const alsoTwo = identify(2), alsoOne = identify(1);
+  done[1].resolve();
+  const result = await two;
+  assert.deepEqual(result.channels.map((channel) => channel.slots[0].matches[0].via), ["fingerprint", "fingerprint"]);
+  assert.equal(await alsoTwo, result);
+  assert.equal(await alsoOne, result);
+  assert.deepEqual(rt._keyAgentIdentifyCache.get(ownStation.id).checkedChannelIds, [1, 2]);
+  assert.equal(rt._keyAgentIdentifyInflight.size, 0);
+  assert.equal(calls, 2);
+});
+
+test("同指纹的直连渠道仅掩码相同，不足以把代理渠道锚定到该上游", async (t) => {
+  t.mock.method(globalThis, "fetch", fakeFetch({ v: 1, db: "mysql", channels: [
+    { id: 1, baseUrl: "https://direct.test", keys: [{ i: 0, m: mask, f: fp }] },
+    { id: 2, baseUrl: "https://proxy.test", keys: [{ i: 0, m: mask, f: fp }] },
+  ] }));
+  const direct = { id: "direct", type: "newapi", baseUrl: "https://direct.test" };
+  const actual = { id: "actual", type: "newapi", baseUrl: "https://actual.test" };
+  const reveals = [];
+  const result = await identifyChannels({ store: { list: () => [ownStation, direct, actual] } }, ownStation, {
+    requiredChannelIds: [2],
+    queryMetadata: async (station) => ({ tokens: [{ id: 9, name: station.id, maskedKey: mask }] }),
+    revealKeys: async (station) => {
+      reveals.push(station.id);
+      return { 9: station.id === "actual" ? fullKey : "sk-Ab1c-other-Ab1c" };
+    },
+  });
+  assert.deepEqual(reveals.sort(), ["actual", "direct"]);
+  assert.deepEqual(result.channels.map((channel) => [channel.slots[0].matches[0].stationId, channel.slots[0].matches[0].via]),
+    [["actual", "fingerprint"], ["actual", "fingerprint"]]);
 });
 
 // 打码对上不止一把（K2a 的 reveal，k-plan §2.2）：同一个上游两把 Key 打码一样，渠道这把实际是 tokenId 9 那把
@@ -291,7 +350,7 @@ test("keyAgentReachability：连续读不到（连不上）才累加；命中 4 
   await identifyChannelsCached(rt, ownStation); // 还在 4 分钟缓存期内，不会真的再问
   assert.equal(fetchCalls, 1, "缓存期内不重新检查");
   assert.equal(keyAgentReachability(rt, "own").consecutiveFailures, 1, "没真的检查过，次数不变");
-  rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1;
+  rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1;
   await identifyChannelsCached(rt, ownStation);
   assert.equal(fetchCalls, 2);
   assert.equal(keyAgentReachability(rt, "own").consecutiveFailures, 2, "过期后真的问了一次，才累加");
@@ -311,10 +370,10 @@ test("keyAgentReachability：带 X-Agent-Stale 的 200 也算拿不到新结果�
   const rt = { store: { list: () => [ownStation] } };
   await identifyChannelsCached(rt, ownStation);
   assert.equal(keyAgentReachability(rt, "own").consecutiveFailures, 1, "带 Stale 的 200 也算拿不到新结果");
-  rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1;
+  rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1;
   await identifyChannelsCached(rt, ownStation);
   assert.equal(keyAgentReachability(rt, "own").consecutiveFailures, 2, "连续第二次还是 Stale，接着累加");
-  rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1;
+  rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1;
   await identifyChannelsCached(rt, ownStation);
   const cleared = keyAgentReachability(rt, "own");
   assert.deepEqual([cleared.consecutiveFailures, cleared.unreachableSinceMs, typeof cleared.lastSuccessAtMs], [0, null, "number"], "真的 200（不带 Stale）清零，并记下最近一次真的读到的时刻");
@@ -351,7 +410,7 @@ test("identifyChannelsCached：结果带 fetchedAtMs（真的读成功的时刻�
   assert.equal((await identifyChannelsCached({ store }, ownStation)).fetchedAtMs, undefined, "连不上：没有结果，也就没有这个时刻");
 });
 
-const age = (rt, ms) => { rt._keyAgentIdentifyCache.at -= ms; if (rt._keyAgentIdentifyCache.lastGood) rt._keyAgentIdentifyCache.lastGood.comparedAt -= ms; };
+const age = (rt, ms) => { rt._keyAgentIdentifyCache.get(ownStation.id).at -= ms; if (rt._keyAgentIdentifyCache.get(ownStation.id).lastGood) rt._keyAgentIdentifyCache.get(ownStation.id).lastGood.comparedAt -= ms; };
 // 304 只说明读取服务那一份没变，不说明上游目录没变
 test("identifyChannelsCached：认出的结果里有没认定的（渠道 Key 不在已加的上游里），读取服务回 304 也要重新对一遍上游目录——用户把上游加上以后下一轮就认出来了", async (t) => {
   let step = 0;
@@ -438,8 +497,8 @@ test("identifyChannelsCached：持续 not_found 的渠道（例外一的真实�
   await identifyChannelsCached(rt, ownStation, options);
   assert.equal(reads, 1);
   for (let round = 1; round <= 15; round += 1) { // 每 4 分钟一轮（缓存刚好到期），共 60 分钟
-    rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1;
-    rt._keyAgentIdentifyCache.lastGood.comparedAt -= IDENTIFY_CACHE_MS + 1;
+    rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1;
+    rt._keyAgentIdentifyCache.get(ownStation.id).lastGood.comparedAt -= IDENTIFY_CACHE_MS + 1;
     await identifyChannelsCached(rt, ownStation, options);
   }
   assert.ok(reads <= 5, `一小时读了 ${reads} 次：第一次 + 每 15 分钟一次，最多 5 次`);
@@ -458,13 +517,13 @@ test("identifyChannelsCached：304 重新对上游目录时候选上游读不到
   const rt = { store: { list: () => [ownStation, upstream] } };
   const first = await identifyChannelsCached(rt, ownStation, { queryMetadata: async () => ({ tokens: [] }) });
   assert.equal(first.channels[0].slots[0].state, "not_found");
-  const comparedAt = rt._keyAgentIdentifyCache.lastGood.comparedAt;
+  const comparedAt = rt._keyAgentIdentifyCache.get(ownStation.id).lastGood.comparedAt;
   age(rt, UNRESOLVED_RECHECK_MS + 1);
   const second = await identifyChannelsCached(rt, ownStation, { queryMetadata: async () => { throw new Error("upstream 500"); } });
   assert.equal(second.channels[0].slots[0].state, "not_found", "沿用上一份，不是 unresolved");
   assert.ok(second.fetchedAtMs != null, "读取服务读到了（304）");
-  assert.ok(rt._keyAgentIdentifyCache.lastGood.comparedAt < comparedAt, "比对没成：comparedAt 没往前更新（age 之后还是更早的那个）");
-  rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1; // 缓存到期，间隔早已超过：马上接着重对
+  assert.ok(rt._keyAgentIdentifyCache.get(ownStation.id).lastGood.comparedAt < comparedAt, "比对没成：comparedAt 没往前更新（age 之后还是更早的那个）");
+  rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1; // 缓存到期，间隔早已超过：马上接着重对
   const third = await identifyChannelsCached(rt, ownStation, { queryMetadata: async () => ({ tokens: [{ id: 9, name: "oai", maskedKey: fullKey }] }) });
   assert.equal(third.channels[0].slots[0].state, "identified");
 });
@@ -481,11 +540,11 @@ test("identifyChannelsCached：带 X-Agent-Stale 的 200（读取服务给的旧
   const rt = { store: { list: () => [ownStation, upstream] } };
   const options = { queryMetadata: async () => ({ tokens: [{ id: 9, name: "oai", maskedKey: fullKey }] }) };
   await identifyChannelsCached(rt, ownStation, options);
-  rt._keyAgentIdentifyCache.at -= IDENTIFY_CACHE_MS + 1;
+  rt._keyAgentIdentifyCache.get(ownStation.id).at -= IDENTIFY_CACHE_MS + 1;
   const stale = await identifyChannelsCached(rt, ownStation, options);
   assert.equal(stale.stale, true);
   assert.equal(stale.fetchedAtMs, null, "旧结果不算读到");
-  assert.equal(rt._keyAgentIdentifyCache.lastGood.etag, '"v1"', "stale 的 etag 不当最近一次读成功的");
+  assert.equal(rt._keyAgentIdentifyCache.get(ownStation.id).lastGood.etag, '"v1"', "stale 的 etag 不当最近一次读成功的");
 });
 
 // Sub2API 的 /api/v1/keys 每一项都带完整 Key（Sub2API v0.2.18 handler/dto/mappers.go:87）：读目录时就地算成指纹，只比指纹（它没有打码）

@@ -648,9 +648,12 @@ export class ReconciliationRepository {
 
   // K2b：这条绑定的 Key 现在有没处理的事，跨轮记下来、重启不丢。issue 是 { code, sinceMs }，null 表示解开了清掉。
   // 调用方（server/reconciliation.js keyAgentRoundFor）自己保证同一件事沿用第一次认出的 sinceMs，这里只管写
-  async markKeyIssue(ruleId, issue) {
-    await this.pool.query("UPDATE reconciliation_rules SET key_issue_code = ?, key_issue_since_ms = ?, key_issue_detail = ? WHERE id = ? AND archived_at IS NULL",
-      [issue?.code ?? null, issue?.sinceMs ?? null, keyIssueDetail(issue), ruleId]);
+  async markKeyIssue(ruleId, issue, expected = null) {
+    const [result] = await this.pool.query(`UPDATE reconciliation_rules SET key_issue_code = ?, key_issue_since_ms = ?, key_issue_detail = ?
+      WHERE id = ? AND archived_at IS NULL${expected ? " AND scope_version = ? AND canonical_key <=> ? AND key_issue_since_ms <=> ?" : ""}`,
+      [issue?.code ?? null, issue?.sinceMs ?? null, keyIssueDetail(issue), ruleId,
+        ...(expected ? [expected.scopeVersion, expected.canonicalKey ?? null, expected.keyIssue?.sinceMs ?? null] : [])]);
+    return result.affectedRows > 0;
   }
 
   // 「今天有收入、绑的 Key 一直没用量」的计时，存库重启不清零。idle 是 { sinceMs, day, tokenId }，null 清掉；只在开始和清除时调用（server/reconciliation.js）
