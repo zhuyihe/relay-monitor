@@ -78,6 +78,10 @@ async function seedFixture(pool) {
   await pool.query("INSERT INTO reconciliation_rule_channels (rule_id, channel_id, channel_name, active_channel_key) VALUES ('r_b', 2, '渠道二', 'own:2')");
   // 每条绑定补出它的分段和分段的 Key 行（K1c 的启动迁移），合并和退回要把这些行的上游和 active_token_key 一起改
   await ensureSchema(pool);
+  await pool.query(`INSERT INTO reconciliation_segment_keys (segment_id, upstream_station_id, token_id, token_name, match_source)
+    SELECT id, ?, 11, 'Key 11', 'fingerprint' FROM reconciliation_rule_segments WHERE rule_id = 'r_d'`, [ids.b]);
+  await pool.query("UPDATE reconciliation_rules SET key_issue_code = 'KEY_ROTATION_TIME_REQUIRED', key_issue_since_ms = 1, key_issue_detail = ? WHERE id = 'r_d'",
+    [JSON.stringify({ upstreamStationId: ids.b, moves: [[4, ids.b, 11], [5, ids.c, 6]] })]);
   await pool.query(`INSERT INTO reconciliation_ledger (rule_id, bill_date, revision, timezone, window_start_ms, window_end_ms, revenue_usd, cost_usd, source, settled_at)
     VALUES ('r_b', '2026-10-08', 1, 'UTC', 0, 86400000, 10, 6, 'settle', '2026-10-09 00:20:00.000')`);
   await pool.query("INSERT INTO history_points (station_id, t, remaining, used) VALUES (?, 1, 5, 1)", [ids.b]);
@@ -94,7 +98,10 @@ test("合并重复上游：文档、绑定、关联、日志同一个事务；�
   const { store, ids, rt } = await seedFixture(pool);
   // 对账仓库读出来的绑定（页面、结账读的就是这个形状）：合并前后除了上游是谁，逐字相同，顺序也一样
   const reconciliation = new ReconciliationRepository(pool);
-  const rulesView = async () => (await reconciliation.listRules({ includeArchived: true })).map((item) => ({ ...item, upstreamStationId: "*" }));
+  const rulesView = async () => (await reconciliation.listRules({ includeArchived: true })).map((item) => {
+    const { keyIssue, ...rule } = item;
+    return { ...rule, upstreamStationId: "*" };
+  });
   const rulesOrder = async () => (await reconciliation.listRules({ includeArchived: true })).map((item) => item.id);
   const viewBefore = await rulesView(), orderBefore = await rulesOrder();
   const before = await dumpAll(pool);
@@ -206,7 +213,9 @@ test("合并重复上游：文档、绑定、关联、日志同一个事务；�
     assert.deepEqual(keyRows(after, "r_b").map((row) => [row.upstream_station_id, row.token_id, row.active_token_key]), [[ids.a, 5, `${ids.a}:5`]]);
     assert.deepEqual(keyRows(after, "r_c").map((row) => [row.upstream_station_id, row.active_token_key]), [[ids.a, "canon-6"]]);
     assert.deepEqual(keyRows(after, "r_old").map((row) => [row.upstream_station_id, row.active_token_key]), [[ids.a, null]]);
-    for (const id of ["r_a", "r_d"]) assert.deepEqual(keyRows(after, id), keyRows(before, id), id);
+    assert.deepEqual(keyRows(after, "r_a"), keyRows(before, "r_a"));
+    assert.deepEqual(keyRows(after, "r_d").sort((a, b) => a.token_id - b.token_id),
+      keyRows(before, "r_d").map((row) => row.token_id === 11 ? { ...row, upstream_station_id: ids.a } : row).sort((a, b) => a.token_id - b.token_id));
     // 绑定：只有 upstream_station_id（和没有 canonical 的 active_token_key）变了
     const ruleOf = (dumped, id) => dumped.rules.find((r) => r.id === id);
     assert.equal(ruleOf(after, "r_b").upstream_station_id, ids.a);
@@ -215,7 +224,11 @@ test("合并重复上游：文档、绑定、关联、日志同一个事务；�
     assert.equal(ruleOf(after, "r_c").active_token_key, "canon-6");
     assert.equal(ruleOf(after, "r_old").active_token_key, null);
     assert.equal(ruleOf(after, "r_old").upstream_station_id, ids.a);
-    assert.deepEqual(ruleOf(after, "r_d"), ruleOf(before, "r_d"));
+    const { key_issue_detail: issueAfter, ...ruleDAfter } = ruleOf(after, "r_d");
+    const { key_issue_detail: issueBefore, ...ruleDBefore } = ruleOf(before, "r_d");
+    assert.deepEqual(ruleDAfter, ruleDBefore);
+    assert.deepEqual(typeof issueAfter === "string" ? JSON.parse(issueAfter) : issueAfter,
+      { ...(typeof issueBefore === "string" ? JSON.parse(issueBefore) : issueBefore), upstreamStationId: ids.a, moves: [[4, ids.a, 11], [5, ids.a, 6]] });
     assert.deepEqual(ruleOf(after, "r_a"), ruleOf(before, "r_a"));
     for (const id of ["r_b", "r_c", "r_old"]) {
       const { upstream_station_id: _u, active_token_key: _k, ...rest } = ruleOf(after, id);
@@ -246,7 +259,8 @@ test("合并重复上游：文档、绑定、关联、日志同一个事务；�
     assert.equal(merges[0].retainedId, ids.a);
     assert.deepEqual(merges[0].mergedIds.sort(), [ids.b, ids.c].sort());
     assert.deepEqual(merges[0].rows.map((r) => r.kind).sort(),
-      ["link_dropped", "link_moved", "link_moved", "rule", "rule", "rule", "station_merged", "station_merged", "station_retained"]);
+      ["key_issue", "link_dropped", "link_moved", "link_moved", "rule", "rule", "rule",
+        "segment_key", "segment_key", "segment_key", "segment_key", "station_merged", "station_merged", "station_retained"]);
     // 重新读库：另一个 Store 实例看到的一样，密钥解得开
     const reloaded = await new Store(pool, { secretKey }).load();
     assert.deepEqual(reloaded.list({ includeUnmonitored: true, includeArchived: true }).map((s) => s.id).sort(), [ids.a, ids.d].sort());

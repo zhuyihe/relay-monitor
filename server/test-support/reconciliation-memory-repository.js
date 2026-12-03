@@ -236,6 +236,7 @@ export class MemoryReconciliationRepository {
         billing_policy: input.billingPolicy || "legacy-v3", scope_version: bigint(input.scopeVersion || 1),
         billing_effective_from_ms: bigint(input.billingEffectiveFrom), cost_coverage: input.costCoverage || "unknown",
         rotation_start_ms: rotationStartMs, history_from_ms: rotationStartMs,
+        key_name_history: input.keyNameHistory ? JSON.stringify(input.keyNameHistory) : null,
         provider: input.provider || null, canonical_key: input.canonicalKey || null,
         source_binding: JSON.stringify(serializeRuleSourceBinding(input)), created_at: createdAt, updated_at: createdAt,
       });
@@ -281,6 +282,9 @@ export class MemoryReconciliationRepository {
           { channel_name: channel.name ?? null, active_channel_key: activeChannelKey(input, channel.channelId) ?? null });
       }
       this.#refreshSegmentKeys(tx, id);
+      if (requested.keyNameHistory) this.#update(tx, "rules", [entry], {
+        key_name_history: JSON.stringify({ ...existing.keyNameHistory, ...requested.keyNameHistory }),
+      });
       if (guard) guard(existing, existing.channels, applyScopePolicy(existing, requested, Date.now(), { append }));
     });
     return this.getRule(id);
@@ -307,15 +311,29 @@ export class MemoryReconciliationRepository {
   }
 
   async regroupRules(previous, groups, options = {}) {
+    return this.bindingTransaction((working) => regroupInTransaction(working, previous, groups, options), "regroupRules");
+  }
+
+  async bindingTransaction(action, name = "bindingTransaction") {
     const working = new MemoryReconciliationRepository({ ...structuredClone(this.tables), now: this.now });
-    const saved = await regroupInTransaction(working, previous, groups, options);
-    await this.hooks.beforeCommit?.({ name: "regroupRules" });
+    const record = { name, snapshots: [], archivedRuleIds: [] };
+    let saved;
+    try {
+      saved = await action(working);
+      record.archivedRuleIds = working.log.commits.flatMap((entry) => entry.archivedRuleIds);
+      await this.hooks.beforeCommit?.(record);
+    } catch (error) {
+      this.log.rollbacks.push(record);
+      throw error;
+    }
     for (const [name, rows] of Object.entries(working.tables)) {
       const primary = SCHEMA[name].keys.PRIMARY;
       const key = row => primary.map(column => String(row[column])).join("|");
       const old = new Map(this.tables[name].map(row => [key(row), row]));
       this.tables[name].splice(0, this.tables[name].length, ...rows.map(row => old.has(key(row)) ? Object.assign(old.get(key(row)), row) : row));
     }
+    this.log.commits.push(record);
+    await this.hooks.afterCommit?.(record);
     return saved;
   }
 
@@ -408,6 +426,7 @@ export class MemoryReconciliationRepository {
   #requestResettle(tx, ruleId, billDates, { reason, now, manualReason = null }) {
     for (const date of billDates) {
       const existing = this.#settlementEntries(tx, ruleId, date);
+      if (reason === "selected_history" && ["current_binding", "key_rotation"].includes(existing[0]?.row.resettle_reason)) continue;
       const reset = { resettle_reason: reason, retry_reason: null, manual_reason: manualReason, manual_since_ms: manualReason == null ? null : now, attempts: 0,
         next_attempt_at_ms: null, first_failed_at_ms: null, last_detail: manualReason == null ? null : { code: manualReason, side: null }, updated_at_ms: now };
       if (existing.length) this.#update(tx, "settlementState", existing, { ...reset, resettle_requested_at_ms: Math.max(now, Number(existing[0].row.resettle_requested_at_ms ?? 0) + 1) });
@@ -494,12 +513,13 @@ export class MemoryReconciliationRepository {
     });
   }
 
-  async closeStoppedRotation(id, endMs) {
+  async closeStoppedRotation(id, endMs, { clearKeyIssue = false } = {}) {
     return this.#transaction("closeStoppedRotation", async (tx) => {
       await this.#lock(tx, `rule:${id}`);
       const entry = this.#ruleEntry(tx, id, { archived: true });
-      if (!entry?.row.archived_at || entry.row.rotation_start_ms == null || entry.row.rotation_end_ms != null) return false;
-      this.#update(tx, "rules", [entry], { rotation_end_ms: endMs });
+      if (!entry?.row.archived_at || entry.row.rotation_end_ms != null) return false;
+      this.#update(tx, "rules", [entry], { rotation_end_ms: endMs,
+        ...(clearKeyIssue ? { key_issue_code: null, key_issue_since_ms: null, key_issue_detail: null } : {}) });
       return true;
     });
   }

@@ -256,6 +256,7 @@ export async function identifyChannelsCached(rt, ownStation, options = {}) {
 }
 async function identifyChannelsCachedOnce(rt, ownStation, options) {
   const cache = rt._keyAgentIdentifyCache;
+  const generation = rt._keyAgentIdentifyGeneration;
   const now = Date.now();
   // options.fresh：用户点「开始算利润」这种要拿最新结果的地方，不用 4 分钟缓存（etag 照用，读取服务没变就是 304）
   const required = options.requiredChannelIds || [];
@@ -266,6 +267,7 @@ async function identifyChannelsCachedOnce(rt, ownStation, options) {
   const good = sameStation ? cache.lastGood ?? null : null;
   const result = await identifyChannels(rt, ownStation, { ...options, etag: good?.etag ?? null,
     cachedSnapshot: good && (options.fresh || additionalProof || (hasUnresolved(good.result) && now - good.comparedAt >= UNRESOLVED_RECHECK_MS)) ? { channels: good.snapshotChannels } : null });
+  if (generation !== rt._keyAgentIdentifyGeneration) return { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
   trackKeyAgentReachability(rt, ownStation.id, result); // 只在真的问了一次（没命中 4 分钟缓存）才记，不按调用次数记
   if (!result.ok) { rt._keyAgentIdentifyCache = { at: now, stationId: ownStation.id, result, lastGood: good }; return result; }
   // fetchedAtMs：这一份结果是什么时候真的从读取服务拿到的（200 或 304，不带 X-Agent-Stale 才有）。缓存命中返回的还是原来那份，

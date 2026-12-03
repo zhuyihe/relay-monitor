@@ -276,7 +276,7 @@ const LEDGER_DAY_FACT_SELECT = LEDGER_DAY_FACT_COLUMNS.map((column) => column ==
 export function keyIssueDetail(issue) {
   if (!issue) return null;
   const { observedByMs, lastConfirmedAtMs, tokenId, upstreamStationId, channelId, multipleChanges } = issue;
-  return JSON.stringify({ observedByMs, lastConfirmedAtMs, tokenId, upstreamStationId, channelId, ...(multipleChanges ? { multipleChanges: true } : {}) });
+  return JSON.stringify({ observedByMs, lastConfirmedAtMs, tokenId, upstreamStationId, channelId, moves: issue.moves, ...(multipleChanges ? { multipleChanges: true } : {}) });
 }
 
 // 起点不同的组只能一起更正共同有效的时段，此前仍按各自的关系记账。
@@ -287,12 +287,13 @@ export function regroupRotationBoundary(previous, rotationAtMs = null) {
 }
 
 // 两个仓库在各自的事务里按同一套边界拆组、合组。纠错可以复用一条当前绑定，正常轮换始终另起一条。
-export async function regroupInTransaction(repository, previous, groups, { historyFromMs, rotationAtMs = null, clearOptouts = false, enqueueRotation = null, stoppedPredecessors = [], guard = null } = {}) {
+export async function regroupInTransaction(repository, previous, groups, { historyFromMs, rotationAtMs = null, clearOptouts = false, enqueue = null, enqueueRotation = null, stoppedPredecessors = [], guard = null, verifyRules = null, archiveSuccessorsAt = null } = {}) {
+  await verifyRules?.(repository);
   guard?.();
   const boundary = regroupRotationBoundary(previous, rotationAtMs);
   const replace = boundary == null && previous.length === 1 && groups.length === 1;
   for (const { id, endMs } of stoppedPredecessors) {
-    if (!await repository.closeStoppedRotation(id, endMs)) throw repositoryError("STALE_SCOPE");
+    if (!await repository.closeStoppedRotation(id, endMs, { clearKeyIssue: archiveSuccessorsAt != null })) throw repositoryError("STALE_SCOPE");
   }
   if (!replace) for (const rule of previous) {
     if (!await repository.archiveRule(rule.id, { rotationEndMs: boundary, clearKeyIssue: true })) throw repositoryError("RULE_NOT_FOUND");
@@ -306,10 +307,15 @@ export async function regroupInTransaction(repository, previous, groups, { histo
       rule = await repository.getRule(rule.id);
     }
     if (historyFromMs != null && rule.rotationStartMs == null) rule = await repository.extendHistory(rule.id, historyFromMs);
+    if (archiveSuccessorsAt != null) {
+      await repository.archiveRule(rule.id, { now: archiveSuccessorsAt, clearKeyIssue: true });
+    }
     if (clearOptouts) await repository.removeChannelOptouts(rule.ownStationId, rule.channels.map((channel) => channel.channelId));
     saved.push(rule);
   }
   if (boundary != null && enqueueRotation) await enqueueRotation(repository, { boundary, previous, saved, stoppedPredecessors });
+  if (boundary == null && enqueue) await enqueue(repository, saved);
+  guard?.();
   return saved;
 }
 
@@ -318,9 +324,11 @@ export class ReconciliationRepository {
     this.pool = pool;
   }
 
-  async listRules({ includeArchived = false } = {}) {
+  async listRules({ includeArchived = false, lockOwnStationId = null } = {}) {
+    const filter = [includeArchived ? null : "archived_at IS NULL", lockOwnStationId == null ? null : "own_station_id = ?"].filter(Boolean);
     const [rows] = await this.pool.query(
-      `SELECT * FROM reconciliation_rules ${includeArchived ? "" : "WHERE archived_at IS NULL"} ORDER BY enabled DESC, updated_at DESC`
+      `SELECT * FROM reconciliation_rules ${filter.length ? "WHERE " + filter.join(" AND ") : ""} ORDER BY ${lockOwnStationId == null ? "enabled DESC, updated_at DESC" : "id FOR UPDATE"}`,
+      ...(lockOwnStationId == null ? [] : [[lockOwnStationId]])
     );
     if (!rows.length) return [];
     const ids = rows.map((row) => row.id);
@@ -423,13 +431,13 @@ export class ReconciliationRepository {
         `INSERT INTO reconciliation_rules
           (id, upstream_station_id, own_station_id, token_id, token_name, fixed_group, timezone, enabled, active_token_key,
            billing_policy, scope_version, billing_effective_from_ms, cost_coverage, provider, canonical_key, source_binding, accounting_floor_ms, bound_at_ms,
-           rotation_start_ms, history_from_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           rotation_start_ms, history_from_ms, key_name_history)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.upstreamStationId, input.ownStationId, input.tokenId, input.tokenName,
           input.fixedGroup, input.timezone, input.enabled === false ? 0 : 1, tokenKey,
           input.billingPolicy || "legacy-v3", input.scopeVersion || 1, input.billingEffectiveFrom ?? null,
           input.costCoverage || "unknown", input.provider || null, input.canonicalKey || null, JSON.stringify(serializeRuleSourceBinding(input)), accountingFloor, Date.now(),
-          rotationStartMs, rotationStartMs]
+          rotationStartMs, rotationStartMs, input.keyNameHistory ? JSON.stringify(input.keyNameHistory) : null]
       );
       if (input.channels.length) {
         await conn.query(
@@ -495,6 +503,8 @@ export class ReconciliationRepository {
         );
       }
       if (guard) guard(existing, existing.channels, applyScopePolicy(existing, requested, Date.now(), { append }));
+      if (requested.keyNameHistory) await conn.query("UPDATE reconciliation_rules SET key_name_history = ? WHERE id = ?",
+        [JSON.stringify({ ...existing.keyNameHistory, ...requested.keyNameHistory }), id]);
       await refreshSegmentKeys(conn, id);
       await conn.commit();
     } catch (err) {
@@ -523,13 +533,17 @@ export class ReconciliationRepository {
   }
 
   async regroupRules(previous, groups, options = {}) {
+    return this.bindingTransaction((repository) => regroupInTransaction(repository, previous, groups, options));
+  }
+
+  async bindingTransaction(action) {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
       // 复用建绑定、归档和身份索引的唯一实现；事务由此处持有，内部操作不单独提交。
       const transaction = { query: conn.query.bind(conn), beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {} };
       const repository = new ReconciliationRepository({ query: transaction.query, getConnection: async () => transaction });
-      const saved = await regroupInTransaction(repository, previous, groups, options);
+      const saved = await action(repository);
       await conn.commit();
       return saved;
     } catch (error) {
@@ -681,9 +695,10 @@ export class ReconciliationRepository {
     return result.affectedRows;
   }
 
-  async closeStoppedRotation(id, endMs) {
+  async closeStoppedRotation(id, endMs, { clearKeyIssue = false } = {}) {
     const [result] = await this.pool.query(`UPDATE reconciliation_rules SET rotation_end_ms = ?
-      WHERE id = ? AND archived_at IS NOT NULL AND rotation_start_ms IS NOT NULL AND rotation_end_ms IS NULL`, [endMs, id]);
+      ${clearKeyIssue ? ", key_issue_code = NULL, key_issue_since_ms = NULL, key_issue_detail = NULL" : ""}
+      WHERE id = ? AND archived_at IS NOT NULL AND rotation_end_ms IS NULL`, [endMs, id]);
     return result.affectedRows > 0;
   }
 
@@ -1002,12 +1017,18 @@ export class ReconciliationRepository {
   async requestResettle(ruleId, billDates, { reason = RESETTLE_REASON_TRANSITION, now = Date.now(), manualReason = null } = {}, conn = this.pool) {
     if (!billDates?.length) return 0;
     const detail = manualReason == null ? null : JSON.stringify({ code: manualReason, side: null });
+    const preserve = (column, expression) => reason === "selected_history"
+      ? `IF(resettle_reason IN ('current_binding', 'key_rotation'), ${column}, ${expression})` : expression;
+    const changes = {
+      resettle_requested_at_ms: "GREATEST(VALUES(resettle_requested_at_ms), COALESCE(resettle_requested_at_ms, 0) + 1)",
+      retry_reason: "NULL", manual_reason: "VALUES(manual_reason)", manual_since_ms: "VALUES(manual_since_ms)", attempts: "0",
+      next_attempt_at_ms: "NULL", first_failed_at_ms: "NULL", last_detail: "VALUES(last_detail)", updated_at_ms: "VALUES(updated_at_ms)",
+      resettle_reason: "VALUES(resettle_reason)",
+    };
     await conn.query(
       `INSERT INTO reconciliation_settlement_state (rule_id, bill_date, resettle_requested_at_ms, resettle_reason, manual_reason, manual_since_ms, last_detail, updated_at_ms)
        VALUES ${billDates.map(() => "(?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}
-       ON DUPLICATE KEY UPDATE resettle_requested_at_ms = GREATEST(VALUES(resettle_requested_at_ms), COALESCE(resettle_requested_at_ms, 0) + 1),
-         resettle_reason = VALUES(resettle_reason), retry_reason = NULL, manual_reason = VALUES(manual_reason), manual_since_ms = VALUES(manual_since_ms), attempts = 0,
-         next_attempt_at_ms = NULL, first_failed_at_ms = NULL, last_detail = VALUES(last_detail), updated_at_ms = VALUES(updated_at_ms)`,
+       ON DUPLICATE KEY UPDATE ${Object.entries(changes).map(([column, expression]) => `${column} = ${preserve(column, expression)}`).join(", ")}`,
       billDates.flatMap((date) => [ruleId, date, now, reason, manualReason, manualReason == null ? null : now, detail, now]));
     return billDates.length;
   }

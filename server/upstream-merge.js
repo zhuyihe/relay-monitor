@@ -107,7 +107,7 @@ export async function applyUpstreamMerge(rt, { retainedId, mergedIds }, { now = 
     },
     within: async (conn) => { rows = await applyMergeRows(conn, effective, { mergeId, nowMs: now, oldRetainedAliases: oldAliases }); },
   });
-  invalidateMergeCounts(rt);
+  await refreshAfterMerge(rt);
   return { mergeId, retainedId, mergedIds: requested, ...rows };
 }
 
@@ -126,6 +126,15 @@ export function invalidateMergeCounts(rt) {
   state.gen += 1;
   state.at = 0;
   state.inflight = null;
+}
+
+async function refreshAfterMerge(rt) {
+  invalidateMergeCounts(rt);
+  rt._keyAgentIdentifyGeneration = (rt._keyAgentIdentifyGeneration || 0) + 1;
+  rt._keyAgentIdentifyCache = null;
+  rt._keyAgentIdentifyInflight = null;
+  rt._keyAgentSub2Catalogue = null;
+  await rt.channelOnboarding?.reloadLinks?.();
 }
 
 // 上游列表顶上的提示和成本估算那一行要的几个数：跟着这两页本来就有的读法带回去，不另起轮询。算一次要读绑定、关联各一条查询，缓存 1 分钟；
@@ -179,6 +188,6 @@ export async function undoUpstreamMerge(rt, { mergeId }, { now = Date.now() } = 
     costAliasesOf: (current) => aliasesAfterUndo(current, detail) || [],
     within: (conn) => undoMergeRows(conn, merge, { nowMs: now, stations: false }),
   });
-  invalidateMergeCounts(rt);
+  await refreshAfterMerge(rt);
   return { mergeId, retainedId: merge.retainedId, mergedIds: merge.mergedIds };
 }

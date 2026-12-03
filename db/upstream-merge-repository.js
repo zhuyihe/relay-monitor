@@ -8,6 +8,8 @@ export const MERGE_LOG_KIND = Object.freeze({
   STATION_RETAINED: "station_retained",
   STATION_MERGED: "station_merged",
   RULE: "rule",
+  SEGMENT_KEY: "segment_key",
+  KEY_ISSUE: "key_issue",
   LINK_MOVED: "link_moved",
   LINK_DROPPED: "link_dropped",
 });
@@ -53,8 +55,16 @@ export async function applyMergeRows(conn, group, { mergeId, nowMs, oldRetainedA
     ...group.merged.map((station) => logRow(mergeId, nowMs, group, station.id, MERGE_LOG_KIND.STATION_MERGED, { id: station.id, name: station.name })),
   ];
 
-  const [rules] = await conn.query(
-    "SELECT id, upstream_station_id, token_id, enabled, active_token_key, canonical_key FROM reconciliation_rules WHERE upstream_station_id IN (?) ORDER BY id FOR UPDATE", [mergedIds]);
+  const [locked] = await conn.query(
+    "SELECT id, upstream_station_id, token_id, enabled, active_token_key, canonical_key, archived_at FROM reconciliation_rules WHERE upstream_station_id IN (?) ORDER BY id FOR UPDATE",
+    [[retainedId, ...mergedIds]]);
+  const occupied = new Set();
+  for (const rule of locked.filter((item) => item.enabled && !item.archived_at)) {
+    const tokenId = String(rule.token_id);
+    if (occupied.has(tokenId)) throw mergeError(CONFLICT, "有一把 Key 在留下的上游里已经有一条绑定在用");
+    occupied.add(tokenId);
+  }
+  const rules = locked.filter((rule) => mergedIds.includes(rule.upstream_station_id));
   if (JSON.stringify(rules.map((rule) => rule.id).sort()) !== JSON.stringify([...group.ruleIds].sort())) {
     throw mergeError(STALE, "合并之前绑定又变了，请重新看一遍清单");
   }
@@ -68,26 +78,38 @@ export async function applyMergeRows(conn, group, { mergeId, nowMs, oldRetainedA
       if (err?.code === "ER_DUP_ENTRY") throw mergeError(CONFLICT, "有一把 Key 在留下的上游里已经有一条绑定在用");
       throw err;
     }
-    // 分段记 Key：这条绑定每一段里指着被合掉的上游的 Key 行，不管 match_source 是什么（initial、K2b 写的 fingerprint / mask / revealed /
-    // agent……），upstream_station_id 都换成留下的那个，token_id 不变；active_token_key 是「上游:Key」那种的跟着换。
-    // 不再靠 refreshSegmentKeys 重算（它只改 initial 行，K2b 写的行会还指着被合掉的上游，取成本时成了「别的上游的 Key」）。
-    // 换了哪些行、换之前的值，记进日志，退回时逐字改回去
-    const [keyRows] = await conn.query(
-      `SELECT k.segment_id, k.token_id, k.active_token_key FROM reconciliation_segment_keys k JOIN reconciliation_rule_segments s ON s.id = k.segment_id
-       WHERE s.rule_id = ? AND k.upstream_station_id = ? FOR UPDATE`, [rule.id, rule.upstream_station_id]);
-    const movedKeys = keyRows.map((row) => ({ segmentId: row.segment_id, tokenId: Number(row.token_id), activeBefore: row.active_token_key ?? null,
-      activeAfter: row.active_token_key === `${rule.upstream_station_id}:${row.token_id}` ? `${retainedId}:${row.token_id}` : row.active_token_key ?? null }));
+    logs.push(logRow(mergeId, nowMs, group, rule.upstream_station_id, MERGE_LOG_KIND.RULE,
+      { id: rule.id, upstreamStationId: rule.upstream_station_id, activeTokenKey: rule.active_token_key, newActiveTokenKey: nextKey, segmentKeys: [] }));
+  }
+
+  // 一段的 Key 归属可能与它所在的规则不同，按 Key 自己的上游查。
+  const [keyRows] = await conn.query(
+    "SELECT segment_id, upstream_station_id, token_id, active_token_key FROM reconciliation_segment_keys WHERE upstream_station_id IN (?) ORDER BY segment_id, token_id FOR UPDATE", [mergedIds]);
+  for (const key of keyRows) {
+    const from = key.upstream_station_id;
+    const activeAfter = key.active_token_key === `${from}:${key.token_id}` ? `${retainedId}:${key.token_id}` : key.active_token_key;
     try {
-      for (const moved of movedKeys) {
-        await conn.query("UPDATE reconciliation_segment_keys SET upstream_station_id = ?, active_token_key = ? WHERE segment_id = ? AND token_id = ? AND upstream_station_id = ?",
-          [retainedId, moved.activeAfter, moved.segmentId, moved.tokenId, rule.upstream_station_id]);
-      }
+      await conn.query("UPDATE reconciliation_segment_keys SET upstream_station_id = ?, active_token_key = ? WHERE segment_id = ? AND token_id = ? AND upstream_station_id = ?",
+        [retainedId, activeAfter, key.segment_id, key.token_id, from]);
     } catch (err) {
-      if (err?.code === "ER_DUP_ENTRY") throw mergeError(CONFLICT, "有一把 Key 在留下的上游里已经有一条绑定在用");
+      if (err?.code === "ER_DUP_ENTRY") throw mergeError(CONFLICT, "合并后分段里有重复的 Key");
       throw err;
     }
-    logs.push(logRow(mergeId, nowMs, group, rule.upstream_station_id, MERGE_LOG_KIND.RULE,
-      { id: rule.id, upstreamStationId: rule.upstream_station_id, activeTokenKey: rule.active_token_key, newActiveTokenKey: nextKey, segmentKeys: movedKeys }));
+    logs.push(logRow(mergeId, nowMs, group, from, MERGE_LOG_KIND.SEGMENT_KEY,
+      { segmentId: key.segment_id, tokenId: Number(key.token_id), activeBefore: key.active_token_key, activeAfter }));
+  }
+
+  const [issueRows] = await conn.query(`SELECT id, key_issue_detail FROM reconciliation_rules
+    WHERE JSON_UNQUOTE(JSON_EXTRACT(key_issue_detail, '$.upstreamStationId')) IN (?)
+       OR JSON_CONTAINS_PATH(key_issue_detail, 'one', '$.moves') ORDER BY id FOR UPDATE`, [mergedIds]);
+  for (const row of issueRows) {
+    const before = typeof row.key_issue_detail === "string" ? JSON.parse(row.key_issue_detail) : row.key_issue_detail;
+    const after = { ...before };
+    if (mergedIds.includes(before.upstreamStationId)) after.upstreamStationId = retainedId;
+    if (before.moves) after.moves = before.moves.map(([channel, station, token]) => [channel, mergedIds.includes(station) ? retainedId : station, token]);
+    if (JSON.stringify(after) === JSON.stringify(before)) continue;
+    await conn.query("UPDATE reconciliation_rules SET key_issue_detail = ?, updated_at = updated_at WHERE id = ?", [JSON.stringify(after), row.id]);
+    logs.push(logRow(mergeId, nowMs, group, null, MERGE_LOG_KIND.KEY_ISSUE, { id: row.id, before, after }));
   }
 
   const [links] = await conn.query(
@@ -209,6 +231,15 @@ export async function undoMergeRows(conn, merge, { nowMs, stations = true }) {
         // 老日志（这个改动以前的合并）没记 Key 行：那时只有 initial 行，跟着 rules 重新对一遍
         await refreshSegmentKeys(conn, row.detail.id);
       }
+    } else if (row.kind === MERGE_LOG_KIND.SEGMENT_KEY) {
+      const { segmentId, tokenId, activeBefore, activeAfter } = row.detail;
+      await conn.query(`UPDATE reconciliation_segment_keys SET upstream_station_id = ?, active_token_key = IF(active_token_key <=> ?, ?, active_token_key)
+        WHERE segment_id = ? AND token_id = ? AND upstream_station_id = ?`,
+        [row.mergedId, activeAfter, activeBefore, segmentId, tokenId, merge.retainedId]);
+    } else if (row.kind === MERGE_LOG_KIND.KEY_ISSUE) {
+      const { id, before, after } = row.detail;
+      await conn.query("UPDATE reconciliation_rules SET key_issue_detail = ?, updated_at = updated_at WHERE id = ? AND key_issue_detail = CAST(? AS JSON)",
+        [JSON.stringify(before), id, JSON.stringify(after)]);
     } else if (row.kind === MERGE_LOG_KIND.LINK_MOVED) {
       await conn.query("UPDATE channel_monitor_links SET station_id = ? WHERE own_station_id = ? AND channel_id = ? AND station_id = ?",
         [row.detail.from, row.detail.ownStationId, row.detail.channelId, merge.retainedId]);

@@ -1766,6 +1766,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
   return { list, listAccounts, sync, probe, connect, inspectSource, getRuleSource: inspectSource, getSourceCatalogue, withSourceLock,
     getPreviewGuard, assertPreviewGuard, probeBatch, connectBatch, recoverBatch, probeRuleEdit,
     probeAccountAuthorization, updateAccountAuthorization, recoverAccountAuthorization, confirmResourceIdentity, getMonitorLinks,
+    async reloadLinks() { return withSourceLock(null, async () => { links = await repository.listLinks(); }); },
     async load() { [catalogue, links] = await Promise.all([repository.getCatalogue(), repository.listLinks()]); return this; } };
 }
 

@@ -1,5 +1,5 @@
 // 对账深模块：把窗口、上游取数、本站收费、快照和告警收敛在一个 Interface 后。
-import { ACCOUNTING_POLICY, currentAccountingRules, relatedAccountingRules, accountingBasis, matchesAccountingBasis, calculationFromAmounts, CALCULATION_BLOCKERS } from "../lib/reconciliation-accounting.js";
+import { ACCOUNTING_POLICY, currentAccountingRules, relatedAccountingRules, accountingBasis, matchesAccountingBasis, calculationFromAmounts, CALCULATION_BLOCKERS, rotationBlocksWindow } from "../lib/reconciliation-accounting.js";
 import { OWN_LOG_SLOT_MS } from "../lib/own-log-bucket.js";
 import { OWN_LOAD } from "../lib/own-load.js";
 import { createAutoVerifier } from "./upstream-auto-verify.js";
@@ -38,7 +38,7 @@ import {
 import { OWN_STATION_UNSET, UPSTREAM_GONE } from "../lib/format.js";
 import { CONSUME_LOG_LOOKBACK_MS, applyConsumeLogReading, consumeLogOffOverlap, consumeLogStillOff } from "../lib/consume-log.js";
 import { errorText, ownStationErrorCode } from "../lib/error-copy.js";
-import { ReconciliationRepository, copySegment, reconciliationOwnerRuleState, reconciliationOwnerScope, normalizeConfirmedHistoryOptions, regroupRotationBoundary } from "./reconciliation-repository.js";
+import { ReconciliationRepository, copySegment, reconciliationOwnerRuleState, reconciliationOwnerScope, normalizeConfirmedHistoryOptions } from "./reconciliation-repository.js";
 import { workflowAction } from "../lib/workflow-actions.js";
 import { markOptionUnreadableSeen, notifyOptionUnreadable, notifyReconciliationHealth, optionAlertKey } from "./reconciliation-notify.js";
 import { ERROR_SPEC, OwnLogStore } from "./own-log-store.js";
@@ -1014,6 +1014,14 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   }
 
   // 读取服务观察到的是当前配置。真正的切换时间由操作者确认，轮询不能代填。
+  function rotationMovesOf(rules, identified) {
+    return rules.flatMap((rule) => rule.channels.flatMap(({ channelId }) => {
+      const ref = channelKeyRef(identified.channels.find((item) => Number(item.channelId) === Number(channelId)));
+      return !ref || ref.stationId !== rule.upstreamStationId || Number(ref.tokenId) !== Number(rule.tokenId)
+        ? [[Number(channelId), ref?.stationId ?? null, ref ? Number(ref.tokenId) : null]] : [];
+    })).sort((a, b) => a[0] - b[0]);
+  }
+
   async function keyAgentRoundFor(rules, resources) {
     const enabled = rules.filter((rule) => rule.enabled);
     const keyIssues = new Map(enabled.filter((rule) => rule.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED").map((rule) => [rule.id, rule.keyIssue]));
@@ -1066,10 +1074,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           const plan = planChannelKeyBindings(stationRules, identified, channelIds, optouts);
           const pendingMembers = plan.affected.filter((member) => member.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED");
           if (plan.changed || pendingMembers.length) {
-            const moves = plan.affected.flatMap((member) => member.channels.flatMap(({ channelId }) => {
-              const ref = channelKeyRef(identified.channels.find((item) => Number(item.channelId) === Number(channelId)));
-              return ref && (ref.stationId !== member.upstreamStationId || Number(ref.tokenId) !== Number(member.tokenId)) ? [{ channelId, ref }] : [];
-            }));
+            const observedMoves = rotationMovesOf(plan.affected, identified);
+            const moves = observedMoves.filter(([, stationId]) => stationId != null)
+              .map(([channelId, stationId, tokenId]) => ({ channelId, ref: { stationId, tokenId } }));
             if (moves.length) {
               if (moves.some(({ ref }) => !billingStation(upstreamStation(ref.stationId)))) {
                 throw codedError("SOURCE_BINDING_UNCONFIRMED", issueText("SOURCE_BINDING_UNCONFIRMED"));
@@ -1079,11 +1086,15 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
                 const previous = openIssue(member);
                 const lastConfirmedAtMs = previous?.code === "KEY_ROTATION_TIME_REQUIRED" ? previous.lastConfirmedAtMs
                   : stationLastSuccessAtMs ?? member.keyVerification?.verifiedAtMs;
-                const sameTarget = previous?.code === "KEY_ROTATION_TIME_REQUIRED" && previous.upstreamStationId === ref.stationId && previous.tokenId === Number(ref.tokenId);
+                const sameTarget = previous?.code === "KEY_ROTATION_TIME_REQUIRED" && (previous.moves
+                  ? JSON.stringify(previous.moves) === JSON.stringify(observedMoves)
+                  : observedMoves.length === 1 && previous.channelId === channelId && previous.upstreamStationId === ref.stationId && previous.tokenId === Number(ref.tokenId));
                 keyIssues.set(member.id, { code: "KEY_ROTATION_TIME_REQUIRED", channelId, upstreamStationId: ref.stationId, tokenId: Number(ref.tokenId),
                   sinceMs: lastConfirmedAtMs ?? previous?.sinceMs ?? reconciliationAccountingStart(member) ?? observedAt,
                   ...(lastConfirmedAtMs == null ? {} : { lastConfirmedAtMs }),
-                  ...(previous?.multipleChanges || (previous?.code === "KEY_ROTATION_TIME_REQUIRED" && !sameTarget) ? { multipleChanges: true } : {}),
+                  moves: observedMoves,
+                  ...(previous?.multipleChanges || observedMoves.some(([, id]) => id == null)
+                    || (previous?.code === "KEY_ROTATION_TIME_REQUIRED" && !sameTarget) ? { multipleChanges: true } : {}),
                   observedByMs: sameTarget ? previous.observedByMs ?? observedAt : observedAt });
               }
               pending = true;
@@ -1092,8 +1103,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
               for (const member of pendingMembers) {
                 const previous = member.keyIssue;
                 const current = channelKeyRef(identified.channels.find((item) => Number(item.channelId) === Number(previous.channelId)));
-                if (current && (current.stationId !== previous.upstreamStationId || Number(current.tokenId) !== previous.tokenId)) {
-                  keyIssues.set(member.id, { ...previous, multipleChanges: true, tokenId: Number(current.tokenId), upstreamStationId: current.stationId, observedByMs: observedAt });
+                if (current ? current.stationId !== previous.upstreamStationId || Number(current.tokenId) !== previous.tokenId : member.channels.length > 1) {
+                  keyIssues.set(member.id, { ...previous, multipleChanges: true, tokenId: current ? Number(current.tokenId) : previous.tokenId, upstreamStationId: current?.stationId ?? previous.upstreamStationId, observedByMs: observedAt });
                 }
               }
               pending = true;
@@ -1115,7 +1126,12 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           const denied = channelIds.find((id) => revealUpstreamByChannel.has(id));
           const unmatched = channelIds.find((id) => unmatchedChannelIds.has(id));
           const code = denied != null ? "KEY_INVALID_OR_DENIED" : unmatched != null ? "CHANNEL_KEY_UNMATCHED" : "SOURCE_BINDING_UNCONFIRMED";
-          keyIssues.set(rule.id, openIssue(rule)?.code === "KEY_ROTATION_TIME_REQUIRED" ? openIssue(rule) : issueFor(rule, code, { channelId: denied ?? unmatched ?? channelIds[0] }));
+          const previous = openIssue(rule);
+          const incomplete = (channelIds.length > 1 || previous?.moves?.length > 1)
+            && channelIds.some((id) => !channelKeyRef(identified.channels.find((item) => Number(item.channelId) === id)));
+          keyIssues.set(rule.id, previous?.code === "KEY_ROTATION_TIME_REQUIRED"
+            ? { ...previous, ...(incomplete ? { multipleChanges: true } : {}) }
+            : issueFor(rule, code, { channelId: denied ?? unmatched ?? channelIds[0] }));
           pending = true;
         }
       }
@@ -1125,7 +1141,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     // 事项（持久化）：这一轮判断出来的写进去，解开了就清掉
     await Promise.all(enabled.filter((rule) => byOwnStation.has(rule.ownStationId)).map(async (rule) => {
       const issue = keyIssues.get(rule.id) ?? null, previous = openIssue(rule);
-      if (["code", "sinceMs", "observedByMs", "lastConfirmedAtMs", "channelId", "upstreamStationId", "tokenId", "multipleChanges"].some((field) => (issue?.[field] ?? null) !== (previous?.[field] ?? null))) {
+      if (["code", "sinceMs", "observedByMs", "lastConfirmedAtMs", "channelId", "upstreamStationId", "tokenId", "multipleChanges"].some((field) => (issue?.[field] ?? null) !== (previous?.[field] ?? null))
+        || JSON.stringify(issue?.moves) !== JSON.stringify(previous?.moves)) {
         await repository.markKeyIssue(rule.id, issue);
         clearBillingResults(rule.id);
       }
@@ -1136,76 +1153,142 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 今天「有收入、Key 一点用量都没有」要连着多久才提醒换 Key（防上游账单晚到误报）
   const KEY_IDLE_TODAY_MS = 60 * 60 * 1000;
 
-  async function recalculateBinding(ruleId, before = null) {
-    clearBillingResults(ruleId);
-    const all = await repository.listRules({ includeArchived: true });
-    const rule = all.find((item) => item.id === ruleId);
+  async function queueBindingRecalculation(tx, ruleIds, before, invalidated) {
+    for (const id of ruleIds) invalidated.add(id);
+    const all = await tx.listRules({ includeArchived: true });
+    const rule = all.find((item) => item.id === ruleIds[0]);
     if (!rule) return 0;
-    const related = relatedAccountingRules(all, [rule, ...(before && before.ownSource?.namespaceKey === rule.ownSource?.namespaceKey ? [before] : [])]);
+    const related = relatedAccountingRules(all, [...all.filter((item) => ruleIds.includes(item.id)),
+      ...before.filter((item) => item.ownSource?.namespaceKey === rule.ownSource?.namespaceKey)]);
     const earliest = Math.min(...related.map((item) => reconciliationAccountingStart(item) ?? Date.now()));
     const now = Date.now(), firstMs = Math.max(earliest, shiftedDayStartInTz(now, -31, rule.timezone));
     let queuedDays = 0;
     const relatedIds = new Set(related.filter((item) => item.rotationEndMs == null).map((item) => item.id));
+    const previous = rule.archivedAt && before.length
+      ? new Map(currentAccountingRules(all.map((item) => item.id === before[0].id ? before[0] : item)).map((item) => [item.id, item]))
+      : null;
     for (const target of currentAccountingRules(all).filter((item) => relatedIds.has(item.id) && isScopedBillingPolicy(item.billingPolicy))) {
-      clearBillingResults(target.id);
+      invalidated.add(target.id);
+      if (previous?.has(target.id) && accountingBasis(previous.get(target.id)) === accountingBasis(target)) continue;
       const today = dayKeyInTz(now, target.timezone), first = dayKeyInTz(Math.max(firstMs, target.rotationStartMs ?? firstMs), target.timezone);
       const saved = all.find((item) => item.id === target.id);
       if (!target.archivedAt && target.rotationStartMs == null && firstMs < (reconciliationAccountingStart(saved) ?? Infinity)) {
-        await repository.extendHistory(target.id, dayStartInTz(first, target.timezone));
+        await tx.extendHistory(target.id, dayStartInTz(first, target.timezone));
       }
       const days = [];
       for (let day = first; day < today; day = shiftDayLabel(day, 1)) {
         const lastMs = target.rotationEndMs != null ? target.rotationEndMs - 1 : target.archivedAtMs;
+        if (target.archivedAt && rotationBlocksWindow(target, day)) break;
         if (lastMs == null || day <= dayKeyInTz(lastMs, target.timezone)) days.push(day);
       }
-      if (days.length) queuedDays += await repository.requestResettle(target.id, days, { reason: "current_binding", now });
+      if (days.length) queuedDays += await tx.requestResettle(target.id, days, { reason: "current_binding", now });
     }
-    rt._reconciliationPollKick?.();
     return queuedDays;
   }
 
-  function stoppedRotationRules(allRules, ownId, namespace, channelIds) {
+  async function writeAccountedBinding(write, before = null) {
+    const invalidated = new Set();
+    const result = await repository.bindingTransaction(async (tx) => {
+      const saved = await write(tx);
+      const queuedDays = saved ? await queueBindingRecalculation(tx, [saved.id], before ? [before] : [], invalidated) : 0;
+      return { saved, queuedDays };
+    });
+    for (const id of invalidated) clearBillingResults(id);
+    if (result.saved) rt._reconciliationPollKick?.();
+    return result;
+  }
+
+  function stoppedRotationRules(allRules, ownId, namespace, channelIds, forceHandoff = false) {
+    if (!namespace) return [];
     const inactiveIds = new Set(channelIds);
     for (const rule of allRules) {
       if (rule.ownStationId === ownId && rule.enabled && !rule.archivedAt) {
         for (const channel of rule.channels) inactiveIds.delete(Number(channel.channelId));
       }
     }
-    return allRules.filter((rule) => rule.ownStationId === ownId && rule.ownSource?.namespaceKey === namespace
-      && rule.archivedAt && rule.rotationStartMs != null && rule.rotationEndMs == null
-      && rule.channels.some((channel) => inactiveIds.has(Number(channel.channelId))));
+    return currentAccountingRules(allRules).filter((rule) => rule.ownStationId === ownId && rule.ownSource?.namespaceKey === namespace
+      && rule.archivedAt && rule.rotationEndMs == null
+      && (forceHandoff || rule.rotationStartMs != null || rotationBlocksWindow(rule, { endMs: Infinity })
+        || dayKeyInTz(rule.archivedAtMs, rule.timezone) < dayKeyInTz(Date.now(), rule.timezone))
+      && rule.accountingScope.channels.some((channel) => inactiveIds.has(Number(channel.channelId))));
   }
 
-  async function writeBindingGroups(affected, groups, { stopped, rotationAtMs = null, effectiveAtMs, historyFromMs, clearOptouts, guard }) {
+  function reusedKeyBoundary(all, group) {
+    if (!group.canonicalKey) return null;
+    const peers = all.filter((rule) => rule.canonicalKey === group.canonicalKey);
+    if (peers.some((rule) => rule.enabled && !rule.archivedAt)) return null;
+    return peers.some((rule) => rule.rotationEndMs != null || rule.archivedAt && group.channels.some(({ channelId }) =>
+      !rule.channels.some((channel) => channel.channelId === channelId))) ? Date.now() : null;
+  }
+
+  async function writeBindingGroups(affected, groups, {
+    stopped, rotationAtMs = null, effectiveAtMs, historyFromMs, clearOptouts, guard, verifyRules, archiveSuccessorsAt = null,
+  }) {
     if (stopped.length) {
+      if (archiveSuccessorsAt == null && stopped.some((rule) => rotationBlocksWindow(rule, { endMs: Infinity }))) {
+        throw codedError("KEY_ROTATION_TIME_INVALID", "请先确认停算前的换 Key 时间");
+      }
       const now = Date.now();
       rotationAtMs ??= effectiveAtMs ?? now;
-      if (!Number.isSafeInteger(rotationAtMs) || rotationAtMs > now || stopped.some((rule) => rotationAtMs < rule.archivedAtMs)) {
+      if (!Number.isSafeInteger(rotationAtMs) || rotationAtMs > now || (archiveSuccessorsAt == null && stopped.some((rule) => rotationAtMs < rule.archivedAtMs))) {
         throw codedError("KEY_ROTATION_TIME_INVALID", "重新绑定的时间不能早于停算时间或晚于现在");
       }
     }
+    const all = await repository.listRules({ includeArchived: true });
+    if (rotationAtMs != null && archiveSuccessorsAt == null) {
+      const ids = new Set(stopped.map((rule) => rule.id));
+      const reused = currentAccountingRules(all).filter((rule) => !ids.has(rule.id) && rule.archivedAt && rule.rotationEndMs == null
+        && rule.archivedAtMs <= rotationAtMs && rotationAtMs < shiftedDayStartInTz(rule.archivedAtMs, 1, rule.timezone)
+        && groups.some((group) => rule.canonicalKey === group.canonicalKey && rule.ownStationId === group.ownStationId
+          && rule.ownSource?.namespaceKey === group.ownSource?.namespaceKey)
+        && rule.accountingScope.costRuleId === rule.id);
+      if (reused.some((rule) => rotationBlocksWindow(rule, { endMs: Infinity }))) {
+        throw codedError("KEY_ROTATION_TIME_INVALID", "请先确认停算前的换 Key 时间");
+      }
+      stopped = [...stopped, ...reused];
+    }
     const stoppedPredecessors = stopped.map((rule) => ({ id: rule.id, endMs: Math.min(rotationAtMs, shiftedDayStartInTz(rule.archivedAtMs, 1, rule.timezone)) }));
-    const boundary = regroupRotationBoundary(affected, rotationAtMs);
     let queuedDays = 0;
-    const saved = await repository.regroupRules(affected, groups, { historyFromMs, rotationAtMs, stoppedPredecessors, clearOptouts, guard,
+    const invalidated = new Set([...affected, ...stopped].map((rule) => rule.id));
+    groups = groups.map((group) => {
+      const prior = all.filter((rule) => rule.canonicalKey === group.canonicalKey && rule.keyNameHistory?.[group.canonicalKey])
+        .map((rule) => rule.keyNameHistory[group.canonicalKey]).sort((a, b) => b.observedAt - a.observedAt)[0];
+      return prior ? { ...group, keyNameHistory: { [group.canonicalKey]: prior } } : group;
+    });
+    const saved = await repository.regroupRules(affected, groups, { historyFromMs, rotationAtMs, stoppedPredecessors, clearOptouts, guard, verifyRules, archiveSuccessorsAt,
+      enqueue: async (tx, next) => {
+        queuedDays += await queueBindingRecalculation(tx, next.map((rule) => rule.id), affected, invalidated);
+      },
       enqueueRotation: async (tx, { boundary: cut, previous, saved: next, stoppedPredecessors = [] }) => {
         const now = Date.now();
         const ends = new Map([...previous.map((rule) => [rule.id, cut]), ...stoppedPredecessors.map(({ id, endMs }) => [id, endMs])]);
-        for (const target of [...previous, ...stopped, ...next]) {
+        const changed = [...previous, ...stopped, ...next];
+        const current = currentAccountingRules(await tx.listRules({ includeArchived: true }));
+        const sub2Keys = new Set(changed.filter((rule) => rule.provider === "sub2api").map((rule) => rule.canonicalKey));
+        const peers = current.filter((rule) => sub2Keys.has(rule.canonicalKey) && !changed.some((item) => item.id === rule.id));
+        for (const target of [...changed, ...peers]) {
+          invalidated.add(target.id);
           const end = ends.get(target.id);
           const day = dayKeyInTz(end ?? cut, target.timezone), today = dayKeyInTz(now, target.timezone);
           const days = [];
           if (end != null) {
             if (day < today && end > dayStartInTz(day, target.timezone) && end > (target.rotationStartMs ?? -Infinity)) days.push(day);
           } else {
-            for (let date = day; date < today; date = shiftDayLabel(date, 1)) days.push(date);
+            const last = archiveSuccessorsAt == null || !next.some((rule) => rule.id === target.id) ? today
+              : shiftDayLabel(dayKeyInTz(archiveSuccessorsAt, target.timezone), 1);
+            for (let date = day; date < today && date < last; date = shiftDayLabel(date, 1)) days.push(date);
           }
-          if (days.length) queuedDays += await tx.requestResettle(target.id, days, { reason: "key_rotation", now });
+          const effective = days.filter((date) => {
+            const startMs = dayStartInTz(date, target.timezone);
+            const rule = current.find((item) => item.id === target.id);
+            return rule && accountingWindow(rule, { startMs, endMs: shiftedDayStartInTz(startMs, 1, target.timezone), timezone: target.timezone });
+          });
+          if (effective.length) queuedDays += await tx.requestResettle(target.id, effective, { reason: "key_rotation", now });
         }
       } });
-    for (const rule of [...affected, ...stopped, ...saved]) clearBillingResults(rule.id);
-    if (boundary != null) rt._reconciliationPollKick?.();
-    else queuedDays = await recalculateBinding(saved[0].id, affected[0] || null);
+    for (const id of invalidated) clearBillingResults(id);
+    for (const rule of saved) clearBillingResults(rule.id);
+    rt._reconciliationPollKick?.();
     return { saved, queuedDays };
   }
 
@@ -1213,14 +1296,33 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     return serializeWrite(async () => {
       const own = upstreamStation(ownStationId);
       if (!own?.isOwn || own.type !== "newapi") throw codedError("OWN_STATION_UNSET", OWN_STATION_UNSET);
+      const versions = new Map([[own.id, stationBusinessVersion(own)]]);
+      const guard = () => {
+        if ([...versions].some(([id, version]) => stationBusinessVersion(upstreamStation(id)) !== version)) throw staleScope();
+      };
+      const withLocks = (write) => withSourceLock(null, () => rt.store.withStationLocks
+        ? rt.store.withStationLocks([...versions.keys()], write) : write());
       identified ||= await identifyKeyBindings(rt, own, { fresh: true, requiredChannelIds: [Number(channelId)] });
       if (!identified.ok || identified.stale || !identified.channels) throw codedError("SOURCE_BINDING_UNCONFIRMED", "渠道当前使用的 Key 还没读到，请稍后再试");
       const ref = channelKeyRef(identified.channels.find((channel) => Number(channel.channelId) === Number(channelId)));
       if (!ref || (upstreamStationId && ref.stationId !== upstreamStationId) || (tokenId != null && Number(ref.tokenId) !== Number(tokenId))) {
         throw codedError("SOURCE_BINDING_UNCONFIRMED", "所选 Key 与渠道当前使用的不一致，请重新读取后选择");
       }
-      const rules = (await repository.listRules()).filter((rule) => rule.enabled && !rule.archivedAt && rule.ownStationId === own.id);
-      const bound = rules.find((rule) => rule.channels.some((item) => Number(item.channelId) === Number(channelId)));
+      const known = await repository.listRules({ includeArchived: true });
+      const ownRules = known.filter((rule) => rule.ownStationId === own.id);
+      const rules = ownRules.filter((rule) => rule.enabled && !rule.archivedAt);
+      const hasChannel = (rule) => rule.channels.some((item) => Number(item.channelId) === Number(channelId));
+      const active = rules.find(hasChannel);
+      const stoppedIssue = !active && changeMode === "rotate" ? ownRules.find((rule) => rule.id === expectedRuleId
+        && rule.archivedAt && rule.rotationEndMs == null && rotationBlocksWindow(rule, { endMs: Infinity }) && hasChannel(rule)) : null;
+      const bound = active || stoppedIssue;
+      const basis = (items) => JSON.stringify(items.map((rule) => [rule.id, reconciliationScopeFingerprint(rule, []),
+        rule.rotationStartMs, rule.rotationEndMs, rule.archivedAtMs, rule.enabled, rule.keyIssue])
+        .sort((a, b) => a[0].localeCompare(b[0])));
+      const verifyRules = async (tx) => {
+        const current = await tx.listRules({ includeArchived: true, lockOwnStationId: own.id });
+        if (basis(current.filter((rule) => rule.ownStationId === own.id)) !== basis(ownRules)) throw staleScope();
+      };
       if (changeMode != null && !["rotate", "correct"].includes(changeMode)) throw codedError("INVALID_REQUEST", "请选择换 Key 的处理方式");
       if (expectedRuleId != null && expectedRuleId !== bound?.id && changeMode === "rotate" && effectiveAtMs != null
         && bound?.rotationStartMs === effectiveAtMs && bound.upstreamStationId === ref.stationId && Number(bound.tokenId) === Number(ref.tokenId)) {
@@ -1234,11 +1336,18 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       }
       const rotates = !!bound && !automatic && changeMode !== "correct";
       const optouts = automatic ? new Set((await repository.listChannelOptouts(own.id)).map((row) => Number(row.channelId))) : new Set();
-      const plan = planChannelKeyBindings(rules, identified, [Number(channelId)], optouts);
+      const plan = planChannelKeyBindings(stoppedIssue ? [...rules, { ...stoppedIssue, archivedAt: null, enabled: true }] : rules, identified, [Number(channelId)], optouts);
+      if (stoppedIssue && (!plan.changed || plan.affected.some((member) => member.id !== stoppedIssue.id))) {
+        throw codedError("KEY_ROTATION_TIME_INVALID", "停算前的换 Key 无法与其他绑定一起确认");
+      }
+      for (const id of new Set([...plan.affected.map((rule) => rule.upstreamStationId), ...plan.groups.map((group) => group.ref.stationId)])) {
+        versions.set(id, stationBusinessVersion(upstreamStation(id)));
+      }
       const pendingRotations = plan.affected.map((rule) => rule.keyIssue).filter((issue) => issue?.code === "KEY_ROTATION_TIME_REQUIRED");
       if (rotates && pendingRotations.some((issue) => {
         const actual = channelKeyRef(identified.channels.find((channel) => Number(channel.channelId) === Number(issue.channelId)));
-        return issue.multipleChanges || !actual || actual.stationId !== issue.upstreamStationId || Number(actual.tokenId) !== issue.tokenId;
+        return issue.multipleChanges || (issue.moves && JSON.stringify(issue.moves) !== JSON.stringify(rotationMovesOf(plan.affected, identified)))
+          || !actual || actual.stationId !== issue.upstreamStationId || Number(actual.tokenId) !== issue.tokenId;
       })) {
         throw codedError("KEY_ROTATION_TIME_INVALID", "待确认期间观测到多次变化，无法用一个时间还原这些账单");
       }
@@ -1252,12 +1361,19 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const upstream = upstreamStation(ref.stationId), metadata = await metadataFor(upstream, { force: !automatic, timezone: current.timezone });
         if (current.canonicalKey && canonicalBillingKey(upstream, metadata, ref.tokenId) === current.canonicalKey && current.ownSource?.namespaceKey === source.namespaceKey) {
           bindingToken(metadata, ref.tokenId);
-          if (!automatic) await repository.removeChannelOptouts(own.id, plan.groups.flatMap((group) => group.channelIds));
-          if (changeMode === "correct" && current.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED") {
-            await repository.markKeyIssue(current.id, null);
-            return { changed: true, ruleId: current.id, queuedDays: await recalculateBinding(current.id) };
-          }
-          return { changed: false, ruleId: current.id, queuedDays: 0 };
+          const correcting = changeMode === "correct" && current.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED";
+          if (automatic) return { changed: false, ruleId: current.id, queuedDays: 0 };
+          return withLocks(async () => {
+            const { queuedDays } = await writeAccountedBinding(async (tx) => {
+              await verifyRules(tx);
+              guard();
+              await tx.removeChannelOptouts(own.id, plan.groups.flatMap((group) => group.channelIds));
+              if (!correcting) return null;
+              await tx.markKeyIssue(current.id, null);
+              return tx.getRule(current.id);
+            });
+            return { changed: correcting, ruleId: current.id, queuedDays };
+          });
         }
       }
       let rotationAtMs = null;
@@ -1265,7 +1381,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const now = Date.now();
         rotationAtMs = effectiveAtMs ?? (pendingRotations.length ? null : now);
         const first = Math.max(...plan.affected.map((member) => member.rotationStartMs ?? reconciliationAccountingStart(member) ?? 0));
-        if (!Number.isSafeInteger(rotationAtMs) || rotationAtMs < first || rotationAtMs > now ||
+        if (!Number.isSafeInteger(rotationAtMs) || rotationAtMs < first || rotationAtMs > (stoppedIssue?.archivedAtMs ?? now) ||
           pendingRotations.some((issue) => rotationAtMs < (issue.lastConfirmedAtMs ?? -Infinity) || rotationAtMs > (issue.observedByMs ?? Infinity))) {
           throw codedError("KEY_ROTATION_TIME_INVALID", "请确认实际换 Key 的时间，时间须在原绑定有效期和已观察到的范围内");
         }
@@ -1292,13 +1408,19 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           })),
           channels: group.channelIds.map((id) => ({ channelId: id, name: String(byId.get(id)?.name || `渠道 #${id}`) })) });
       }
-      const allRules = await repository.listRules({ includeArchived: true });
+      const allRules = known;
       const selectedIds = new Set(plan.groups.flatMap((group) => group.channelIds));
-      const stopped = stoppedRotationRules(allRules, own.id, source.namespaceKey, selectedIds);
+      if (rotationAtMs == null) {
+        rotationAtMs = groups.map((group) => reusedKeyBoundary(allRules, group)).find((at) => at != null) ?? null;
+      }
+      const stopped = stoppedIssue ? [stoppedIssue] : stoppedRotationRules(allRules, own.id, source.namespaceKey, selectedIds, rotationAtMs != null);
       const related = relatedAccountingRules(allRules, allRules.filter((rule) => rule.ownStationId === own.id && rule.ownSource?.namespaceKey === source.namespaceKey
-        && rule.channels.some((channel) => selectedIds.has(channel.channelId))));
+        && rule.rotationEndMs == null && rule.channels.some((channel) => selectedIds.has(channel.channelId))));
       const historyFromMs = related.length ? Math.min(...related.map((rule) => reconciliationAccountingStart(rule) ?? Date.now())) : dayStartInTz(dayKeyInTz(Date.now(), businessTimeZone()), businessTimeZone());
-      const { saved, queuedDays } = await writeBindingGroups(plan.affected, groups, { stopped, rotationAtMs, effectiveAtMs, historyFromMs, clearOptouts: !automatic });
+      const { saved, queuedDays } = await withLocks(() => writeBindingGroups(stoppedIssue ? [] : plan.affected, groups, {
+        stopped, rotationAtMs, effectiveAtMs, historyFromMs, clearOptouts: !automatic && !stoppedIssue,
+        archiveSuccessorsAt: stoppedIssue?.archivedAtMs, guard, verifyRules,
+      }));
       return { changed: true, ruleId: saved.find((rule) => rule.channels.some((channel) => Number(channel.channelId) === Number(channelId))).id,
         ruleIds: saved.map((rule) => rule.id), queuedDays };
     });
@@ -1475,7 +1597,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       duplicateSales.set(id, [...new Set([...(duplicateSales.get(id) || []), ...ids])].sort());
     }
     return { startedAt: Date.now(), rules: Object.freeze(participants.map((rule) => Object.freeze({ ...rule }))), resources, duplicateSales, billingSource: Object.freeze(billingSource),
-      keyIssues, keyAgentDown, keyAgentObserved: observe, ledgerRuleIds: knownRules.map((rule) => rule.id), purchaseEvidenceByWindow: new Map(), accountingRules: new Map(accountingRules.map((rule) => [rule.id, rule])),
+      keyIssues, keyAgentDown, keyAgentObserved: observe, cacheOnly, ledgerRuleIds: knownRules.map((rule) => rule.id), purchaseEvidenceByWindow: new Map(), accountingRules: new Map(accountingRules.map((rule) => [rule.id, rule])),
       // 这一轮（或这一次查询）里共用的：自营站点的 /api/status；哪些自营站点从什么时候起没有新的消费（只有轮询会填）
       ownStatus: new Map(), ownQuietFrom: new Map(), ownChannels: new Map(), keyBills: new Map() };
   }
@@ -2121,10 +2243,10 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   }
 
   // 只读查询不核验、不改写账单能力；观测（轮询、刷新）才会核验并保存。
-  async function upstreamWindowFor(upstream, metadata, token, window, { readOnly, statTimeoutMs, rule = null, freshAfterMs = 0, registry = null }) {
+  async function upstreamWindowFor(upstream, metadata, token, window, { readOnly, cacheOnly = false, statTimeoutMs, rule = null, freshAfterMs = 0, registry = null }) {
     const readWindow = metadata?.platform === "newapi" && rule ? rotationReadWindow(rule, window) : window;
     if (readWindow !== window) {
-      const result = await upstreamWindowFor(upstream, metadata, token, readWindow, { readOnly, statTimeoutMs, rule, freshAfterMs, registry });
+      const result = await upstreamWindowFor(upstream, metadata, token, readWindow, { readOnly, cacheOnly, statTimeoutMs, rule, freshAfterMs, registry });
       return { ...result, window };
     }
     const idBilling = upstream.type === "newapi" && needsKeyIdBilling(rule, token, canonicalBillingKey(upstream, metadata, token?.id));
@@ -2132,7 +2254,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (registry?.keyBills.has(key)) return registry.keyBills.get(key);
     const read = queryKeyReconciliationStat(withSub2SessionPersistence(upstream), {
       token, metadata, historicalToken: rule?.rotationEndMs != null, timezone: window.timezone, capabilityStore: billingCapabilityStore, readOnly, statTimeoutMs,
-      ...(idBilling ? { newApiStat: () => keyLog.read(upstream, { token, metadata, ...window, readOnly, statTimeoutMs, freshAfterMs }) } : {}),
+      ...(idBilling ? { newApiStat: () => keyLog.read(upstream, { token, metadata, ...window, readOnly: cacheOnly, statTimeoutMs, freshAfterMs }) } : {}),
       startMs: window.startMs,
       endMs: window.endMs,
       // 元数据已用同一 PAT 读到身份和 /api/status（与 Key 校验同一份观察），各分段直接复用，不再逐段探测。
@@ -2377,40 +2499,50 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       fields.sourceBinding = input?.sourceBinding ?? previewGuard?.basis?.channelRevisions ?? null;
       const sourceRule = valid.existingRule || fields;
       const capturedCredential = currentSourceCredential(sourceRule);
-      let resumed = false;
       const saved = await withObservationSourceLock(sourceRule, capturedCredential, async () => {
         if (sourceCredentialFingerprint(upstreamStation(valid.upstream.id), upstreamStation(valid.own.id)) !== valid.validationCredential) return STALE_SCOPE;
         if (valid.existingRule && credentialFingerprint(upstreamStation(valid.existingRule.upstreamStationId) || {}) !== verifiedRuleCredentials.get(valid.existingRule)) return STALE_SCOPE;
-        const stopped = stoppedRotationRules(await repository.listRules({ includeArchived: true }), valid.own.id, valid.ownSource.namespaceKey,
-          valid.channels.map((channel) => channel.channelId));
-        if (stopped.length) {
+        const all = await repository.listRules({ includeArchived: true });
+        const rotationAtMs = valid.existingRule ? null : reusedKeyBoundary(all, fields);
+        const stopped = stoppedRotationRules(all, valid.own.id, valid.ownSource.namespaceKey, valid.channels.map((channel) => channel.channelId), rotationAtMs != null);
+        if (stopped.length || rotationAtMs != null) {
           const current = valid.existingRule, policy = applyScopePolicy(current, fields, Date.now(), { append: !!current });
           const group = { ...fields, channels: policy.channels, sourceBinding: policy.sourceBinding,
             costCoverage: policy.costCoverage, coverageDeclaration: policy.coverageDeclaration };
           const guard = financialGuard(valid, previewGuard);
-          const result = await writeBindingGroups(current ? [current] : [], [group], { stopped, clearOptouts: false,
+          const result = await writeBindingGroups(current ? [current] : [], [group], { stopped, rotationAtMs, clearOptouts: false,
             guard: () => guard(current, current?.channels || [], policy) });
-          resumed = true;
           return result.saved[0];
         }
         if (valid.existingRule) {
           // 复用原授权资源和 Key 身份，不因为另一份同账号资源出现而新建成本规则。
-          const appended = await repository.appendChannels(valid.existingRule.id, valid.channels, {
+          const { saved } = await writeAccountedBinding((tx) => tx.appendChannels(valid.existingRule.id, valid.channels, {
             costCoverage: fields.costCoverage, sourceBinding: fields.sourceBinding, keyVerification: fields.keyVerification,
             provider: fields.provider, canonicalKey: fields.canonicalKey,
             ownSource: fields.ownSource, coverageDeclaration: fields.coverageDeclaration, timezone: fields.timezone,
-          }, { guard: financialGuard(valid, previewGuard) });
-          clearBillingResults(appended.id);
-          return appended;
+          }, { guard: financialGuard(valid, previewGuard) }), valid.existingRule);
+          return saved;
         }
-        const created = await repository.createRule(fields, { guard: financialGuard(valid, previewGuard) });
-        clearBillingResults(created.id);
-        return created;
+        const { saved } = await writeAccountedBinding((tx) => tx.createRule(fields, { guard: financialGuard(valid, previewGuard) }));
+        return saved;
       }, billingSource);
       if (saved === STALE_SCOPE) throw staleScope();
-      if (!resumed) await recalculateBinding(saved.id, valid.existingRule || null);
       return saved;
     });
+  }
+
+  async function writeEditedBinding(existing, fields, { append = false, guard }) {
+    const policy = applyScopePolicy(existing, fields, Date.now(), { append });
+    const stopped = policy.enabled === false || !policy.ownSource?.namespaceKey ? []
+      : stoppedRotationRules(await repository.listRules({ includeArchived: true }), existing.ownStationId,
+        policy.ownSource.namespaceKey, policy.channels.map((channel) => channel.channelId));
+    if (stopped.length) {
+      const { saved } = await writeBindingGroups([existing], [policy], { stopped, clearOptouts: true,
+        guard: () => guard(existing, existing.channels, policy) });
+      return saved[0];
+    }
+    const { saved } = await writeAccountedBinding((tx) => tx.updateRule(existing.id, fields, { append, guard }), existing);
+    return saved;
   }
 
   async function updateRule(id, input, { previewGuard = null } = {}) {
@@ -2470,12 +2602,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           }
           return existing;
         }
-        const saved = await repository.updateRule(id, fields, { guard: financialGuard(valid, previewGuard, "replace") });
-        clearBillingResults(id);
-        return saved;
+        return writeEditedBinding(existing, fields, { guard: financialGuard(valid, previewGuard, "replace") });
       }, billingSource);
       if (updated === STALE_SCOPE) throw staleScope();
-      await recalculateBinding(updated.id, existing);
       return updated;
     });
   }
@@ -2492,12 +2621,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         coverageDeclaration: confirmation.coverageDeclaration ?? existing.coverageDeclaration });
       fields.sourceBinding = confirmation.sourceBinding ?? previewGuard?.basis.channelRevisions ?? existing.sourceBinding;
       const saved = await withObservationSourceLock(existing, sourceCredential, async () => {
-        const appended = await repository.appendChannels(id, valid.channels, fields, { guard: financialGuard(valid, previewGuard) });
-        clearBillingResults(id);
-        return appended;
+        return writeEditedBinding(existing, { ...fields, channels: valid.channels }, { append: true, guard: financialGuard(valid, previewGuard) });
       }, billingSource);
       if (saved === STALE_SCOPE) throw staleScope();
-      await recalculateBinding(saved.id, existing);
       return saved;
     });
   }
@@ -2590,7 +2716,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (!observe && inflight.has(`${evaluateKey}:settle`)) return inflight.get(`${evaluateKey}:settle`);
 
     const inspectScope = async (rule, generation, billingSource, request) => {
-      const scope = ownerRegistry.accountingRules.get(rule.id)?.accountingScope;
+      const accountingRule = ownerRegistry.accountingRules.get(rule.id);
+      const scope = accountingRule?.accountingScope;
+      if (rule.rotationStartMs == null && accountingRule?.rotationStartMs != null) rule.rotationStartMs = accountingRule.rotationStartMs;
       Object.defineProperty(rule, "accountingScope", { value: scope, configurable: true });
       const financialRule = scope ? { ...rule, channels: scope.channels } : rule;
       if (scope) Object.defineProperty(financialRule, "accountingScope", { value: scope });
@@ -2846,7 +2974,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const evidenceMetadata = upstreamProblem ? null : metadata, evidenceToken = upstreamProblem ? null : token;
       if (identityIssue) {
         const upstreamEvidence = !probe && evidenceToken && (!rule.canonicalKey || rule.canonicalKey === actualKey)
-          ? await upstreamWindowFor(upstream, evidenceMetadata, evidenceToken, window, { readOnly: !observe || settle, statTimeoutMs, rule }).catch(() => null) : null;
+          ? await upstreamWindowFor(upstream, evidenceMetadata, evidenceToken, window, { readOnly: !observe || settle, cacheOnly: ownerRegistry.cacheOnly, statTimeoutMs, rule }).catch(() => null) : null;
         return unavailable(identityIssue, { metadata: evidenceMetadata, token: evidenceToken, upstream: upstreamEvidence }, false);
       }
       const canonicalKey = upstreamProblem ? rule.canonicalKey : canonicalBillingKey(upstream, metadata, token.id);
@@ -2867,8 +2995,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 轮到结的日子，和这件事无关，不能因为今天冲突了就连累昨天
       // 只读查询（页面 evaluate）不判断，用库里持久化的事项（rule.keyIssue）：页面和需处理清单看到的是同一件事，
       // 不会在观测之前显示「实时」而这几天其实不会固定；观测的轮次用这一轮重新判断的结果（解开了就是没有）
-      const keyIssue = ownerRegistry.keyIssues?.get(rule.id) ?? (ownerRegistry.keyAgentObserved === false ? rule.keyIssue : null);
-      if (keyIssue && window.endMs > keyIssue.sinceMs) {
+      const keyIssue = ownerRegistry.keyIssues?.get(rule.id) ?? (rule.archivedAt || ownerRegistry.keyAgentObserved === false ? rule.keyIssue : null);
+      if (keyIssue && (keyIssue.code === "KEY_ROTATION_TIME_REQUIRED"
+        ? rotationBlocksWindow({ keyIssue }, window) : window.endMs > keyIssue.sinceMs)) {
         return unavailable(health(keyIssue.code, issueText(keyIssue.code), { sinceMs: keyIssue.sinceMs, ...(keyIssue.channelId != null ? { channelId: keyIssue.channelId } : {}), ...(keyIssue.upstreamStationId != null ? { upstreamStationId: keyIssue.upstreamStationId } : {}) }), { metadata, token }, false);
       }
       // K2b 例外三（binding-flow.md §2）：读取服务读不到新结果时，从最后一次读到的时刻起，这个站点下各渠道的数先不算
@@ -2922,16 +3051,18 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const clipped = accountingWindow(rule, window);
       let costWindow = clipped, uncertainDayCost = false;
       const dayCostOwners = [];
-      if (clipped && platform === "sub2api" && hasRotation(rule)) {
+      if (clipped && platform === "sub2api" && rule.canonicalKey) {
         // 日期账单只能整日归给独占的 Key。相同 Key 当天另有归属时，不能把同一份实扣重复记给两个时段。
         const first = dayStartInTz(dayKeyInTz(clipped.startMs, rule.timezone), rule.timezone);
         const lastEnd = shiftedDayStartInTz(clipped.endMs - 1, 1, rule.timezone);
         const expandsStart = clipped.startMs === rule.rotationStartMs && first < clipped.startMs;
         const expandsEnd = clipped.endMs === rule.rotationEndMs && clipped.endMs < lastEnd;
-        if (expandsStart || expandsEnd) {
+        const keyRules = [...ownerRegistry.accountingRules.values()].filter((item) => item.canonicalKey === rule.canonicalKey);
+        const boundaries = new Set(keyRules.flatMap((item) => [item.rotationStartMs, item.rotationEndMs])
+          .filter((at) => at != null && at >= first && at < lastEnd && !isDayStartInTz(at, rule.timezone))
+          .map((at) => shiftedDayStartInTz(at, 0, rule.timezone)));
+        if (boundaries.size) {
           const whole = { ...clipped, startMs: expandsStart ? first : clipped.startMs, endMs: expandsEnd ? Math.min(lastEnd, window.endMs) : clipped.endMs };
-          const boundaries = new Set([...(expandsStart ? [first] : []), ...(expandsEnd ? [shiftedDayStartInTz(clipped.endMs - 1, 0, rule.timezone)] : [])]);
-          const keyRules = [...ownerRegistry.accountingRules.values()].filter((item) => item.canonicalKey === rule.canonicalKey);
           for (const startMs of boundaries) {
             const day = { ...window, startMs, endMs: shiftedDayStartInTz(startMs, 1, rule.timezone) };
             const periods = keyRules.map((item) => ({ rule: item, active: accountingWindow(item, day) })).filter((item) => item.active)
@@ -3037,7 +3168,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           // 上游读不到（只有固定成本会走到这里）：不取上游，问题已经在上面记了一次
           (upstreamProblem || uncertainDayCost) ? Promise.resolve({ error: upstreamProblem || true, skipped: true })
             // 结账照样可以记下上游的账单能力（Sub2API 用已结束那天的正消费核验，能力按上游账号记，不是按天写的东西）
-            : upstreamWindowFor(upstream, metadata, token, upstreamWindow, { readOnly: !observe, statTimeoutMs, freshAfterMs: keyLogFreshAfterMs, rule, registry: ownerRegistry }).catch((error) => ({ error })),
+            : upstreamWindowFor(upstream, metadata, token, upstreamWindow, { readOnly: !observe, cacheOnly: ownerRegistry.cacheOnly, statTimeoutMs, freshAfterMs: keyLogFreshAfterMs, rule, registry: ownerRegistry }).catch((error) => ({ error })),
           (ownAvailable && consumeLogIssue ? Promise.resolve({ error: codedError(consumeLogIssue.code, consumeLogIssue.detail), consumeLog: true })
             : ownAvailable
             ? ownRevenue(own, financialRule, segmentWindow, { loadStatus: loadOwnStatus, registry: ownerRegistry, reuse: reuseOwnRevenue, settle, viaBuckets: !force && !liveRevenue })
@@ -3682,11 +3813,31 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (settle && resettle && (!confirmShrink || !confirmedAfter || !sameShrunkAfter(confirmedAfter, ledgerEntry)) && ledgerEntry) {
       let prior;
       try { prior = await repository.latestLedgerEntry(rule.id, result.window); } catch { throw codedError("PERSISTENCE_FAILED", issueText("PERSISTENCE_FAILED")); }
-      // 已确认的轮换把旧整日账裁成旧 Key 的有效时段，两次金额的统计范围不同。
-      const cut = rule.rotationEndMs;
-      const confirmedCut = prior && cut > result.window.startMs && cut < result.window.endMs
-        && matchesAccountingBasis({ ...rule, accountingScope: rule.accountingScope, rotationEndMs: null }, prior.accountingBasis, result.window);
-      const shrunk = prior && !confirmedCut ? resettleShrunkInfo(prior, ledgerEntry, { always: confirmShrink }) : null;
+      let shrunk = null;
+      if (prior) {
+        const before = prior.detail?.result?.accounting, after = result.accounting;
+        const cut = rule.rotationEndMs;
+        const confirmedCut = cut > result.window.startMs && cut < result.window.endMs
+          && matchesAccountingBasis({ ...rule, accountingScope: rule.accountingScope, rotationEndMs: null }, prior.accountingBasis, result.window);
+        const namespace = before?.binding?.ownSource?.namespaceKey;
+        const sameSource = prior.accountingBasis && namespace && namespace === after?.binding?.ownSource?.namespaceKey;
+        const income = before?.income, nextIncome = after?.income;
+        const sameWindow = (a, b) => {
+          const previous = a?.window ?? result.window, next = b?.window ?? result.window;
+          return previous.startMs === next.startMs && previous.endMs === next.endMs;
+        };
+        const removed = sameSource && sameWindow(income, nextIncome) && Array.isArray(income?.channels) && Array.isArray(nextIncome?.channelIds)
+          && income.channels.filter(({ channelId }) => !nextIncome.channelIds.includes(channelId));
+        const comparableRevenue = confirmedCut ? null : removed?.length && removed.every((channel) => finite(channel.amountUsd) != null)
+          ? Math.max(0, prior.revenueUsd - removed.reduce((total, channel) => total + channel.amountUsd, 0)) : prior.revenueUsd;
+        const oldCost = before?.cost, newCost = after?.cost;
+        const reassigned = sameSource && oldCost?.complete && newCost?.complete &&
+          (oldCost.canonicalKey && newCost.canonicalKey && oldCost.canonicalKey !== newCost.canonicalKey
+            || oldCost.costRuleId && newCost.costRuleId && oldCost.costRuleId !== newCost.costRuleId && newCost.chargedAmountUsd === 0
+            || oldCost.chargedAmountUsd > 0 && newCost.chargedAmountUsd === 0 && newCost.amountUsd > 0);
+        shrunk = resettleShrunkInfo(prior, ledgerEntry, { always: confirmShrink, comparableRevenue,
+          sameCostBasis: !reassigned && !(confirmedCut && !sameWindow(oldCost, newCost)) });
+      }
       if (shrunk) { result.resettleBlocked = "RESETTLE_SHRUNK"; result.resettleShrunk = shrunk; return true; }
     }
     // 记账的结论（ledgerOption.booked）由仓库在提交以后填上
@@ -4026,7 +4177,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const rules = known.filter((rule) => rule.enabled || archivedSettleable(rule));
       const wanted = rules.map((rule) => ({ rule,
         days: splitWindowByDays(resolveReconciliationWindow({ ...input, timezone: rule.timezone }, now))
-          .filter((day) => isSettleableWindow(day, now) && !afterArchive(rule, day)
+          .filter((day) => isSettleableWindow(day, now) && !afterArchive(rule, day) && !(rule.archivedAt && rotationBlocksWindow(rule, day))
             && (!(rule.archivedAt || rule.rotationStartMs != null) || day.endMs > (reconciliationAccountingStart(rule) ?? -Infinity))),
       }));
       const labels = wanted.flatMap(({ days }) => days.map(billDayOf)).sort();
@@ -4035,7 +4186,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const [facts, states] = await Promise.all([readAccountingFacts(rules, labels[0], labels.at(-1)), repository.listSettlementStates(ids)]);
       const booked = new Set(facts.map((fact) => `${fact.ruleId}|${fact.billDate}`));
       // 过期或非显式的旧请求不能占住一个用户刚选择的有效日期。
-      const pending = new Set(states.filter((state) => state.manualReason != null
+      const pending = new Set(states.filter((state) => state.manualReason != null || ["current_binding", "key_rotation"].includes(state.resettleReason)
         || (state.resettleReason === RESETTLE_REASON_SELECTED_HISTORY && state.resettleRequestedAt > now - SETTLE_LOOKBACK_MS))
         .map((state) => `${state.ruleId}|${state.billDate}`));
       let queued = 0, missing = 0;
@@ -4421,13 +4572,20 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         if (!rule) throw ruleNotFound();
         const billingSource = billingSourceState();
         const ok = await withObservationSourceLock(rule, currentSourceCredential(rule), async () => {
-          const archived = await repository.archiveRule(id, { optout });
-          if (archived) clearBillingResults(id);
-          return archived;
+          if (!isScopedBillingPolicy(rule.billingPolicy)) {
+            const archived = await repository.archiveRule(id, { optout });
+            if (archived) clearBillingResults(id);
+            return archived;
+          }
+          const { saved } = await writeAccountedBinding(async (tx) => {
+            const now = Date.now();
+            if (!await tx.archiveRule(id, { now, optout })) return null;
+            return { ...rule, enabled: false, archivedAt: new Date(now).toISOString(), archivedAtMs: now };
+          }, rule);
+          return !!saved;
         }, billingSource);
         if (ok === STALE_SCOPE) throw staleScope();
         if (!ok) throw ruleNotFound();
-        await recalculateBinding(id, rule);
         return { ruleId: rule.id, tokenName: rule.tokenName, fixedGroup: rule.fixedGroup, releasedChannelCount: rule.channels.length };
       });
     },
@@ -4483,6 +4641,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
             return settledResult(rule, window).then(async (settled) => {
               if (settled) return settled;
               const stateRow = (await manualStates()).find((item) => item.ruleId === rule.id && item.billDate === billDayOf(window));
+              if (rotationBlocksWindow(rule, window)) {
+                const issue = { ...rule.keyIssue, detail: issueText(rule.keyIssue.code) };
+                const result = pendingResult(rule, window, issue.detail, { issues: [issue] });
+                return { ...result, health: { ...result.health, code: issue.code } };
+              }
               const code = stateRow?.manualReason || stateRow?.retryReason || "WAITING_FOR_BILL";
               const result = pendingResult(rule, window, issueText(code));
               return { ...result, health: { ...result.health, code } };
@@ -4536,7 +4699,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const recentArchiveIds = new Set(archivedOlder.filter((rule) => rule.archivedAtMs >= now - (RESETTLE_MAX_AGE_MS + DAY_MS)).map((rule) => rule.id));
       const oldRequests = archivedOlder.length ? await repository.listSettlementStates(archivedOlder.map((rule) => rule.id)) : [];
       const pendingOlder = new Set(oldRequests.filter((state) => state.resettleRequestedAt != null
-        && (state.resettleReason === RESETTLE_REASON_SELECTED_HISTORY || recentArchiveIds.has(state.ruleId))).map((state) => state.ruleId));
+        && (state.resettleReason === RESETTLE_REASON_SELECTED_HISTORY || recentArchiveIds.has(state.ruleId)
+          || state.resettleReason === "key_rotation" && now - state.resettleRequestedAt < SETTLE_LOOKBACK_MS)).map((state) => state.ruleId));
       const archivedRules = [...archivedSince.filter((rule) => rule.archivedAtMs >= archivedCut), ...archivedOlder.filter((rule) => pendingOlder.has(rule.id))];
       const plan = await planSettlement([...rules, ...archivedRules], now);
       for (const id of plan.upstreams) staleMetadata.add(id);

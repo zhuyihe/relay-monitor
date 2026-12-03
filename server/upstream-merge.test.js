@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { applyUpstreamMerge, cachedMergeCounts, estimateGroups, invalidateMergeCounts, previewUpstreamMerges as previewUpstreamMerge, undoUpstreamMerge } from "./upstream-merge.js";
 import { businessTimeZone, dayKeyInTz, shiftDayLabel } from "../lib/business-time.js";
+import { applyMergeRows } from "../db/upstream-merge-repository.js";
 
 const NOW = Date.parse("2026-10-25T06:00:00Z");
 const TODAY = dayKeyInTz(NOW, businessTimeZone());
@@ -21,6 +22,17 @@ const fakeRt = (stations, { rows = [], onQuery = () => {} } = {}) => ({
     if (/station_daily_usage/.test(sql)) return [rows.filter((row) => params[0].includes(row.stationId))];
     throw new Error("unexpected query: " + sql);
   } },
+});
+
+test("提交时锁住保留站和被合并站，并拒绝用不同唯一键格式占用同一个编号", async () => {
+  const conn = { async query(sql, params) {
+    assert.match(sql, /FOR UPDATE/);
+    assert.deepEqual(params, [["a", "b"]]);
+    return [[{ id: "a1", upstream_station_id: "a", token_id: 9, enabled: 1, active_token_key: "a:9" },
+      { id: "b1", upstream_station_id: "b", token_id: 9, enabled: 1, active_token_key: "canonical-9" }]];
+  } };
+  await assert.rejects(applyMergeRows(conn, { ...group(), ruleIds: ["b1"], costAliasesAfter: [] },
+    { mergeId: "merge", nowMs: NOW, oldRetainedAliases: [] }), { code: "UPSTREAM_MERGE_CONFLICT" });
 });
 
 test("估算和成本估算页一样只算「按用量计费、算进利润」的上游：留下的记了固定成本，前后都不含它的用量；被合掉的不算进利润，也不含", async () => {

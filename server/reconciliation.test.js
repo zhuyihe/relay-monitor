@@ -2126,7 +2126,7 @@ function membershipFixture() {
           working = structuredClone({ ...state, onRuleWrite: undefined });
           return read(sql, params, working);
         }
-        if (sql.startsWith("SELECT")) return read(sql, params, working);
+        if (sql.startsWith("SELECT") || sql.includes("INSERT INTO reconciliation_settlement_state")) return read(sql, params, working);
         if (sql.startsWith("UPDATE reconciliation_rules")) {
           const rule = working.rules.find((item) => item.id === params[15]);
           if (!rule) return [{ affectedRows: 0 }];
@@ -3713,7 +3713,7 @@ async function completedDayFixture(t, { now = "2026-10-09T03:00:00Z", clock = nu
 
 test("Key 改名自动恢复：新旧名称按 ID 合并、旧名被别的 Key 使用不串账、改回原名和历史固定账单保持正确", async (t) => {
   for (const policy of ["scoped", "legacy"]) await t.test(policy, async (t) => {
-    let name = "stable";
+    let name = "stable", now = Date.parse("2026-10-09T03:00:00Z");
     const saved = new Map(); let revision = 0;
     const store = {
       async get(source, a, b) { return structuredClone(saved.get(`${source}:${a}:${b}`) || null); },
@@ -3723,7 +3723,7 @@ test("Key 改名自动恢复：新旧名称按 ID 合并、旧名被别的 Key �
         const entry = { revision: String(++revision), value: structuredClone(value) }; saved.set(key, entry); return entry;
       },
     };
-    const f = await completedDayFixture(t, { tokenNameOf: (id, fallback) => id === 9 ? name : id === 10 && name !== "stable" ? "stable" : fallback,
+    const f = await completedDayFixture(t, { clock: () => now, tokenNameOf: (id, fallback) => id === 9 ? name : id === 10 && name !== "stable" ? "stable" : fallback,
       moduleOptions: { upstreamKeyLog: createUpstreamKeyLogReader({ store, maxRequests: 500 }) } });
     if (policy === "legacy") for (const row of f.rows) row.billing_policy = "legacy-v3";
     const input = { ruleIds: [f.rule.id], preset: "today" };
@@ -3747,6 +3747,16 @@ test("Key 改名自动恢复：新旧名称按 ID 合并、旧名被别的 Key �
       return originalFetch(url, init);
     });
     name = "after";
+    if (policy === "scoped") {
+      // evaluate 复用五分钟内的目录。目录过期后可以重新读取，但仍不写绑定。
+      now += 6 * 60_000;
+      const live = (await f.module.queryRules(input, { force: true, mode: "evaluate" })).results[0];
+      assert.deepEqual([live.upstream.amountUsd, live.calculation.profitUsd], [1, 1.5], JSON.stringify(live.health.issues));
+      assert.equal((await f.repository.getRule(f.rule.id)).tokenName, "stable", "实时评估可以补按编号读取的证据，不写绑定");
+      const upstreamCalls = calls.length;
+      await f.module.queryRules(input, { cacheOnly: true, mode: "evaluate" });
+      assert.equal(calls.length, upstreamCalls, "只读缓存不请求上游");
+    }
     const response = await f.module.queryRules(input, { force: true, mode: "observe" });
     const result = response.results[0];
     assert.equal(result.health.issues.some((issue) => issue.code === "KEY_INVALID_OR_DENIED"), false);
@@ -9052,12 +9062,7 @@ test("当前核算：手动换 Key 不切段，旧账保留，新版金额与来
   f.state.upstreamQuota = 40;
   now += 60000;
   await f.module.refreshDue(now);
-  const [held] = await f.repository.listSettlementStates(["rr_live"], { billDates: ["2026-10-08"] });
-  assert.equal(held.manualReason, "RESETTLE_SHRUNK");
-  assert.equal(f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08").length, 1);
-  await f.module.queryRules({ preset: "yesterday", ruleIds: ["rr_live"] }, {
-    mode: "observe", origin: "manual", force: true, confirmShrink: true, confirmedAfter: held.detail.shrunk.after,
-  });
+  assert.deepEqual(await f.repository.listSettlementStates(["rr_live"], { billDates: ["2026-10-08"] }), []);
   const revisions = f.state.ledger.filter((row) => row.rule_id === "rr_live" && row.bill_date === "2026-10-08");
   assert.equal(revisions.length, 2);
   assert.equal(revisions[0].cost_usd, first.cost_usd);

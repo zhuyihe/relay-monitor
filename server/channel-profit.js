@@ -163,13 +163,15 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     const catalogue = onboarding()?.getSourceCatalogue?.();
     if (!catalogue?.ownSource || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
     const { rules, ruleOf } = await channelRules(ownStationId);
+    const stopped = (await reconciliation().listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === ownStationId
+      && rule.archivedAt && rule.rotationEndMs == null && rule.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED");
     const upstreams = rt.store.list({ includeUnmonitored: true }).filter((station) => !station.isOwn && !station.archivedAt && BILLING_TYPES.has(station.type));
     // 抽屉要的：每个渠道绑在哪个上游、哪把 Key（名、分组）、从哪天绑的；还没绑的渠道带它自己的地址和地址对得上的上游。
     // Key 和当前倍率共用现有的 5 分钟目录缓存；顶部手动刷新时才跳过缓存，每个上游只读一次。
     const tokensOf = new Map();
-    await Promise.all([...new Set(rules.map((rule) => rule.upstreamStationId))].map(async (id) => tokensOf.set(id, await reconciliation().upstreamTokens(id, { force }))));
+    await Promise.all([...new Set([...rules, ...stopped].map((rule) => rule.upstreamStationId))].map(async (id) => tokensOf.set(id, await reconciliation().upstreamTokens(id, { force }))));
     const channels = catalogue.channels.filter((channel) => !channel.missing).map((channel) => {
-      const rule = ruleOf.get(Number(channel.id)) || null;
+      const rule = ruleOf.get(Number(channel.id)) || stopped.find((item) => item.keyIssue.channelId === Number(channel.id)) || null;
       const start = rule ? reconciliationAccountingStart(rule) : null;
       const token = tokensOf.get(rule?.upstreamStationId)?.find((token) => Number(token.id) === Number(rule?.tokenId));
       const issue = rule?.keyIssue;
