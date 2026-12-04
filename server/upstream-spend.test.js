@@ -377,7 +377,7 @@ test("彻底删除从清理日用量到移除资源期间，轮询不能重新�
   h.rt.upstreamSpend = h.spend;
   h.rt._upstreamSpendStore = h.store;
   const noop = { deleteStation: async () => {} };
-  h.rt._ownLogStore = h.rt._ownErrorStore = h.rt._userOpsStore = noop;
+  h.rt._ownLogStore = h.rt._ownErrorStore = h.rt._userOpsStore = h.rt._groupPricingStore = noop;
   h.rt.history.purge = async () => {};
   const deleting = Promise.withResolvers(), resumeDelete = Promise.withResolvers();
   const removing = Promise.withResolvers(), resumeRemove = Promise.withResolvers();

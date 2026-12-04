@@ -1,0 +1,486 @@
+// 分组定价前端类型与纯计算：人民币单价与倍率双向换算、按差额联动、保底拉齐与待提交变更整理。
+
+export const MAX_WRITABLE_RATIO = 1000;
+const EPS = 1e-9;
+
+export type CostSource = {
+  channelId: number;
+  channelName: string;
+  upstreamStationId: string | null;
+  upstreamName: string | null;
+  kind: "usage" | "fixed" | "unknown";
+  costCny: number | null;
+  upstreamRatio: number | null;
+  buyRate: number | null;
+  observedAtMs: number | null;
+  reason: string | null;
+};
+
+export type GroupCostInfo = {
+  minCny: number | null;
+  maxCny: number | null;
+  knownChannels: number;
+  totalChannels: number;
+  fixedChannels: number;
+  missingChannels: number;
+  sources: CostSource[];
+};
+
+export type GroupOverrideItem = {
+  userGroup: string;
+  ratio: number;
+  priceCny: number;
+  diffFromPublicCny: number | null;
+  activeUsers: number;
+  totalUsers: number;
+  sampleUsers: string[];
+  belowCost: boolean;
+};
+
+export type ChannelGroupPricing = {
+  name: string;
+  inGroupRatio: boolean;
+  publicRatio: number | null;
+  publicPriceCny: number | null;
+  overrideCount: number;
+  belowCostCount: number;
+  channelCount: number;
+  cost: GroupCostInfo;
+  overrides: GroupOverrideItem[];
+};
+
+export type UserGroupMeta = {
+  name: string;
+  activeUsers: number;
+  totalUsers: number;
+  sampleUsers: string[];
+};
+
+export type GroupPricingChange = {
+  target: "public" | "override";
+  channelGroup: string;
+  userGroup: string | null;
+  action: "set" | "remove";
+  beforeRatio: number | null;
+  afterRatio: number | null;
+  beforePriceCny: number | null;
+  afterPriceCny: number | null;
+  effectiveAfterPriceCny: number | null;
+  applied: boolean | null;
+};
+
+export type GroupPricingRevision = {
+  id: number;
+  stationId: string;
+  channelGroup: string;
+  actor: string;
+  kind: "apply" | "rollback";
+  sourceRevisionId: number | null;
+  sellRate: number;
+  sellRateConfigured: boolean;
+  floorCny: number | null;
+  summary: string;
+  status: "pending" | "applied" | "partial" | "unchanged" | "unverified" | "failed";
+  changes: GroupPricingChange[];
+  errorMessage: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+};
+
+export type RollbackConflict = {
+  target: "public" | "override";
+  channelGroup: string;
+  userGroup: string | null;
+  expectedRatio: number | null;
+  currentRatio: number | null;
+};
+
+export type RollbackPreview = {
+  revisionId: number;
+  channelGroup: string;
+  changes: GroupPricingChange[];
+  conflicts: RollbackConflict[];
+};
+
+export type GroupPricingData = {
+  own: {
+    id: string;
+    name: string;
+    namespaceKey: string;
+    sellRate: number;
+    sellRateConfigured: boolean;
+  };
+  asOf: number;
+  tz: string;
+  baseHash: string;
+  aliasKeysPresent: string[];
+  pendingRevision: GroupPricingRevision | null;
+  summary: {
+    channelGroupCount: number;
+    overrideUserGroupCount: number;
+    overrideEntryCount: number;
+    belowCostGroupCount: number;
+    belowCostEntryCount: number;
+  };
+  userGroups: UserGroupMeta[];
+  channelGroups: ChannelGroupPricing[];
+};
+
+export type OverrideDraft = {
+  userGroup: string;
+  selected: boolean;
+  action: "set" | "remove";
+  priceText: string;
+  isNew: boolean;
+  floored: boolean;
+};
+
+export type GroupDraft = {
+  publicPriceText: string;
+  floorPriceText: string;
+  followPublic: boolean;
+  overrides: Record<string, OverrideDraft>;
+  addedOrder: string[];
+};
+
+export type DraftPreviewItem = {
+  target: "public" | "override";
+  userGroup: string | null;
+  action: "set" | "remove";
+  beforeRatio: number | null;
+  afterRatio: number | null;
+  beforePriceCny: number | null;
+  afterPriceCny: number | null;
+  effectiveAfterPriceCny: number | null;
+  activeUsers: number;
+  totalUsers: number;
+  floored: boolean;
+  belowCost: boolean;
+  isNew: boolean;
+};
+
+export type DraftPlan = {
+  items: DraftPreviewItem[];
+  errors: string[];
+  belowCostCount: number;
+  flooredCount: number;
+  publicAfterPriceCny: number | null;
+  publicChange: { action: "set"; ratio: number } | null;
+  overrideChanges: Array<{ userGroup: string; action: "set"; ratio: number } | { userGroup: string; action: "remove" }>;
+  floorCny: number | null;
+};
+
+export function roundRatio(value: number): number {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+export function roundPrice(value: number): number {
+  return Math.round(value * 1e4) / 1e4;
+}
+
+export function parsePositiveNumber(raw: string): number | null {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function ratioFromPriceCny(priceCny: number, sellRate: number): number | null {
+  if (!Number.isFinite(priceCny) || priceCny <= 0 || !Number.isFinite(sellRate) || sellRate <= 0) return null;
+  const r = roundRatio(priceCny / sellRate);
+  if (!Number.isFinite(r) || r <= 0 || r > MAX_WRITABLE_RATIO) return null;
+  return r;
+}
+
+// 拉齐保底价时按后端 6 位倍率向上取整，避免反算单价因舍入略低于保底价。
+export function ceilRatioFromPriceCny(priceCny: number, sellRate: number): number | null {
+  if (!Number.isFinite(priceCny) || priceCny <= 0 || !Number.isFinite(sellRate) || sellRate <= 0) return null;
+  const r = Math.ceil((priceCny / sellRate) * 1e6 - 1e-12) / 1e6;
+  if (!Number.isFinite(r) || r <= 0 || r > MAX_WRITABLE_RATIO) return null;
+  return r;
+}
+
+export function ceilPriceForFloor(floorCny: number, sellRate: number): number | null {
+  const ratio = ceilRatioFromPriceCny(floorCny, sellRate);
+  if (ratio == null) return null;
+  return roundRatio(ratio * sellRate);
+}
+
+export function priceFromRatio(ratio: number | null | undefined, sellRate: number): number | null {
+  if (ratio == null || !Number.isFinite(ratio) || !Number.isFinite(sellRate) || sellRate <= 0) return null;
+  return roundPrice(ratio * sellRate);
+}
+
+export function formatInputNumber(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "";
+  return String(roundRatio(value));
+}
+
+export function formatPriceCny(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  const rounded = roundPrice(value);
+  return `¥${rounded.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+}
+
+export function formatRatioText(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  const rounded = roundRatio(value);
+  return `${rounded.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}×`;
+}
+
+export function formatSignedPrice(delta: number | null | undefined): string {
+  if (delta == null || !Number.isFinite(delta)) return "—";
+  if (Math.abs(delta) < 1e-6) return "不变";
+  const abs = Math.abs(roundPrice(delta)).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  return `${delta > 0 ? "+" : "−"}¥${abs}`;
+}
+
+export function initGroupDraft(group: ChannelGroupPricing): GroupDraft {
+  const overrides: Record<string, OverrideDraft> = {};
+  for (const item of group.overrides) {
+    overrides[item.userGroup] = {
+      userGroup: item.userGroup,
+      selected: true,
+      action: "set",
+      priceText: formatInputNumber(item.priceCny),
+      isNew: false,
+      floored: false,
+    };
+  }
+  return {
+    publicPriceText: formatInputNumber(group.publicPriceCny),
+    floorPriceText: "",
+    followPublic: group.overrides.length > 0,
+    overrides,
+    addedOrder: [],
+  };
+}
+
+// 公开价变化时，保持原有差额跟调所有已勾选且未标记恢复公开价的专属价，并按已填保底价夹紧。
+export function applyPublicFollow(
+  draft: GroupDraft,
+  group: ChannelGroupPricing,
+  nextPublicText: string,
+  sellRate = 1,
+): GroupDraft {
+  const nextDraft: GroupDraft = { ...draft, publicPriceText: nextPublicText, overrides: { ...draft.overrides } };
+  if (!draft.followPublic || group.publicPriceCny == null) return nextDraft;
+  const nextPublic = parsePositiveNumber(nextPublicText);
+  if (nextPublic == null) return nextDraft;
+  const delta = nextPublic - group.publicPriceCny;
+  const floor = parsePositiveNumber(draft.floorPriceText);
+  const floorTarget = floor != null ? ceilPriceForFloor(floor, sellRate) : null;
+  for (const item of group.overrides) {
+    const cur = nextDraft.overrides[item.userGroup];
+    if (!cur || !cur.selected || cur.action === "remove") continue;
+    let target = roundPrice(item.priceCny + delta);
+    let floored = false;
+    if (floor != null && floorTarget != null && target < floor - EPS) {
+      target = floorTarget;
+      floored = true;
+    }
+    if (target > 0) {
+      nextDraft.overrides[item.userGroup] = { ...cur, priceText: formatInputNumber(target), floored };
+    }
+  }
+  return nextDraft;
+}
+
+// 批量对所有已勾选专属价（以及可选的公开价）统一加减固定人民币金额，并尊重已填保底价。
+export function applyBatchDelta(
+  draft: GroupDraft,
+  deltaCny: number,
+  includePublic: boolean,
+  sellRate = 1,
+): GroupDraft {
+  if (!Number.isFinite(deltaCny) || Math.abs(deltaCny) < 1e-9) return draft;
+  const floor = parsePositiveNumber(draft.floorPriceText);
+  const floorTarget = floor != null ? ceilPriceForFloor(floor, sellRate) : null;
+  const nextOverrides: Record<string, OverrideDraft> = { ...draft.overrides };
+  let publicPriceText = draft.publicPriceText;
+  if (includePublic) {
+    const curPublic = parsePositiveNumber(draft.publicPriceText);
+    if (curPublic != null) {
+      let nextPub = roundPrice(curPublic + deltaCny);
+      if (floor != null && floorTarget != null && nextPub < floor - EPS) nextPub = floorTarget;
+      if (nextPub > 0) publicPriceText = formatInputNumber(nextPub);
+    }
+  }
+  for (const [key, row] of Object.entries(nextOverrides)) {
+    if (!row.selected || row.action === "remove") continue;
+    const cur = parsePositiveNumber(row.priceText);
+    if (cur == null) continue;
+    let next = roundPrice(cur + deltaCny);
+    let floored = false;
+    if (floor != null && floorTarget != null && next < floor - EPS) {
+      next = floorTarget;
+      floored = true;
+    }
+    if (next > 0) nextOverrides[key] = { ...row, priceText: formatInputNumber(next), floored };
+  }
+  return { ...draft, publicPriceText, overrides: nextOverrides };
+}
+
+// 把低于保底价的已勾选条目（含公开价）一键拉齐到满足保底的最小 6 位倍率对应价格。
+export function applyFloorToDraft(draft: GroupDraft, floorCny: number, sellRate = 1): { draft: GroupDraft; lifted: number } {
+  if (!Number.isFinite(floorCny) || floorCny <= 0) return { draft, lifted: 0 };
+  const target = ceilPriceForFloor(floorCny, sellRate);
+  if (target == null) return { draft, lifted: 0 };
+  let lifted = 0;
+  let publicPriceText = draft.publicPriceText;
+  const curPub = parsePositiveNumber(draft.publicPriceText);
+  if (curPub != null && curPub < floorCny - EPS) {
+    publicPriceText = formatInputNumber(target);
+    lifted += 1;
+  }
+  const nextOverrides: Record<string, OverrideDraft> = { ...draft.overrides };
+  for (const [key, row] of Object.entries(nextOverrides)) {
+    if (!row.selected || row.action === "remove") continue;
+    const cur = parsePositiveNumber(row.priceText);
+    if (cur != null && cur < floorCny - EPS) {
+      nextOverrides[key] = { ...row, priceText: formatInputNumber(target), floored: true };
+      lifted += 1;
+    }
+  }
+  return { draft: { ...draft, publicPriceText, floorPriceText: formatInputNumber(floorCny), overrides: nextOverrides }, lifted };
+}
+
+// 按实际写入倍率反算最终变动计划，保证确认页展示的金额与实际写回主站的倍率完全一致。
+export function buildDraftPlan(
+  group: ChannelGroupPricing,
+  draft: GroupDraft,
+  sellRate: number,
+  userGroupMap: Map<string, UserGroupMeta>,
+): DraftPlan {
+  const items: DraftPreviewItem[] = [];
+  const errors: string[] = [];
+  const maxCost = group.cost.maxCny;
+  const floorRaw = draft.floorPriceText.trim();
+  const floorCny = floorRaw ? parsePositiveNumber(floorRaw) : null;
+  if (floorRaw && floorCny == null) errors.push("保底价须为大于 0 的数字");
+
+  let publicChange: { action: "set"; ratio: number } | null = null;
+  let effectivePublicPriceCny = group.publicPriceCny;
+  const pubText = draft.publicPriceText.trim();
+
+  if (pubText !== formatInputNumber(group.publicPriceCny)) {
+    const pubPrice = parsePositiveNumber(pubText);
+    if (pubPrice == null) {
+      errors.push("公开价须为大于 0 的数字");
+    } else {
+      const nextRatio = ratioFromPriceCny(pubPrice, sellRate);
+      if (nextRatio == null) {
+        errors.push(`公开价折算倍率超出允许范围（须大于 0 且不超过 ${MAX_WRITABLE_RATIO}）`);
+      } else {
+        const actualPrice = priceFromRatio(nextRatio, sellRate)!;
+        effectivePublicPriceCny = actualPrice;
+        if (group.publicRatio == null || Math.abs(nextRatio - group.publicRatio) > EPS) {
+          publicChange = { action: "set", ratio: nextRatio };
+          items.push({
+            target: "public",
+            userGroup: null,
+            action: "set",
+            beforeRatio: group.publicRatio,
+            afterRatio: nextRatio,
+            beforePriceCny: group.publicPriceCny,
+            afterPriceCny: actualPrice,
+            effectiveAfterPriceCny: actualPrice,
+            activeUsers: 0,
+            totalUsers: 0,
+            floored: floorCny != null && Math.abs(actualPrice - floorCny) < 1e-4,
+            belowCost: maxCost != null && actualPrice < maxCost - EPS,
+            isNew: !group.inGroupRatio,
+          });
+        }
+      }
+    }
+  }
+
+  const existingMap = new Map(group.overrides.map((item) => [item.userGroup, item]));
+  const orderedNames = [...group.overrides.map((item) => item.userGroup), ...draft.addedOrder];
+  const overrideChanges: DraftPlan["overrideChanges"] = [];
+
+  for (const name of orderedNames) {
+    const row = draft.overrides[name];
+    if (!row || !row.selected) continue;
+    const existing = existingMap.get(name) || null;
+    const meta = userGroupMap.get(name);
+    const activeUsers = existing?.activeUsers ?? meta?.activeUsers ?? 0;
+    const totalUsers = existing?.totalUsers ?? meta?.totalUsers ?? 0;
+
+    if (row.action === "remove") {
+      if (!existing) continue;
+      overrideChanges.push({ userGroup: name, action: "remove" });
+      items.push({
+        target: "override",
+        userGroup: name,
+        action: "remove",
+        beforeRatio: existing.ratio,
+        afterRatio: null,
+        beforePriceCny: existing.priceCny,
+        afterPriceCny: null,
+        effectiveAfterPriceCny: effectivePublicPriceCny,
+        activeUsers,
+        totalUsers,
+        floored: false,
+        belowCost: maxCost != null && effectivePublicPriceCny != null && effectivePublicPriceCny < maxCost - EPS,
+        isNew: false,
+      });
+      continue;
+    }
+
+    const parsed = parsePositiveNumber(row.priceText);
+    if (parsed == null) {
+      errors.push(`用户组「${name}」的价格须为大于 0 的数字`);
+      continue;
+    }
+    const nextRatio = ratioFromPriceCny(parsed, sellRate);
+    if (nextRatio == null) {
+      errors.push(`用户组「${name}」折算倍率超出允许范围`);
+      continue;
+    }
+    if (existing && Math.abs(nextRatio - existing.ratio) <= EPS) continue;
+    const actualPrice = priceFromRatio(nextRatio, sellRate)!;
+    overrideChanges.push({ userGroup: name, action: "set", ratio: nextRatio });
+    items.push({
+      target: "override",
+      userGroup: name,
+      action: "set",
+      beforeRatio: existing?.ratio ?? null,
+      afterRatio: nextRatio,
+      beforePriceCny: existing?.priceCny ?? null,
+      afterPriceCny: actualPrice,
+      effectiveAfterPriceCny: actualPrice,
+      activeUsers,
+      totalUsers,
+      floored: row.floored,
+      belowCost: maxCost != null && actualPrice < maxCost - EPS,
+      isNew: !existing,
+    });
+  }
+
+  const enforcedFloorCny =
+    floorCny != null && items.length > 0 && items.every((item) => (item.effectiveAfterPriceCny ?? 0) + 1e-9 >= floorCny)
+      ? floorCny
+      : null;
+
+  return {
+    items,
+    errors,
+    belowCostCount: items.filter((item) => item.belowCost).length,
+    flooredCount: items.filter((item) => item.floored).length,
+    publicAfterPriceCny: effectivePublicPriceCny,
+    publicChange,
+    overrideChanges,
+    floorCny: enforcedFloorCny,
+  };
+}
+
+export function pickInitialGroup(groups: ChannelGroupPricing[], preferred?: string | null): string {
+  if (preferred && groups.some((g) => g.name === preferred)) return preferred;
+  const below = groups.find((g) => g.belowCostCount > 0);
+  if (below) return below.name;
+  const withOverrides = groups.find((g) => g.overrideCount > 0);
+  if (withOverrides) return withOverrides.name;
+  return groups[0]?.name || "";
+}

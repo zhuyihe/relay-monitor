@@ -4453,6 +4453,45 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     previewKeyScope,
     createPreviewReadContext,
     listRules: (options = {}) => repository.listRules(options),
+    // 定价只看已有的绑定和账户目录，缓存未命中也不请求上游。
+    async cachedGroupPricingSources(own, namespaceKey, now = Date.now()) {
+      const sources = new Map();
+      for (const rule of await repository.listRules()) {
+        if (!rule.enabled || rule.ownStationId !== own.id || rule.ownSource?.namespaceKey !== namespaceKey ||
+          (reconciliationAccountingStart(rule) ?? 0) > now || (rule.rotationEndMs ?? Infinity) <= now) continue;
+        const station = upstreamStation(rule.upstreamStationId);
+        const source = { upstreamStationId: rule.upstreamStationId, upstreamName: station?.name ?? null,
+          kind: "unknown", costCny: null, upstreamRatio: null, buyRate: null, observedAtMs: null, reason: null };
+        if (sourceState(rule).status !== "confirmed" || !rule.canonicalKey || rule.keyIssue) source.reason = "渠道与上游还未确认";
+        else if (!station || station.isOwn || station.archivedAt) source.reason = "找不到当前上游";
+        else if (costBasisOf(station) === "fixed") source.kind = "fixed";
+        else {
+          const cached = metadataCache.get(`${station.id}:${canonicalTimeZone(rule.timezone)}`);
+          const metadata = cached?.credential === credentialFingerprint(station) && now - cached.at < CATALOGUE_TTL_MS ? cached.value : null;
+          const token = metadata?.tokens.find(token => token.id === rule.tokenId);
+          if (!metadata || !token) source.reason = "还没有当前的上游分组价格";
+          else if (canonicalBillingKey(station, metadata, token.id) !== rule.canonicalKey) source.reason = "上游账号或密钥已变更";
+          else if (token.status !== 1 || !token.group || token.group === "auto" || token.crossGroupRetry) source.reason = "无法确定当前使用的上游分组";
+          else {
+            const ratio = metadata.platform === "sub2api" ? metadata.keyGroupRatios?.[token.group] : metadata.groups?.[token.group]?.ratio;
+            const buyRate = Number(station.cnyPerUsd);
+            source.observedAtMs = metadata.readAt ?? cached.at;
+            if (Number.isFinite(ratio) && ratio >= 0) source.upstreamRatio = ratio;
+            if (Number.isFinite(buyRate) && buyRate > 0) source.buyRate = buyRate;
+            if (source.upstreamRatio == null) source.reason = "上游未提供当前分组倍率";
+            else if (source.buyRate == null) source.reason = "未设置上游汇率";
+            else if (Number.isFinite(ratio * buyRate)) Object.assign(source, { kind: "usage", costCny: ratio * buyRate });
+            else source.reason = "上游参考价格超出范围";
+          }
+        }
+        for (const channel of rule.channels) {
+          const id = Number(channel.channelId);
+          sources.set(id, sources.has(id) ? { upstreamStationId: null, upstreamName: null, kind: "unknown", costCny: null,
+            upstreamRatio: null, buyRate: null, observedAtMs: null, reason: "这个渠道有多条上游关联" } : source);
+        }
+      }
+      return sources;
+    },
     // 上游资源用：Key 列表及当前倍率共用 5 分钟目录缓存；手动刷新可跳过，读不到是 null。
     async upstreamTokens(stationId, { force = false } = {}) {
       try {

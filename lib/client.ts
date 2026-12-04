@@ -6,7 +6,7 @@ import { isValidTimeZone } from "./business-time.js";
 // 同源 fetch + JSON；未登录（401）时跳转登录页（登录接口本身的 401 是密码错误，不跳转）
 // 接口出错时抛出的 Error 带上接口给的 code 和 HTTP 状态，界面用 lib/error-copy.js 的 describeError 归类后显示（§8.2）；
 // message 是接口原文，只放进「查看详细原因」。
-export type ApiError = Error & { code?: string; status?: number; retryable?: boolean; nextPreview?: any };
+export type ApiError = Error & { code?: string; status?: number; retryable?: boolean; nextPreview?: any; payload?: any };
 
 export async function api(path: string, opts: { method?: string; body?: any } = {}): Promise<any> {
   const res = await fetch(path, {
@@ -26,6 +26,7 @@ export async function api(path: string, opts: { method?: string; body?: any } = 
     if (data.code) error.code = data.code;
     if (data.retryable != null) error.retryable = data.retryable;
     if (data.nextPreview != null) error.nextPreview = data.nextPreview;
+    error.payload = data;
     throw error;
   }
   return data;

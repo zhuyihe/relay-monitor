@@ -300,6 +300,29 @@ export async function ensureSchema(pool) {
     KEY idx_channel_health_expiry (slot_ms)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await addColumnIfMissing(pool, "channel_health_attempts", "reason_detail", "VARCHAR(200) NULL");
+  await pool.query(`CREATE TABLE IF NOT EXISTS group_pricing_revisions (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL,
+    own_namespace_key VARCHAR(255) NOT NULL,
+    channel_group VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL,
+    actor VARCHAR(128) NOT NULL,
+    kind VARCHAR(24) NOT NULL,
+    source_revision_id BIGINT NULL,
+    sell_rate DECIMAL(12, 6) NOT NULL,
+    sell_rate_configured TINYINT NOT NULL DEFAULT 0,
+    floor_cny DECIMAL(12, 6) NULL,
+    summary VARCHAR(255) NOT NULL,
+    before_json JSON NOT NULL,
+    target_json JSON NOT NULL,
+    after_json JSON NULL,
+    changes_json JSON NOT NULL,
+    status VARCHAR(24) NOT NULL,
+    error_message VARCHAR(255) NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    KEY idx_pricing_rev_source (station_id, own_namespace_key, created_at_ms, id),
+    KEY idx_pricing_rev_station (station_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await pool.query(`CREATE TABLE IF NOT EXISTS reconciliation_alert_state (
     rule_id VARCHAR(32) NOT NULL,
     event_code VARCHAR(64) NOT NULL,

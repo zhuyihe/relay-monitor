@@ -4,6 +4,8 @@ import mysql from "mysql2/promise";
 import { ensureSchema, rehashBillingCapabilities } from "./pool.js";
 import { billingCapabilityAliases, createBillingCapabilityStorage, wrappedBillingIdentity } from "../lib/billing-capability-storage.js";
 import { defineChannelHealthStoreContract } from "../server/test-support/channel-health-store-contract.js";
+import { defineGroupPricingStoreContract } from "../server/test-support/group-pricing-store-contract.js";
+import { GroupPricingStore } from "../server/group-pricing-store.js";
 import { ChannelHealthStore, CHANNEL_HEALTH_RETENTION_MS, channelHealthSourceId } from "../server/channel-health-store.js";
 import { ChannelOnboardingRepository } from "../server/channel-onboarding-repository.js";
 import { ReconciliationRepository, reconciliationOwnerScope } from "../server/reconciliation-repository.js";
@@ -985,6 +987,12 @@ defineChannelHealthStoreContract("MySQL 8", async () => {
 }, async (sources) => {
   await contractPool.query("DELETE FROM channel_health_attempts WHERE source_id IN (?)", [sources]);
   await contractPool.query("DELETE FROM channel_health_state WHERE source_id IN (?)", [sources]);
+});
+
+defineGroupPricingStoreContract("MySQL 8", async () => {
+  contractSchemaReady ||= ensureSchema(contractPool);
+  await contractSchemaReady;
+  return new GroupPricingStore(contractPool);
 });
 
 test("MySQL 8 渠道健康尝试按索引分批清理，保留 14 天边界", async () => {

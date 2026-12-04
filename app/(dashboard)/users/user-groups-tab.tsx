@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { Button, Checkbox, Drawer, Grid, Input, Select, Tooltip } from "antd";
 import { EMPTY, formatInt, formatPct, formatZonedTime } from "../../../lib/format";
 import { Panel } from "../../components/panel";
@@ -63,6 +64,7 @@ export function UserGroupsTab({ data, base, query, rangeKey, userId, loading, er
           { value: "amount:desc", label: "消费从高到低" }, { value: "amount:asc", label: "消费从低到高" }, { value: "balance:asc", label: "余额从低到高" }, { value: "balance:desc", label: "余额从高到低" }, { value: "user:asc", label: "用户名称" },
         ]} /></label>
         <Button type="link" className="jy-ug-expand-all" onClick={() => setExpanded(allOpen ? new Set() : new Set(rows.map(row => row.id)))}>{allOpen ? "收起全部" : "展开全部"}</Button>
+        <Link className="jy-link" href={query.channelGroup && !query.unclassified ? `/my?tab=pricing&group=${encodeURIComponent(query.channelGroup)}` : "/my?tab=pricing"}>调整分组定价 →</Link>
       </div>
       <div className="jy-ug-results" aria-busy={loading}>
         {rows.length ? <table className="jy-ug-table" aria-label="用户渠道分组消费列表"><thead><tr><th><button onClick={() => sort("user")}>用户{query.sort === "user" ? query.dir === "asc" ? " ↑" : " ↓" : ""}</button></th><th>渠道分组</th><th className="r"><button onClick={() => sort("amount")}>{groupFilter ? "所选分组消费" : "用户总消费"}{query.sort === "amount" ? query.dir === "asc" ? " ↑" : " ↓" : ""}</button></th><th className="r">总请求数</th><th><span className="sr-only">展开分组明细</span></th></tr></thead><tbody>{rows.map(row => {

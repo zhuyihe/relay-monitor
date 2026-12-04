@@ -11,6 +11,7 @@ import { createOwnLogIngest, ERROR_KIND } from "../../../../server/own-log-inges
 import { ERROR_SPEC } from "../../../../server/own-log-store.js";
 import { MemoryUserOpsStore } from "../../../../server/test-support/user-ops-memory-store.js";
 import { MemoryOwnLogStore } from "../../../../server/test-support/own-log-memory-store.js";
+import { MemoryGroupPricingStore } from "../../../../server/group-pricing-store.js";
 
 async function stationRoute() {
   // Replace only the Next/runtime authentication adapter; execute the actual PUT handler and Store.
@@ -457,8 +458,11 @@ test("彻底删除清完采集表到移除站点之间，用户运营和整站�
   const station = await store.add({ type: "newapi", name: "自营", isOwn: true, baseUrl: "https://purge-own.test", accessToken: "test", userId: "1" });
   const stationId = station.id, now = Date.now(), hourMs = Math.floor(now / 3600000) * 3600000;
   const users = new MemoryUserOpsStore(), logs = new MemoryOwnLogStore(), errors = new MemoryOwnLogStore(ERROR_SPEC);
+  const pricing = new MemoryGroupPricingStore();
+  const firstPrice = await pricing.createRevision({ stationId, namespaceKey: "original", channelGroup: "default" });
+  const secondPrice = await pricing.createRevision({ stationId, namespaceKey: "replaced", channelGroup: "default" });
   const rt = { pool, store, history: { purge: async () => {}, setDailySpend() {} }, _userOpsStore: users, _ownLogStore: logs, _ownErrorStore: errors,
-    _upstreamSpendStore: { deleteStation: async () => {} } };
+    _upstreamSpendStore: { deleteStation: async () => {} }, _groupPricingStore: pricing };
   const ops = createUserOps(rt), ingest = createOwnLogIngest(rt, { store: logs }), errorIngest = createOwnLogIngest(rt, { store: errors, kind: ERROR_KIND });
   await users.saveDirectory(stationId, [{ id: 1, username: "alice", role: 1 }], now);
   await users.upsertUsageHours(stationId, [{ username: "alice", quota: 100, hourMs }]);
@@ -476,6 +480,8 @@ test("彻底删除清完采集表到移除站点之间，用户运营和整站�
   try {
     await Promise.race([removing.promise, purge.then(() => assert.fail("删除没有进入移除站点阶段"))]);
     assert.ok(store.get(stationId));
+    assert.equal(await pricing.getRevision(firstPrice.id), null);
+    assert.equal(await pricing.getRevision(secondPrice.id), null);
     assert.equal((await ops.refreshLive()).skipped, "no-own");
     assert.equal((await ops.runOnce({ force: true })).skipped, "no-own");
     assert.equal((await ingest.ingestOnce(station)).skipped, "station-removed");
