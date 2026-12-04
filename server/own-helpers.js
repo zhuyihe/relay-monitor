@@ -56,20 +56,22 @@ async function readOwnUsers(rt, own, since = 0, beforePage) {
   const key = ownUsersKey(own);
   const c = rt._ownUsersCache;
   if (c?.key === key && c.startedAt >= since && Date.now() - c.startedAt <= OWN_USERS_TTL_MS) return c;
-  const inflight = rt._ownUsersInflight;
-  if (inflight?.key === key) {
-    if (inflight.startedAt >= since) return inflight.promise;
+  // 完整读取可供两类调用共用；预算中断只能影响限预算的调用。
+  const reads = (rt._ownUsersReads ||= {});
+  const lane = beforePage ? "limited" : "full";
+  const full = reads.full?.key === key ? reads.full : null;
+  const limited = beforePage && reads.limited?.key === key ? reads.limited : null;
+  const current = [full, limited].find((read) => read && read.startedAt >= since);
+  if (current) return current.promise;
+  const inflight = full ?? limited;
+  if (inflight) {
     // 进行中的那次发得太早：等它读完再发一次（那时发出的一定不早于这里要的），这期间来的请求都跟这一次
-    const queued = rt._ownUsersQueued;
-    if (queued?.after === inflight.promise) return queued.promise;
-    const promise = inflight.promise.catch(() => {}).then(() => {
-      if (rt._ownUsersQueued?.promise === promise) rt._ownUsersQueued = null;
-      return readOwnUsers(rt, own, Date.now(), beforePage);
-    });
-    rt._ownUsersQueued = { after: inflight.promise, promise };
-    return promise;
+    return inflight.queued ||= inflight.promise.catch(() => {}).then(() =>
+      readOwnUsers(rt, own, Date.now(), full ? undefined : beforePage));
   }
   const startedAt = Date.now(), prev = c?.key === key ? c.unknown : null;
+  const version = reads.version = (reads.version ?? 0) + 1;
+  const flight = { key, startedAt };
   const promise = queryOwnUsers(own, { beforePage }).then((list) => {
     // 上一份里记着、还没过期、这次仍然没有的名字带过来，按这次发出的时间记（这次读取也确认了它们还对不上）
     const names = new Set(list.map((u) => u.username));
@@ -77,10 +79,11 @@ async function readOwnUsers(rt, own, since = 0, beforePage) {
       .map(([name]) => [name, startedAt]));
     const entry = { key, startedAt, list, unknown };
     // 读的期间换了配置、又发出了更新的读取，这份就不写缓存
-    if (rt._ownUsersInflight?.promise === promise) rt._ownUsersCache = entry;
+    if (reads.version === version) rt._ownUsersCache = entry;
     return entry;
-  }).finally(() => { if (rt._ownUsersInflight?.promise === promise) rt._ownUsersInflight = null; });
-  rt._ownUsersInflight = { key, startedAt, promise };
+  }).finally(() => { if (reads[lane] === flight) reads[lane] = null; });
+  flight.promise = promise;
+  reads[lane] = flight;
   return promise;
 }
 

@@ -225,12 +225,12 @@ export function resolveReconciliationWindow(input = {}, now = Date.now()) {
 }
 
 // 业务日期先定标签，再取各规则同名日期的账单。跨时区的昨日未结束时保留待核。
-function profitRuleWindow(window, timezone, now) {
+function profitRuleWindow(window, timezone, now, wholeDays = false) {
   const first = dayKeyInTz(window.startMs, window.timezone);
   const last = dayKeyInTz(Math.max(window.startMs, window.endMs - 1), window.timezone);
   const startMs = dayStartInTz(first, timezone);
   const endOfLast = dayStartInTz(shiftDayLabel(last, 1), timezone);
-  return { ...window, timezone, startMs, endMs: window.preset === "yesterday" ? endOfLast : Math.max(startMs, Math.min(now, endOfLast)) };
+  return { ...window, timezone, startMs, endMs: wholeDays || window.preset === "yesterday" ? endOfLast : Math.max(startMs, Math.min(now, endOfLast)) };
 }
 
 function publicStation(station) {
@@ -343,7 +343,7 @@ function ownSourceFor(station, identity) {
 }
 
 // 本轮还不能核算、也不代表任何异常的结果：不写快照、不告警、不缓存，下一轮刷新再取。
-function pendingResult(rule, window, detail, { currentSegment = null, transitionSegments = [], issues = [] } = {}) {
+function pendingResult(rule, window, detail, { currentSegment = null, transitionSegments = [], issues = [], code = "PENDING" } = {}) {
   return {
     rule,
     window,
@@ -355,7 +355,7 @@ function pendingResult(rule, window, detail, { currentSegment = null, transition
     upstream: null,
     downstream: null,
     calculation: { differenceUsd: null, profitUsd: null, riskDifferenceUsd: null, marginRate: null },
-    health: { ...health("PENDING", detail), issues },
+    health: { ...health(code, detail), issues },
     generatedAt: new Date().toISOString(),
   };
 }
@@ -641,11 +641,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   };
   const withSourceLock = (rule, write) => rt.onboardingSource?.withSourceLock ? rt.onboardingSource.withSourceLock(rule, write) : write();
   // 开始算以来：从最早开始算的那天 0 点（按绑定的时区）到现在，不受 31 天上限。没有在算的绑定就是今天。每天的数是账本按日固定的，还没固定的日子现读
-  async function sinceInput(input) {
+  async function sinceInput(input, { now = Date.now(), timezone } = {}) {
     if (input?.preset !== "since") return input;
     // 解绑了的绑定的数也留在每日利润里：开始算以来从它们里最早的开始那天算起（没锚定的不带，和每日利润页同一口径）
     const rules = currentAccountingRules(await repository.listRules({ includeArchived: true })).filter((rule) => rule.enabled || (rule.archivedAtMs != null && archivedSettleable(rule)));
-    const timezone = rules[0]?.timezone || businessTimeZone(), now = Date.now();
+    timezone ??= rules[0]?.timezone || businessTimeZone();
     const starts = rules.map((rule) => reconciliationAccountingStart(rule)).filter(Number.isFinite);
     const startMs = starts.length ? startOfBillingDay(Math.min(...starts), timezone) : shiftedDayStartInTz(now, 0, timezone);
     return { ...input, preset: "custom", startMs, endMs: now, noCap: true };
@@ -700,7 +700,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     const cost = result.rates?.costBasis === "fixed" ? 0 : Number(Object.hasOwn(upstream, "countedAmountUsd") ? upstream.countedAmountUsd : upstream.knownAmountUsd ?? upstream.amountUsd);
     return { income: Number.isFinite(income) ? income : 0, cost: Number.isFinite(cost) ? cost : 0 };
   };
-  async function dailyProfitResults(input, rules, now, { cacheOnly = false, passive = false, profitWindow = null } = {}) {
+  async function dailyProfitResults(input, rules, now, { cacheOnly = false, passive = false, profitWindow = null, businessLabels } = {}) {
+    if (businessLabels.length <= 1) return null;
     const archivedRuleIds = rules.filter((rule) => rule.archivedAt).map((rule) => rule.id);
     const businessToday = profitWindow ? dayKeyInTz(now, profitWindow.timezone) : null;
     const per = [];
@@ -709,10 +710,11 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 已解绑的：解绑那天（含）以后的天不是它的天，不算「还没固定」
       const endDay = rule.rotationEndMs != null ? dayKeyInTz(rule.rotationEndMs - 1, rule.timezone) : rule.archivedAtMs == null ? null : dayKeyInTz(rule.archivedAtMs, rule.timezone);
       const fromDay = rule.rotationStartMs == null ? null : dayKeyInTz(rule.rotationStartMs, rule.timezone);
-      const labels = dayLabelsOf(w, rule.timezone, now).filter((day) => (fromDay == null || day >= fromDay) && (endDay == null || day <= endDay));
+      const labels = (profitWindow ? businessLabels : dayLabelsOf(w, rule.timezone, now))
+        .filter((day) => (fromDay == null || day >= fromDay) && (endDay == null || day <= endDay));
       if (labels.length) per.push({ rule, w, tz: rule.timezone, labels });
     }
-    if (!per.some(({ w, tz }) => dayKeyInTz(w.startMs, tz) !== dayKeyInTz(Math.min(w.endMs - 1, now), tz))) return null;
+    if (!per.length) return null;
     const ruleIds = per.map((item) => item.rule.id);
     const firstDay = per.map((item) => item.labels[0]).sort()[0], lastDay = per.map((item) => item.labels.at(-1)).sort().at(-1);
     const facts = new Map();
@@ -734,6 +736,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const dayStart = dayStartInTz(day, tz), dayEnd = shiftedDayStartInTz(dayStart, 1, tz), start = Math.max(w.startMs, dayStart), end = Math.min(w.endMs, dayEnd);
       const todayLive = day === dayKeyInTz(now, tz) && w.endMs >= now - LIVE_END_SLACK_MS
         && (!profitWindow || day === businessToday);
+      if (start >= end || profitWindow && !todayLive && dayEnd > now) return { key: null, full: false };
       return { key: todayLive ? `today:${dayStart}` : `${start}:${end}`, input: todayLive ? { preset: "today" } : { preset: "custom", startMs: start, endMs: end, noCap: true }, full: todayLive || (start === dayStart && end === dayEnd) };
     };
     const plan = new Map();
@@ -771,30 +774,25 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const day = labels.includes(today) && requestFor(item, today).full ? today
         : [...labels].reverse().find((label) => facts.get(rule.id)?.has(label)) ?? labels.at(-1);
       const request = requestFor(item, day);
-      need(rule, request.key, request.input);
+      if (request.key != null) need(rule, request.key, request.input);
       skeletonKey.set(rule.id, request.key);
     }
     const answers = new Map(); // key -> response
-    const run = async (key, requestInput, only) => {
-      const key2 = only ? `${key}|${[...only].sort().join(",")}` : key;
-      if (!answers.has(key2)) answers.set(key2, await api.queryRules(only ? { ...requestInput, ruleIds: [...only] } : requestInput, { mode: "evaluate", force: true, origin: "manual", noLivePast: true, archivedRuleIds, cacheOnly, passive, nowMs: now }));
-      return answers.get(key2);
-    };
-    for (const [key, request] of requests) await run(key, request.input, request.ruleIds);
+    for (const [key, { input, ruleIds }] of requests) {
+      answers.set(key, await api.queryRules({ ...input, ruleIds: [...ruleIds] }, { mode: "evaluate", force: true, origin: "manual", noLivePast: true, archivedRuleIds, cacheOnly, passive, nowMs: now }));
+    }
     const response = answers.values().next().value;
-    const resultAt = (key, ruleId, onlyAnswer) => {
-      const found = (answers.get(key) || answers.get(onlyAnswer))?.results.find((row) => row.rule.id === ruleId);
-      return found || null;
-    };
+    const resultAt = (key, ruleId) => answers.get(key)?.results.find((row) => row.rule.id === ruleId);
     const rows = [];
     const liveKeys = new Map(); // 规则 -> 今天现读的每把 Key 的数（每把 Key 分开算，每日利润页的 keys 用）
     for (const item of per) {
       const { rule, w } = item, entry = plan.get(rule.id);
-      let skeleton = resultAt(skeletonKey.get(rule.id), rule.id, `${skeletonKey.get(rule.id)}|${[...requests.get(skeletonKey.get(rule.id)).ruleIds].sort().join(",")}`);
+      const key = skeletonKey.get(rule.id);
+      const skeleton = key == null ? pendingResult(rule, w, issueText("WAITING_FOR_BILL"), { code: "WAITING_FOR_BILL" }) : resultAt(key, rule.id);
       if (!skeleton) continue;
       let income = entry.ledger.income, cost = entry.ledger.cost, counted = entry.ledger.days, readingToday = false, todayReadAt = Infinity;
       for (const live of entry.live) {
-        const piece = resultAt(live.key, rule.id, `${live.key}|${[...requests.get(live.key).ruleIds].sort().join(",")}`);
+        const piece = resultAt(live.key, rule.id);
         if (piece?.todayReading) { readingToday = true; continue; } // 今天这一格还在读取：不算「没读成」，页面给「还在读取」
         if (piece?.todayReadAtMs != null) todayReadAt = Math.min(todayReadAt, piece.todayReadAtMs);
         if (!piece || !countsInSummary(piece)) { notCounted.push({ ruleId: rule.id, day: live.day, reason: "READ_FAILED" }); continue; }
@@ -827,12 +825,12 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   }
 
   // 每日利润页只读缓存：这条绑定轮询最近一次读到的「今天」（同一天、口径没变、没超过两个轮询间隔 + 2 分钟）；不合格返回 null
-  function todayFromPoll(rule, window) {
+  function todayFromPoll(rule, window, now) {
     const stored = latestToday.get(rule.id);
     if (!stored) return null;
     const pollMs = Math.max(60, Number(rt.store.settings?.refreshIntervalSec) || 60) * 1000;
     const value = stored.value;
-    if (Date.now() - stored.at >= 2 * pollMs + TODAY_RESULT_GRACE_MS || stored.sourceCredential !== currentSourceCredential(rule)
+    if (now - stored.at >= 2 * pollMs + TODAY_RESULT_GRACE_MS || stored.sourceCredential !== currentSourceCredential(rule)
       || value.window?.startMs !== window.startMs || canonicalTimeZone(value.window?.timezone) !== canonicalTimeZone(window.timezone)
       || reconciliationScopeFingerprint(rule, value.transitionSegments || []) !== reconciliationScopeFingerprint(value.rule, value.transitionSegments || [])) return null;
     value.todayReadAtMs ??= value.window.endMs; // 这份数真实的读取时刻（页顶「数据截至」用），不是现在
@@ -4337,20 +4335,21 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     // ---- 每日利润页 A（设计稿 #118 §9）：整页一次读；一行一天的计算明细点开才读 ----
     // 单日和多日都从账本或已确认的今日结果汇总，同一行的收入和成本使用同一批数据。
     async profitPage(rawInput = {}, { cacheOnly = false, passive = false, refreshToday = false, forceToday = false, nowMs = Date.now() } = {}) {
-      const input = await sinceInput(rawInput);
+      const tz = businessTimeZone(), now = nowMs;
+      const input = await sinceInput(rawInput, { now, timezone: tz });
       // 浏览器的钟比服务器快一点（几分钟以内）不能整页报错：自选范围的终点当成「到现在」；快得多才是真的选了以后的时间
       if (input.preset === "custom" && Number.isFinite(Number(input.endMs)) && Number(input.endMs) > nowMs && Number(input.endMs) - nowMs <= CLOCK_SKEW_MS) input.endMs = nowMs;
       // 多天范围逐天相加（dailyProfitResults）；一天的范围（今天、昨天、选一天）照旧整窗读一次
       // 在绑的绑定 + 范围里解绑的（解绑那天在范围的第一天或以后）：解绑后以前的数留在页面里、算进合计（用户 10-30 定）
-      const tz = businessTimeZone(), now = nowMs;
       const window = resolveReconciliationWindow({ ...input, timezone: tz }, now);
-      const profitWindow = ["today", "yesterday", "7d", "30d"].includes(window.preset) ? window : null;
+      const labels = dayLabelsOf(window, tz, now);
+      const profitWindow = window.preset !== "custom" || rawInput.preset === "since" ? window : null;
       const windowOf = (rule) => profitWindow ? profitRuleWindow(profitWindow, rule.timezone, now)
         : resolveReconciliationWindow({ ...input, timezone: rule.timezone }, now);
       const allRules = currentAccountingRules(await repository.listRules({ includeArchived: true }));
       const archivedInRange = allRules.filter((rule) => {
         if (!rule.archivedAt || rule.archivedAtMs == null || !archivedSettleable(rule)) return false;
-        const w = windowOf(rule);
+        const w = profitWindow ? profitRuleWindow(profitWindow, rule.timezone, now, true) : windowOf(rule);
         return !!accountingWindow(rule, w);
       });
       const archivedRuleIds = archivedInRange.map((rule) => rule.id);
@@ -4367,15 +4366,14 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           markPageViewing();
           liveProfitView.at = Date.now();
           const ids = liveRules.map((rule) => rule.id).sort();
-          await runBackground(`profit-live|${ids.join(",")}`, () => api.queryRules({ preset: "today", ruleIds: ids }, {
-            mode: "evaluate", force: forceToday, liveRevenue: true, origin: "page-live", archivedRuleIds,
+          await runBackground(`profit-live|${dayKeyInTz(now, tz)}|${ids.join(",")}`, () => api.queryRules({ preset: "today", ruleIds: ids }, {
+            mode: "evaluate", force: forceToday, liveRevenue: true, origin: "page-live", archivedRuleIds, nowMs,
           }), { slot: false });
         }
       }
-      const daily = await dailyProfitResults(input, [...allRules.filter((rule) => !rule.archivedAt && rule.enabled), ...archivedInRange], nowMs, { cacheOnly, passive, profitWindow });
+      const daily = await dailyProfitResults(input, [...allRules.filter((rule) => !rule.archivedAt && rule.enabled), ...archivedInRange], nowMs, { cacheOnly, passive, profitWindow, businessLabels: labels });
       // 「没算进利润的上游成本」只在单天范围显示：多天范围只读得到现读那几天，和页面别处对不上
-      const response = daily ? daily.response : await api.queryRules(input, { mode: "evaluate", force: true, origin: "manual", noLivePast: true, archivedRuleIds, cacheOnly, passive, nowMs, profitWindow });
-      const labels = dayLabelsOf(window, tz, now);
+      const response = daily?.response ?? await api.queryRules(input, { mode: "evaluate", force: true, origin: "manual", noLivePast: true, archivedRuleIds, cacheOnly, passive, nowMs, profitWindow });
       const candidates = daily ? daily.results : response.results;
       const allDayFacts = daily?.dayFacts ?? (labels.length && candidates.length ? await readAccountingFacts(candidates.map((row) => row.rule), labels[0], labels.at(-1)) : []);
       const excludedDays = daily?.excludedDays ?? new Map();
@@ -4416,7 +4414,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const live = daily ? daily.liveKeys : new Map(labels.length === 1 && labels[0] === todayLabel ? results.filter((row) => row.upstreamKeys?.length).map((row) => [row.rule.id, row.upstreamKeys]) : []);
         keyData = { fixed, live };
       }
-      const page = buildProfitPage({ results, dayFacts, window, now, tz, excludedDays, liveResults: daily?.liveResults, stationOf: upstreamStation, stickyDays, keyData,
+      const countedDaysByRule = new Map();
+      const page = buildProfitPage({ results, dayFacts, window, now, tz, excludedDays, liveResults: daily?.liveResults, stationOf: upstreamStation, stickyDays, keyData, countedDaysByRule,
         heldDays, partialDays: daily ? daily.partialDays : new Map(),
         lastSaleOf: window.preset === "today" ? (ruleIds) => lastSaleAtOf(rt._saleSeen || new Map(), ruleIds, dayKeyInTz(now, tz)) : null });
       if (!daily && labels.length === 1 && labels[0] < page.today && page.rows.some((row) => !row.billingComplete)) notCountedDays.count = 1;
@@ -4515,17 +4514,18 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         previousCents = cents;
         return { date: day, incomeCny: dailyCny };
       });
-      const adminParts = dayFacts.filter((fact) => fact.billDate < todayLabel && counted.some((row) => row.ruleIds.includes(fact.ruleId)))
+      const adminParts = dayFacts.filter((fact) => fact.billDate < todayLabel && countedDaysByRule.get(fact.ruleId)?.has(fact.billDate))
         .map((fact) => fact.adminUsageUsd == null ? null : fact.adminUsageUsd * (fact.revenueRate ?? 1));
-      if (labels.includes(todayLabel)) for (const result of daily ? daily.liveResults.values() : includedResults) {
-        if (!countsInSummary(result)) continue;
+      if (labels.includes(todayLabel)) for (const result of todayResults) {
+        if (!countedDaysByRule.get(result.rule.id)?.has(todayLabel)) continue;
         const amount = result.downstream?.adminUsageAmountUsd;
         adminParts.push(amount == null ? null : amount * (result.rates?.income?.cnyPerUsd ?? 1));
       }
       const adminUsageCny = adminParts.length && adminParts.every((amount) => amount != null) ? r2(adminParts.reduce((sum, amount) => sum + amount, 0)) : null;
       const complete = incomeCny != null && notCountedDays.count === 0 && page.rows.every((row) => row.billingComplete);
-      const differentBillingWindow = profitWindow && labels.length && includedResults.some(({ rule }) =>
-        dayStartInTz(labels[0], rule.timezone) !== window.startMs);
+      const billingZones = new Set(includedResults.map(({ rule }) => rule.timezone));
+      const differentBillingWindow = profitWindow && [...billingZones].some((zone) => !sameTimeZone(zone, tz) &&
+        labels.some((day) => [day, shiftDayLabel(day, 1)].some((edge) => dayStartInTz(edge, zone) !== dayStartInTz(edge, tz))));
       const financialSummary = { incomeCny, upstreamCostCny, fixedCostCny: r2(fixedCostCny), ...summary,
         totalCostCny: upstreamCostCny == null ? null : r2(upstreamCostCny + fixedCostCny), profitCny: summary.netProfitCny, marginPct: summary.netMarginPct,
         incomeDaily, adminUsageCny, resoldCny: null, resoldKeys: resoldAdminKeysOf(ownStation()).map((key) => ({ ...key, usd: null, cny: null })),
@@ -4572,8 +4572,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         // 业务日已结束但规则日还没结束时，不能把那段实时数当作历史明细。
         if (!today && endMs > now) {
           const window = { preset: "custom", startMs, endMs, timezone: rule.timezone };
-          const result = pendingResult(rule, window, issueText("WAITING_FOR_BILL"));
-          result.health.code = "WAITING_FOR_BILL";
+          const result = pendingResult(rule, window, issueText("WAITING_FOR_BILL"), { code: "WAITING_FOR_BILL" });
           pieces.push({ rule, result, entry: null });
           continue;
         }
@@ -4634,8 +4633,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       return repository.listSegments(id);
     },
     async queryRules({ ruleIds = null, ...rawInput } = {}, options = {}) {
-      const input = await sinceInput(rawInput);
-      const windowOf = (rule, now) => options.profitWindow ? profitRuleWindow(options.profitWindow, rule.timezone, now)
+      const requestedAt = options.nowMs ?? Date.now();
+      const input = await sinceInput(rawInput, { now: requestedAt });
+      const windowOf = (rule, now, wholeDays = false) => options.profitWindow ? profitRuleWindow(options.profitWindow, rule.timezone, now, wholeDays)
         : resolveReconciliationWindow({ ...input, timezone: rule.timezone }, now);
       // 减压 PR：页面来读实时窗口（今天/近 7 天/本月），就是「有人在看」的信号——不额外发请求，借用页面本来就有的轮询；
       // 空闲后第一次又来，at 刷成现在，下一轮轮询就不再当没人看，所有渠道都现问
@@ -4647,7 +4647,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         const knownRules = await repository.listRules({ includeArchived: true });
         const accountingRules = currentAccountingRules(knownRules);
         const rules = knownRules.filter((rule) => !rule.archivedAt);
-        const overlaps = (rule) => !hasRotation(rule) || !!accountingWindow(rule, windowOf(rule, options.nowMs ?? Date.now()));
+        const overlaps = (rule) => !hasRotation(rule) || !!accountingWindow(rule, windowOf(rule, requestedAt, true));
         const current = accountingRules.filter((rule) => !rule.archivedAt && overlaps(rule));
         // 每日利润页带上已解绑的绑定（解绑后以前的数留在页面里、算进合计）：只读计算，不观测、不写库
         const archivedPick = accountingRules.filter((rule) => rule.archivedAt && archivedSettleable(rule) && overlaps(rule)
@@ -4658,7 +4658,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           : current.filter((rule) => rule.enabled)), ...archivedPick];
         const ownerRegistry = await ownerRegistryFor(rules, selected, { knownRules, observe: options.mode !== "evaluate", poll: options.origin === "page-live", cacheOnly: options.cacheOnly === true, accountingRules });
         const billingSource = ownerRegistry.billingSource;
-        const now = options.nowMs ?? Date.now();
+        const now = requestedAt;
         const respond = async (rows) => {
           await syncOptionUnreadableSince(rules, { observe: options.mode !== "evaluate" });
           return readResponse(knownRules, rules, await withSettlementNotices(rows, now), ownerRegistry, input, now);
@@ -4671,7 +4671,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           const live = isLiveReconciliationPreset(input.preset);
           const window = windowOf(rule, live && options.nowMs == null ? Math.max(now, Date.now()) : now);
           if (options.profitWindow && (window.startMs >= window.endMs || window.preset === "yesterday" && window.endMs > now)) {
-            return pendingResult(rule, window, issueText("WAITING_FOR_BILL"));
+            return pendingResult(rule, window, issueText("WAITING_FOR_BILL"), { code: "WAITING_FOR_BILL" });
           }
           // 每日利润页：只有今天是实时的。过去的一整天只读账本，没固定就给「还在读取」和它的原因，不去现读上游和自营站点
           if (options.noLivePast && billDayOf(window) && window.endMs <= (options.nowMs ?? Date.now()) && reconciliationAccountingStart(rule) < window.endMs) {
@@ -4680,12 +4680,10 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
               const stateRow = (await manualStates()).find((item) => item.ruleId === rule.id && item.billDate === billDayOf(window));
               if (rotationBlocksWindow(rule, window)) {
                 const issue = { ...rule.keyIssue, detail: issueText(rule.keyIssue.code) };
-                const result = pendingResult(rule, window, issue.detail, { issues: [issue] });
-                return { ...result, health: { ...result.health, code: issue.code } };
+                return pendingResult(rule, window, issue.detail, { issues: [issue], code: issue.code });
               }
               const code = stateRow?.manualReason || stateRow?.retryReason || "WAITING_FOR_BILL";
-              const result = pendingResult(rule, window, issueText(code));
-              return { ...result, health: { ...result.health, code } };
+              return pendingResult(rule, window, issueText(code), { code });
             }).catch((err) => (err?.code === "HISTORY_UNAVAILABLE" ? storageFailedResult(rule, window, err.code) : null));
           }
           // 手动「重新读取」一个已经结束的整天：走结账（settle），和轮询回看同一条路；结不成只更新原因，不推后自动的退避（计划 C2a 2.5）
@@ -4699,10 +4697,10 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
           // 只读缓存：不去读，拿轮询最近一次读到的「今天」；没有（还没轮到、读还在路上、太旧）就给「还在读取」，页面过一会儿再来要
           if (options.cacheOnly) {
             // 只含今天的范围（今天、每月 1 号的本月、绑定都是今天才绑的开始算以来、只选今天的自选）都按今天处理；别的没有可取的缓存
-            const todayWindow = resolveReconciliationWindow({ preset: "today", timezone: rule.timezone }, Math.max(now, Date.now()));
-            if (window.startMs !== todayWindow.startMs || window.endMs < Date.now() - LIVE_END_SLACK_MS) return Promise.resolve(pendingResult(rule, window, issueText("PENDING")));
+            const todayWindow = resolveReconciliationWindow({ preset: "today", timezone: rule.timezone }, now);
+            if (window.startMs !== todayWindow.startMs || window.endMs < now - LIVE_END_SLACK_MS) return Promise.resolve(pendingResult(rule, window, issueText("PENDING")));
             if (!options.passive) markPageViewing();
-            return Promise.resolve(todayFromPoll(rule, todayWindow) || readingResult(rule, window));
+            return Promise.resolve(todayFromPoll(rule, todayWindow, now) || readingResult(rule, window));
           }
           return inspectRule(rule.id, window, { ...(attempt === 1 ? options : { ...options, force: false }), ...(rule.archivedAt ? { mode: "evaluate" } : {}), ownerRegistry }).catch((err) => {
             // 列出规则后才被停止的规则从本轮结果中去掉，不能让整个多规则查询失败。

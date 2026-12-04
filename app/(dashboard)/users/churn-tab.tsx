@@ -77,7 +77,8 @@ export function ChurnTab({
     { key: "balance", label: C.cols.balance, num: true, render: (r) => money(r.balanceUsd, rate) },
     { key: "model", label: C.cols.model, render: (r) => (r.model ? <span className="jy-users-model" title={r.model}>{r.model}</span> : <span className="jy-muted">{C.noModel}</span>) },
   ];
-  const empty = searching ? C.noMatch : list.counts.only.all === 0 && !returnedOnly ? (page.ready.down || page.ready.churn ? C.empty : C.notReady) : C.noOnly;
+  const empty = returnedOnly && !page.ready.returned ? C.notReady
+    : searching ? C.noMatch : list.counts.only.all === 0 && !returnedOnly ? (page.ready.down || page.ready.churn ? C.empty : C.notReady) : C.noOnly;
   const pager = list.total > 0 && (
     <div className="jy-users-pager">
       <span className="jy-caption">{COPY.users.pageNote(list.total, list.pageSize)}</span>

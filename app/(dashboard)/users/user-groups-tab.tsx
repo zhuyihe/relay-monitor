@@ -20,7 +20,7 @@ export type GroupQuery = { q: string; channelGroup: string; active: boolean; sor
 function GroupDetails({ row, groups, rate }: { row: UserGroupRow; groups: UserGroup[] | null; rate: number }) {
   if (groups == null) return <p className="jy-ug-empty">{row.total == null ? "分组消费尚未读取，当前余额仍可查看。" : "分组明细正在更新，用户总消费保持主站金额。"}</p>;
   if (!groups.length) return <p className="jy-ug-empty">所选时间内没有分组消费。</p>;
-  return <table className="jy-ug-details" aria-label={`${row.username} 的渠道分组消费`}><thead><tr><th>渠道分组</th><th>消费金额</th><th>占用户总消费</th><th>请求数</th></tr></thead><tbody>{groups.map(group => <tr key={group.name || "__unknown"}>
+  return <table className="jy-ug-details" aria-label={`${row.username} 的渠道分组消费`}><thead><tr><th>渠道分组</th><th>消费金额</th><th>占用户总消费</th><th>请求数</th></tr></thead><tbody>{groups.map(group => <tr key={group.name != null ? `g:${group.name}` : group.pending ? "__pending" : "__unknown"}>
     <td><span className="jy-ug-group-name">{group.name || (group.pending ? "明细待补齐" : "未归类")}</span>{group.name != null && <span className="jy-ug-ratio">当前倍率 <b className="jy-num">{group.ratio == null ? EMPTY : `${group.ratio.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}×`}</b>{group.ratioSource === "user" && <Tooltip title="主站为该客户的用户分组单独设置了这个倍率，优先于渠道分组的默认倍率。"><span className="jy-ug-ratio-special" tabIndex={0}>专属</span></Tooltip>}</span>}</td><td className="jy-num">{money(group.amount, rate)}</td>
     <td><span className="jy-ug-share"><i aria-hidden="true"><b style={{ width: `${group.share * 100}%` }} /></i>{formatPct(group.share)}</span></td><td className="jy-num">{group.requests == null ? EMPTY : formatInt(group.requests)}</td>
   </tr>)}</tbody></table>;

@@ -219,7 +219,6 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
           if (seen.has(id)) throw invalid("pending-page-overlap");
           seen.add(id); fresh.push(row);
         }
-        if (items.length && !fresh.length) throw invalid("pending-page-not-advancing");
         // 采样的流水线（错误日志）：窗口超过 samplePages 页就只读分层挑的几页（见 samplePlan），每页的条数照 total 算得出来，对不上就是窗口里的日志在读的时候变了
         const plan = kind.samplePages && total != null ? samplePlan(total, kind.samplePages) : null;
         if (plan) {
@@ -242,7 +241,7 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
       }
       return result();
     } catch (error) {
-      const paginationMismatch = ["pending-page-not-advancing", "pending-page-overlap", "pending-count-mismatch"].includes(error?.code);
+      const paginationMismatch = ["pending-page-overlap", "pending-count-mismatch"].includes(error?.code);
       if (paginationMismatch || error?.code === "invalid-log-row") {
         if (paginationMismatch && pending) {
           await store.discardPending(own.id, { fromMs: coveredTo, expectedRevision: pending.revision });

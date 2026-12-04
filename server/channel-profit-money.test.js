@@ -401,7 +401,7 @@ test("规则时区先过午夜时，滚动范围保留仍属主站今天的同�
   rule.timezone = "Asia/Tokyo";
   await settle(f, ["2026-10-10T23:30:00", "2026-10-11T23:30:00"]);
   assert.equal(f.costOn("2026-10-11").length, 1);
-  for (const preset of ["today", "7d", "30d"]) {
+  for (const preset of ["today", "7d", "30d", "month", "since"]) {
     const page = await f.rt.reconciliation.profitPage({ preset }, { cacheOnly: true });
     const [row] = page.rows, today = row.daily.find((day) => day.day === "2026-10-11");
     assert.deepEqual([today.incomeUsd, today.actualCostMain, today.grossUsd], [2 * DAY, DAY, DAY]);
@@ -409,6 +409,107 @@ test("规则时区先过午夜时，滚动范围保留仍属主站今天的同�
     assert.equal(row.keys[0].costMain, row.actualCostMain);
     assert.ok(page.financialSummary.warningCodes.includes("billing_timezones"));
   }
+});
+
+test("上海月初看本月和开始算以来，UTC 尚未结束的账单不变成零成本", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9, 10], channelKey: { 1: 9, 2: 10 } });
+  await f.at("2026-05-01T10:00:00");
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1, 2] });
+  const utc = f.repository.tables.rules.find((rule) => Number(rule.token_id) === 9);
+  utc.timezone = "UTC";
+  await f.round("2026-05-02T01:00:00");
+  for (const preset of ["month", "since"]) {
+    const page = await f.rt.reconciliation.profitPage({ preset }, { cacheOnly: true });
+    const row = page.rows.find((item) => item.ruleIds.includes(utc.id));
+    assert.equal(page.range.startMs, SH("2026-05-01T00:00:00"));
+    assert.deepEqual([row.counted, row.incomeUsd, row.actualCostMain], [false, null, null]);
+    assert.deepEqual([page.accountingTotals.income, page.accountingTotals.actual], [2 * (DAY + 3600), DAY + 3600]);
+    assert.equal(page.financialSummary.complete, false);
+  }
+});
+
+test("本月第一天不累计仍在上月的 UTC 规则的管理员自用", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9, 10], channelKey: { 1: 9, 2: 10 } });
+  await f.at("2026-04-30T10:00:00");
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1, 2] });
+  f.repository.tables.rules.find((rule) => Number(rule.token_id) === 9).timezone = "UTC";
+  const api = f.rt.reconciliation, query = api.queryRules.bind(api);
+  t.mock.method(api, "queryRules", async (...args) => {
+    const answer = await query(...args);
+    for (const row of answer.results) {
+      if (row.downstream) row.downstream.adminUsageAmountUsd = row.rule.timezone === "UTC" ? 500 : 25;
+    }
+    return answer;
+  });
+  await f.at("2026-05-01T02:00:00");
+  const page = await api.profitPage({ preset: "month" });
+  assert.equal(page.financialSummary.adminUsageCny, 25);
+  assert.deepEqual(page.rows.map((row) => row.counted).sort(), [false, true]);
+});
+
+test("上海凌晨保留尚未开始的 UTC 轮换规则，返回待核算而非已完整", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9, 10], channelKey: { 1: 9, 2: 10 } });
+  await f.at("2026-10-10T10:00:00");
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1, 2] });
+  const utc = f.repository.tables.rules.find((rule) => Number(rule.token_id) === 9);
+  utc.timezone = "UTC";
+  utc.rotation_start_ms = SH("2026-10-10T10:00:00");
+  await f.round("2026-10-11T01:00:00");
+  const api = f.rt.reconciliation;
+  const page = await api.profitPage({ preset: "today" }, { cacheOnly: true });
+  const row = page.rows.find((item) => item.ruleIds.includes(utc.id));
+  assert.deepEqual([row.counted, row.actualCostMain, row.billingComplete, row.reading], [false, null, false, true]);
+  assert.equal(page.financialSummary.complete, false);
+  const tz = "Asia/Shanghai", now = f.state.now;
+  const { results } = await api.queryRules({ preset: "today" }, { cacheOnly: true, mode: "evaluate", nowMs: now,
+    profitWindow: { preset: "today", timezone: tz, startMs: SH("2026-10-11T00:00:00"), endMs: now } });
+  assert.equal(results.find((item) => item.rule.id === utc.id).health.code, "WAITING_FOR_BILL");
+});
+
+test("同一个请求跨零点仍可读取锁定日的轮询缓存", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9], channelKey: { 1: 9 } });
+  await f.at("2026-10-10T10:00:00");
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
+  await f.round("2026-10-10T23:59:58");
+  const nowMs = f.state.now;
+  f.state.now += 3000;
+  const page = await f.rt.reconciliation.profitPage({ preset: "today" }, { cacheOnly: true, nowMs });
+  assert.equal(page.today, "2026-10-10");
+  assert.deepEqual([page.accountingTotals.income, page.accountingTotals.actual], [2 * (DAY - 2), DAY - 2]);
+});
+
+test("长于两分钟且跨零点的今日刷新使用请求时点，读回的结果仍计入", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9], channelKey: { 1: 9 } });
+  await f.at("2026-10-10T10:00:00");
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
+  await f.at("2026-10-10T23:59:58");
+  const nowMs = f.state.now, fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (new URL(input).pathname === "/api/log/self/stat") f.state.now = nowMs + 180000;
+    return fetch(input, init);
+  });
+  const page = await f.rt.reconciliation.profitPage({ preset: "today" }, { cacheOnly: true, refreshToday: true, nowMs });
+  assert.ok(f.state.now - nowMs > 120000);
+  assert.equal(page.today, "2026-10-10");
+  assert.deepEqual([page.accountingTotals.income, page.accountingTotals.actual], [2 * (DAY - 2), DAY - 2]);
+});
+
+test("跨夏令时变化的滚动范围，在首日偏移相同的情况下仍提示账单时区不同", async (t) => {
+  const previous = process.env.BUSINESS_TIME_ZONE;
+  process.env.BUSINESS_TIME_ZONE = "Europe/London";
+  t.after(() => {
+    if (previous == null) delete process.env.BUSINESS_TIME_ZONE;
+    else process.env.BUSINESS_TIME_ZONE = previous;
+  });
+  const f = await setup(t, { upstreamType: "newapi", keys: [9], channelKey: { 1: 9 } });
+  await f.at("2026-03-25T18:00:00");
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
+  f.repository.tables.rules[0].timezone = "UTC";
+  await f.round("2026-03-31T18:00:00");
+  const page = await f.rt.reconciliation.profitPage({ preset: "7d" }, { cacheOnly: true });
+  assert.equal(page.range.startMs, Date.parse("2026-03-25T00:00:00Z"), "起始日伦敦和 UTC 同时开始");
+  assert.ok(page.counts.countedChannels > 0);
+  assert.ok(page.financialSummary.warningCodes.includes("billing_timezones"));
 });
 
 test("手动选 Key 兜底只在没配读取服务时判：配了读取服务的站点不判「Key 没有用量」", async (t) => {

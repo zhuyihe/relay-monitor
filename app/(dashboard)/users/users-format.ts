@@ -39,7 +39,7 @@ export type UsersPage = {
   balanceSyncedMs?: number; todaySyncedMs?: number | null; statsSyncedMs?: number; refreshIntervalMs?: number; syncErrors?: string[];
   ready: { backfillDone?: boolean; week?: boolean; compare?: boolean; churn?: boolean; down?: boolean; balance?: boolean; prepaidCompare?: boolean };
   availableDays: number; fresh: boolean;
-  backfill: { done: boolean; core?: boolean; days: number; total: number };
+  backfill: { done: boolean; core?: boolean; cursorMs?: number | null; days: number; total: number };
   big: { ready: boolean; mode?: BigUsersMode; revision?: number; ids: number[]; count: number };
   summary: {
     todayCost: number; yesterdaySameTime: number; weekCost: number; closedWeekCost: number; prevWeekCost: number; weekUsers: number; closedWeekUsers: number; prevWeekUsers: number;
@@ -217,7 +217,7 @@ export type ChurnRow = {
 export type ChurnPage = {
   starting?: boolean; asOf: number; syncedMs: number; tz: string; rate: number; ownStationId: string; fresh: boolean;
   backfill: UsersPage["backfill"];
-  ready: { down: boolean; churn: boolean; today: boolean; retention: boolean; retentionPrev: boolean; available: number };
+  ready: { down: boolean; churn: boolean; returned: boolean; today: boolean; retention: boolean; retentionPrev: boolean; available: number };
   // 今天明显少了比到几点（上一个整点，毫秒）；还判不了是 null
   sameUntilMs: number | null;
   summary: {
@@ -279,7 +279,7 @@ export function churnKpis(page: ChurnPage): Kpi[] {
   out.push({ key: "retention", title: C.kpiRetention, titleHint: C.kpiRetentionHint, value: retValue, sub: retSub });
   out.push({
     key: "returned", title: C.kpiReturned, titleHint: C.kpiReturnedHint,
-    value: r.churn ? C.count(s.returned.count) : EMPTY, sub: !r.churn ? C.afterFill : s.returned.count > 0 ? "" : C.returnedNone,
+    value: r.returned ? C.count(s.returned.count) : EMPTY, sub: !r.returned ? C.afterFill : s.returned.count > 0 ? "" : C.returnedNone,
   });
   return out;
 }
@@ -287,7 +287,7 @@ export function churnKpis(page: ChurnPage): Kpi[] {
 export type ReturnedPart = { kind: "text"; text: string } | { kind: "user"; id: number; name: string } | { kind: "list"; text: string };
 export function returnedParts(page: ChurnPage): ReturnedPart[] {
   const { count, top } = page.summary.returned, rate = page.rate, C = COPY.churn;
-  if (!page.ready.churn || count === 0) return [];
+  if (!page.ready.returned || count === 0) return [];
   if (count > top.length) return [{ kind: "list", text: C.returnedMore(top[0].username, count) }];
   const spend = money(top.reduce((total, item) => total + item.spend, 0), rate);
   const names: ReturnedPart[] = top.flatMap((item, index) => [...(index ? [{ kind: "text", text: "、" } as ReturnedPart] : []), { kind: "user", id: item.id, name: item.username } as ReturnedPart]);

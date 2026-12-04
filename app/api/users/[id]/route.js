@@ -10,5 +10,6 @@ export const GET = withAuth(async (request, rt, { id }) => {
   const detail = await userDetail(rt, ops, store, id);
   if (detail.unset) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   if (detail.notFound) return json({ error: "找不到这个用户", code: "USER_NOT_FOUND" }, 404);
+  if (detail.starting) return json({ code: "USER_DATA_UNAVAILABLE" }, 503);
   return json(detail);
 });

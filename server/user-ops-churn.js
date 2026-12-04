@@ -110,6 +110,7 @@ export async function churnResponse(rt, ops, store, params, { now = Date.now(), 
   if (page.basicOnly) return { starting: true };
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
+  const { id, authVersion } = own, gen = rt._userOpsGen;
   const tz = businessTimeZone();
   const cache = rt._userOpsPageCache;
   if (!cache || cache.payload.ownStationId !== own.id || page.ownStationId !== own.id) return { starting: true };
@@ -136,7 +137,8 @@ export async function churnResponse(rt, ops, store, params, { now = Date.now(), 
   ]);
   const current = ownStationOf(rt);
   if (!current) return { unset: true };
-  if (current.id !== own.id || rt._userOpsPageCache !== cache) return { starting: true };
+  if (current.id !== id || current.authVersion !== authVersion || rt._userOpsGen !== gen
+    || rt._userOpsPageCache?.payload?.ownStationId !== id) return { starting: true };
   if (requestedModels) rt._userOpsChurnModels = { key: modelKey, ...requestedModels };
   const models = rt._userOpsChurnModels?.key === modelKey ? rt._userOpsChurnModels : null;
   const query = { only: params.get("only"), big: params.get("big") === "1", q: params.get("q"), page: params.get("page") };

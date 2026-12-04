@@ -95,6 +95,32 @@ test("上游读取在途时删除、停用或换地址和凭据，完成后不�
   });
 });
 
+test("保存上游花费状态期间清理旧站，换地址后仍重新回补 30 天", async (t) => {
+  const s = station("a"), saving = Promise.withResolvers(), release = Promise.withResolvers();
+  const h = harness(t, { stations: [s] });
+  h.rt.upstreamSpend = h.spend;
+  h.rt._upstreamSpendStore = h.store;
+  let lock = Promise.resolve();
+  h.rt.store.withStationLocks = (_ids, write) => (lock = lock.then(write));
+  const saveState = h.store.saveState.bind(h.store);
+  t.mock.method(h.store, "saveState", async (...args) => {
+    saving.resolve();
+    await release.promise;
+    return saveState(...args);
+  });
+  const tick = h.spend.tick();
+  await saving.promise;
+  s.baseUrl = "https://new.test";
+  const forgotten = forgetUpstreamSpend(h.rt, s.id);
+  release.resolve();
+  assert.equal((await tick)[0].outcome, "skipped");
+  await forgotten;
+  assert.equal(h.spend.stateOf(s.id), null);
+  assert.equal(h.store.states.has(s.id), false);
+  assert.equal((await h.spend.tick())[0].outcome, "read");
+  assert.deepEqual([h.calls[1].from, h.calls[1].to], ["2026-09-24", "2026-10-23"]);
+});
+
 test("已有的上游上线后补 30 天：一个补完再补下一个，中间隔开，同一时刻只有一个请求在跑", async (t) => {
   const h = harness(t, { stations: [station("a"), station("b"), station("c")] });
   await h.spend.load();

@@ -35,23 +35,37 @@ function withToday(daily, recentHours, snapshot, tz) {
 
 const emptyHint = (own, rate, now, selection) => ({ starting: true, asOf: now, syncedMs: null, tz: businessTimeZone(), rate, ownStationId: own.id, backfill: { done: false, days: 0, total: USER_OPS.BACKFILL_DAYS }, users: [], trend: [], big: { ready: selection?.mode === "manual", mode: selection?.mode ?? "auto", revision: selection?.revision ?? 0, ids: [], count: 0 }, summary: null, ready: {} });
 
+function userPageSourceCheck(rt, { id, authVersion }) {
+  const gen = rt._userOpsGen;
+  return () => {
+    const current = ownStationOf(rt);
+    if (!current) return { unset: true };
+    if (current.id !== id || current.authVersion !== authVersion || rt._userOpsGen !== gen) return { starting: true };
+    return null;
+  };
+}
+
 // 重启后先用库里的名单；已有后台结果时可以在换日后用本地小时用量重建。
 export async function localUsersPage(rt, ops, store, { now = Date.now() } = {}) {
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
+  const sourceProblem = userPageSourceCheck(rt, own);
   const rate = rateSnapshotOf(own).cnyPerUsd;
   const paused = rt.store.settings?.userOpsEnabled === false;
   const directory = await userDirectoryOf(rt, store, own.id);
   const selection = await currentUserSelection(rt, store, own.id, now, directory);
-  const current = ownStationOf(rt);
-  if (!current) return { unset: true };
-  if (current.id !== own.id) return { starting: true };
+  const problem = sourceProblem();
+  if (problem) return problem;
   const cache = rt._userOpsPageCache;
   let last = cache?.payload;
   const sameDay = last?.ownStationId === own.id && dayKeyInTz(now, last.tz) === last.today;
   if (directory && (!sameDay && ops.getView()?.stationId === own.id
     || sameDay && ((last.big?.revision ?? 0) !== selection.revision || cache.directoryAt !== directory.at))) {
     last = await usersPage(rt, ops, store, { now });
+    const problem = sourceProblem();
+    if (problem) return problem;
+    if (last.unset || last.starting) return last;
+    if (last.ownStationId !== own.id) return { starting: true };
   }
   if (last?.ownStationId === own.id && dayKeyInTz(now, last.tz) === last.today) {
     return { ...last, rate, paused, syncErrors: rt._userOpsSyncErrors || [], balanceSyncedMs: last.balanceSyncedMs ?? last.syncedMs, refreshIntervalMs: (rt.store.settings?.refreshIntervalSec || 60) * 1000, fresh: last.fresh && now - last.syncedMs <= USER_BALANCE.FRESH_MS };
@@ -85,6 +99,7 @@ export function usersResponse(page, params) {
 export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
+  const sourceProblem = userPageSourceCheck(rt, own);
   const rate = rateSnapshotOf(own).cnyPerUsd;
   const view = ops.getView();
   const directory = await userDirectoryOf(rt, store, own.id);
@@ -148,7 +163,9 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   // 历史统计、今日消费、余额各自保留真实同步时间。
   const selection = await currentUserSelection(rt, store, own.id, now, directory);
   const payload = { quotaPerUnit: view.quotaPerUnit, ...buildUsersView({ now, tz, users: directory.users, daily, recentHours, runways: view.users, selection, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: view.statsSyncedMs, todaySyncedMs: today?.at ?? view.statsSyncedMs, balanceSyncedMs: view.balanceAt ?? liveAt };
-  if (ownStationOf(rt)?.id === own.id && ops.getView()?.at === view.at) {
+  const problem = sourceProblem();
+  if (problem) return problem;
+  if (ops.getView()?.at === view.at) {
     rt._userOpsPageCache = { key: `${key}|${selection.revision}`, payload, daily, recentHours, usageAt: liveAt, directoryAt: directory.at };
   }
   return payload;
@@ -199,15 +216,24 @@ export async function userDetail(rt, ops, store, id, { now = Date.now() } = {}) 
   const station = ownStationOf(rt);
   if (!station) return { unset: true };
   const own = { ...station };
+  const sourceProblem = userPageSourceCheck(rt, own);
   const page = await localUsersPage(rt, ops, store, { now });
+  const problem = sourceProblem();
+  if (problem) return problem;
+  if (page.unset || page.starting) return page;
+  if (page.ownStationId !== own.id) return { starting: true };
   const row = page.users?.find((item) => item.id === Number(id));
   const list = (await userDirectoryOf(rt, store, own.id))?.users || [];
+  const directoryProblem = sourceProblem();
+  if (directoryProblem) return directoryProblem;
   const user = list.find((item) => Number(item.id) === Number(id));
   if (!user || user.role >= 10) return { notFound: true };
   if (page.basicOnly) return { id: Number(id), username: user.username, user: row, rate: page.rate, ready: page.ready, backfill: page.backfill };
   const tz = businessTimeZone();
   const grid = dayGrid(now, tz);
   const hours = await store.listUserUsageHours(own.id, user.username, grid.starts[0], now + HOUR_MS);
+  const usageProblem = sourceProblem();
+  if (usageProblem) return usageProblem;
   const series = new Array(grid.days).fill(0), hourMap = new Map();
   for (const item of hours) {
     const i = grid.indexOf(item.hourMs);
@@ -217,7 +243,7 @@ export async function userDetail(rt, ops, store, id, { now = Date.now() } = {}) 
   const points = await store.listUserBalancePoints(own.id, user.id, now - 14 * DAY_MS);
   const detail = buildUserDetail({ now, tz, user, series, hours: hourMap, points });
   const models = page.paused ? { models: null, error: "USER_DATA_DISABLED" } : await userModels(rt, own, user.username, { now });
-  return { ...detail, user: row || null, rate: page.rate, ready: page.ready, backfill: page.backfill, models };
+  return sourceProblem() ?? { ...detail, user: row || null, rate: page.rate, ready: page.ready, backfill: page.backfill, models };
 }
 
 export { HOUR_MS, USERS_VIEW };

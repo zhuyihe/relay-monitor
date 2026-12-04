@@ -66,6 +66,38 @@ test("用户列表：同一份配置并发的读取共用一次；要更晚发�
   assert.deepEqual(lists.map((list) => list.length), [2, 2, 3, 3, 3], "后到的拿到的是那之后发出的读取");
 });
 
+test("限预算的目录翻页失败不影响并发的完整目录，限预算调用可以搭车完整读取", async (t) => {
+  const { own } = incomeFixture(), rt = {};
+  const users = Array.from({ length: 101 }, (_, i) => ({ id: i + 1, username: `user-${i}`, role: 1 }));
+  const firstPage = Promise.withResolvers(), release = Promise.withResolvers();
+  let now = Date.parse("2026-12-01T00:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    if (++calls === 1) { firstPage.resolve(); await release.promise; }
+    return Response.json({ success: true, data: { items: Number(url.searchParams.get("p")) === 2 ? users.slice(100) : users.slice(0, 100), total: users.length } });
+  });
+  let pages = 0;
+  const limited = getOwnUsers(rt, own, { beforePage() {
+    if (++pages === 2) throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
+  } });
+  const failure = assert.rejects(limited, { code: "USER_DATA_BUSY" });
+  await firstPage.promise;
+  now += 1;
+  const queued = getOwnUsers(rt, own, { since: now, beforePage() { assert.fail("排队后应复用完整目录"); } });
+  const full = getOwnUsers(rt, own, { since: now });
+  const shared = getOwnUsers(rt, own, { beforePage() { assert.fail("应复用完整目录"); } });
+  release.resolve();
+  assert.equal((await full).length, 101);
+  assert.equal(await shared, await full);
+  assert.equal(await queued, await full);
+  await failure;
+  assert.equal((await getOwnUsers(rt, own)).length, 101);
+  assert.equal(calls, 3);
+});
+
 // 写错时（缓存只按站点 id 认）这里会一直等着旧地址那次读取：给个超时，让它失败而不是卡住
 test("用户列表：自营站点换了地址，不跟着旧地址那次读取；旧的那次后读完也不写进缓存", { timeout: 5000 }, async (t) => {
   const f = incomeFixture();

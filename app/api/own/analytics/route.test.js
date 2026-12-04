@@ -97,6 +97,20 @@ test("自营业务把今日、昨日和滚动范围直接交给同一个利润�
   }
 });
 
+test("自营业务缓存未到一分钟，跨业务零点也重新计算窗口", async (t) => {
+  const f = fixture(t), { GET } = await ownAnalyticsRoute();
+  const midnight = Date.parse("2026-10-21T00:00:00+08:00");
+  const read = async () => (await GET(new Request("https://local.test/api/own/analytics?range=today"), f.rt)).json();
+  t.mock.timers.setTime(midnight - 1000);
+  const before = await read();
+  assert.equal(before.startMs, midnight - 86400000);
+  assert.equal((await read()).startMs, before.startMs);
+  assert.equal(f.financialReads.length, 1, "同日命中缓存");
+  t.mock.timers.setTime(midnight + 1000);
+  assert.equal((await read()).startMs, midnight);
+  assert.equal(f.financialReads.length, 2);
+});
+
 test("用户目录读不到时，已核实的财务账不被用户分析改写", async (t) => {
   const f = fixture(t, { failUsers: true });
   const { GET } = await ownAnalyticsRoute();

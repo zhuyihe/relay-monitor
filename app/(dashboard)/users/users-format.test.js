@@ -253,7 +253,7 @@ test("用户表的查询串：默认值不写，和接口、地址栏同一套�
 // ---- 流失页签 ----
 const churnPage = (over = {}) => ({
   asOf: NOW, syncedMs: NOW, tz: TZ, rate: 1, ownStationId: "own1", fresh: true, backfill: { done: true, core: true, days: 90, total: 90 },
-  ready: { down: true, churn: true, today: true, retention: true, retentionPrev: true, available: 89 },
+  ready: { down: true, churn: true, returned: true, today: true, retention: true, retentionPrev: true, available: 89 },
   summary: {
     down: { count: 2, loss: 52.26 }, newChurn: { count: 2, monthly: 312.19 },
     retention: { cohort: 15, kept: 13, rate: 13 / 15, prev: { cohort: 12, kept: 11, rate: 11 / 12 } },
@@ -281,7 +281,7 @@ test("月留存下面一句：比上一期高、低、一样；没有上一期�
 });
 
 test("四个数：还判不了的（补数据没补到）写「—」「补满后再算」；没有的写原话", () => {
-  const filling = churnKpis(churnPage({ ready: { down: false, churn: false, today: false, retention: false, retentionPrev: false, available: 3 }, summary: { ...churnPage().summary, retention: null } }));
+  const filling = churnKpis(churnPage({ ready: { down: false, churn: false, returned: false, today: false, retention: false, retentionPrev: false, available: 3 }, summary: { ...churnPage().summary, retention: null } }));
   assert.deepEqual(filling.map((kpi) => kpi.value), [EMPTY, EMPTY, EMPTY, EMPTY]);
   assert.deepEqual(filling.map((kpi) => kpi.sub), [COPY.churn.afterFill, COPY.churn.afterFill, COPY.churn.afterFill, COPY.churn.afterFill]);
   const none = churnKpis(churnPage({ summary: { ...churnPage().summary, down: { count: 0, loss: 0 }, newChurn: { count: 0, monthly: 0 }, returned: { count: 0, top: [] } } }));
@@ -299,7 +299,9 @@ test("回流那一格：一位写「nova 近 7 天花了 ¥48.20」；2–3 位�
   assert.equal(text(many), "a 等 4 个");
   assert.deepEqual(many.map((part) => part.kind), ["list"]);
   assert.deepEqual(returnedParts(returned([], 0)), []);
-  assert.deepEqual(returnedParts(churnPage({ ready: { ...churnPage().ready, churn: false } })), [], "还没补到的不点名");
+  const stillFilling = churnPage({ ready: { ...churnPage().ready, returned: false } });
+  assert.deepEqual(returnedParts(stillFilling), [], "还没补到的不点名");
+  assert.deepEqual([churnKpis(stillFilling).at(-1).value, churnKpis(stillFilling).at(-1).sub], [EMPTY, COPY.churn.afterFill]);
 });
 
 test("流失表里「以前日均 → 最近日均（变化）」和「一天少花多少」；回流的人写「—」", () => {

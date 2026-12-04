@@ -42,7 +42,7 @@ test("没设置自营站点：四个接口都是 400 OWN_STATION_UNSET（页面�
   }
 });
 
-test("后台还没读到过数：整页是 starting（页面写数据补全中），名单 ready: false，抽屉找不到用户是 404 USER_NOT_FOUND", async () => {
+test("后台还没读到过数：整页和名单未就绪，抽屉收到可重试的 503", async () => {
   const rt = fresh();
   const page = await (await list(request("/api/users"), rt)).json();
   assert.equal(page.starting, true);
@@ -53,8 +53,12 @@ test("后台还没读到过数：整页是 starting（页面写数据补全中�
   assert.deepEqual(await (await big(request("/api/users/big"), rt)).json(), emptyBig);
   assert.equal((await (await churn(request("/api/users/churn"), rt)).json()).starting, true, "流失页也是 starting");
   const missing = await one(request("/api/users/7"), rt, { id: "7" });
-  assert.equal(missing.status, 404);
-  assert.equal((await missing.json()).code, "USER_NOT_FOUND");
+  assert.equal(missing.status, 503);
+  assert.equal((await missing.json()).code, "USER_DATA_UNAVAILABLE");
+  await rt._userOpsStore.saveDirectory(own.id, [{ id: 8, username: "known", role: 1, status: 1 }], Date.now());
+  const unknown = await one(request("/api/users/7"), rt, { id: "7" });
+  assert.equal(unknown.status, 404);
+  assert.equal((await unknown.json()).code, "USER_NOT_FOUND");
 });
 
 test("打开概览或流失不采集，手动同步批量读取普通用户余额和今天消费", async (t) => {
@@ -102,10 +106,10 @@ test("关闭采集后仍可读本地数据，首次同步和最新余额都不�
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("没有数据库（rt.pool 空）：不报错，整页是 starting，抽屉 404；没设置自营站点仍是 400", async () => {
+test("没有数据库（rt.pool 空）：整页是 starting，抽屉提示暂不可用；没设置自营站点仍是 400", async () => {
   const rt = { store: { list: () => [own], settings: {}, rules: {}, channels: [] } };
   assert.equal((await (await list(request("/api/users"), rt)).json()).starting, true);
-  assert.equal((await one(request("/api/users/1"), rt, { id: "1" })).status, 404);
+  assert.equal((await one(request("/api/users/1"), rt, { id: "1" })).status, 503);
   assert.equal((await (await churn(request("/api/users/churn"), rt)).json()).starting, true);
   assert.deepEqual(await (await big(request("/api/users/big"), rt)).json(), emptyBig);
   const unset = { store: { list: () => [], settings: {}, rules: {}, channels: [] } };

@@ -65,6 +65,7 @@ test("今天分组领先用量时，近 7 天仍能按已核对的历史分组�
   const all = buildUserGroupPage(input({ live: true, segments: [history, today] }));
   const aliceAll = all.list.rows.find(row => row.username === "alice"), bobAll = all.list.rows.find(row => row.username === "bob");
   assert.equal(aliceAll.groups.reduce((sum, group) => sum + group.amount, 0), aliceAll.total);
+  assert.deepEqual(aliceAll.groups.filter((group) => group.name == null).map(({ pending, amount }) => [pending, amount]), [[false, 1], [true, 2]], "历史未归类与今日待补齐独立展示");
   assert.deepEqual(aliceAll.groups.find(group => group.pending), { name: null, amount: 2, requests: null, ratio: null, ratioSource: null, share: 2 / 12, pending: true });
   assert.deepEqual([bobAll.total, bobAll.pending, bobAll.groups], [1, true, null]);
   const result = buildUserGroupPage(input({ live: true, segments: [history, today] }), { channelGroup: "历史组" });

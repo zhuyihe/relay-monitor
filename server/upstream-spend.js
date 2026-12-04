@@ -101,6 +101,7 @@ export function createUpstreamSpend(rt, {
           ? { status: "denied", source: null, readThrough: null, deniedCode: result.error.code, checkedAt }
           : { status: "ok", source: result.source, readThrough: through, deniedCode: null, checkedAt };
         await store.saveState(station.id, state);
+        if (!current()) return "skipped";
         states.set(station.id, { stationId: station.id, ...state });
         retry.delete(station.id);
         if (!result.error) await store.prune(keepFrom(dayKeyInTz(checkedAt, tz)));
@@ -153,8 +154,7 @@ export function createUpstreamSpend(rt, {
     kickTimer.unref?.();
   }
 
-  function forget(stationId) {
-    revisions.set(stationId, (revisions.get(stationId) || 0) + 1);
+  function clearState(stationId) {
     states.delete(stationId);
     retry.delete(stationId);
   }
@@ -163,7 +163,8 @@ export function createUpstreamSpend(rt, {
     // 刷新余额成功时问一声：这个上游还没读过，就尽快读（第一次读余额成功以后读过去 30 天）
     noteBalanceOk(station) { if (spendReadable(station) && !states.has(station.id)) kick(); },
     stateOf: (stationId) => states.get(stationId) ?? null,
-    forget,
+    forget(stationId) { revisions.set(stationId, (revisions.get(stationId) || 0) + 1); clearState(stationId); },
+    clearState,
     start() {
       if (timer) return;
       timer = setInterval(() => { tick().catch(() => {}); }, UPSTREAM_SPEND.TICK_MS);
@@ -188,6 +189,7 @@ export async function forgetUpstreamSpend(rt, stationId) {
   if (!rt?.pool) return;
   rt.upstreamSpend?.forget(stationId);
   const clear = async () => {
+    rt.upstreamSpend?.clearState(stationId);
     await (rt._upstreamSpendStore ||= new UpstreamSpendStore(rt.pool)).deleteStation(stationId);
     rt.history.setDailySpend(stationId, []);
   };

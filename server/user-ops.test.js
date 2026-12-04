@@ -782,6 +782,24 @@ test("跨零点用本地统计重建用户页，回补期只读已覆盖的近�
   assert.ok(starts[0] >= f.ops.getView().backfill.cursorMs);
 });
 
+test("用户页跨日重建期间切站或清理同站数据，抽屉不读旧站明细", async (t) => {
+  const f = makeSite(t, crowd());
+  await f.step();
+  f.rt._userOpsStore = f.store;
+  const nextDay = dayStartInTz(shiftDayLabel(dayKeyInTz(f.clock.now, businessTimeZone()), 1), businessTimeZone()) + MIN;
+  const readHours = t.mock.method(f.store, "listUserUsageHours", async () => assert.fail("不应读旧站用户用量"));
+  const original = f.store.listUsageHours.bind(f.store);
+  t.mock.method(f.store, "listUsageHours", async (...args) => {
+    const rows = await original(...args);
+    await forgetUserOps(f.rt, own.id);
+    return rows;
+  });
+  const detail = await userDetail(f.rt, f.ops, f.store, 1, { now: nextDay });
+  assert.deepEqual(detail, { starting: true });
+  assert.equal(readHours.mock.callCount(), 0);
+  assert.equal(f.rt._userOpsPageCache, null, "旧视图不写回");
+});
+
 test("今日实时覆盖跨整点用于充值段的余额预测，历史水位仍保持原值", async (t) => {
   const f = makeSite(t, [{ id: 1, username: "alice", balance: 12, burn: 6 }]);
   await f.step();
@@ -1151,6 +1169,48 @@ test("流失页读取期间缓存被清理或自营站被删除，返回就绪�
   assert.deepEqual(await churnPage(f), { unset: true });
 });
 
+test("流失页读取主要模型期间同站刷新分类，不丢掉模型", async (t) => {
+  const f = makeSite(t, churnUsers());
+  await f.stepsTo(10.5);
+  f.site.flow = [flowRow("drop", "gpt-4o", 100)];
+  const fetching = Promise.withResolvers(), release = Promise.withResolvers();
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (new URL(input).pathname === "/api/data/flow") { fetching.resolve(); await release.promise; }
+    return fetch(input, init);
+  });
+  const before = f.rt._userOpsPageCache;
+  const reading = churnPage(f, "", true);
+  await fetching.promise;
+  try {
+    f.clock.now += MIN;
+    await f.ops.refreshLive();
+    assert.notEqual(f.rt._userOpsPageCache, before);
+  } finally { release.resolve(); }
+  const page = await reading;
+  assert.equal(page.starting, undefined);
+  assert.equal(page.list.rows.find((row) => row.username === "drop").model, "gpt-4o");
+});
+
+test("流失页在回补中使用实际连续覆盖的整天，回流保留 37 天门槛", async (t) => {
+  const f = makeSite(t, churnUsers());
+  const tz = businessTimeZone();
+  let completed = 0;
+  for (const [runs, returned] of [[7, false], [15, true]]) {
+    for (; completed < runs; completed += 1) await f.step();
+    const page = await churnPage(f, "only=returned");
+    const cursorMs = f.ops.getView().backfill.cursorMs;
+    const today = dayKeyInTz(f.clock.now, tz);
+    const cursorDay = dayStartInTz(dayKeyInTz(cursorMs, tz), tz);
+    assert.equal(page.backfill.done, false);
+    assert.equal(page.backfill.cursorMs, cursorMs);
+    assert.equal(page.ready.available, (dayStartInTz(today, tz) - cursorDay) / (24 * H) - Number(cursorMs !== cursorDay));
+    assert.equal(page.ready.today, true);
+    assert.equal(page.ready.returned, returned);
+    assert.equal(page.list.counts.only.returned, returned ? 0 : null);
+  }
+});
+
 test("流失页：每位用户主要用的模型来自 /api/data/flow 一个请求，缓存 10 分钟；额度紧时不读、写 BUSY；读失败也不拦页面", async (t) => {
   const f = makeSite(t, churnUsers());
   f.site.flow = [flowRow("drop", "gpt-4o", 100), flowRow("drop", "claude", 30), flowRow("drop", "claude", 30, { channel_id: 2, channel_name: "渠道二" }), flowRow("big1", "gpt-4o", 5)];
@@ -1199,7 +1259,7 @@ test("流失页：每位用户主要用的模型来自 /api/data/flow 一个请�
 
 test("流失页：没读到过数是 starting，没设置自营站点是 unset；过去 7 个整天没补全时今天明显少了不判（ready.today 是 false），别的照常", async (t) => {
   const f = makeSite(t, churnUsers());
-  for (let run = 0; run < 3; run += 1) await f.step();
+  for (let run = 0; run < 2; run += 1) await f.step();
   const page = await churnPage(f);
   assert.deepEqual([page.ready.today, page.ready.churn, page.ready.down], [false, false, false]);
   assert.equal(page.list.counts.only.todayLow, null, "个数写「—」，不是 0");
