@@ -12,7 +12,7 @@ import { createFakeSub2Api } from "./test-support/fake-sub2api.js";
 import { createChannelProfitModule } from "./channel-profit.js";
 import { verifyChannelKeyScope } from "./key-binding.js";
 import { canonicalBillingKey } from "../lib/reconciliation-scope-policy.js";
-import { reconciliationIssue } from "../lib/reconciliation-contract.js";
+import { reconciliationAccountingStart, reconciliationIssue } from "../lib/reconciliation-contract.js";
 
 const SH = (iso) => Date.parse(`${iso}+08:00`);
 const KEY_AGENT_SECRET = "K7m2-xP9q" + "R4t".repeat(10);
@@ -2760,4 +2760,126 @@ test("老绑定从前段证据推断的起点在停算后仍匹配交接日已�
   assert.equal(after.settled, true);
   assert.equal(after.actual.usd, 2 * 14 * 3600);
   assert.deepEqual(after.actual, before.actual);
+});
+
+test("补录起点早于停算规则起点，但新旧占用区间相交时拒绝换 Key", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", channelKey: { 2: 10 } });
+  const ownStationId = f.own.id;
+  await f.profit.start({ ownStationId, channelIds: [2] });
+  const [moving] = await f.rt.reconciliation.listRules();
+  await f.at("2026-10-11T09:00:00");
+  f.channelKey[1] = 9;
+  const { started: [key9] } = await f.profit.start({ ownStationId, channelIds: [1] });
+  await f.round("2026-10-12T10:00:00");
+  await f.profit.stop({ ownStationId, channelIds: [1] });
+  const before = await f.repository.getRule(key9.ruleId, { includeArchived: true });
+  assert.equal(reconciliationAccountingStart(before), SH("2026-10-11T00:00:00"));
+  const booked = f.costOn("2026-10-11").filter((row) => row.rule_id === key9.ruleId);
+  assert.equal(booked.length, 1);
+  await assert.rejects(f.setSourceAndSelect({ ownStationId, channelId: 2, tokenId: 9, changeMode: "rotate",
+    expectedRuleId: moving.id, effectiveAtMs: SH("2026-10-10T12:00:00") }), { code: "KEY_ROTATION_TIME_INVALID" });
+  assert.deepEqual(await f.repository.getRule(key9.ruleId, { includeArchived: true }), before);
+  assert.equal((await f.repository.getRule(moving.id)).tokenId, 10);
+  assert.deepEqual(f.costOn("2026-10-11").filter((row) => row.rule_id === key9.ruleId), booked);
+});
+
+test("Sub2API 固定采购同日交接的两条收入在所有读侧保留，按入账时的成本计法", async (t) => {
+  const f = await setup(t, { upstreamType: "sub2api", channelKey: { 1: 9 } });
+  const ownStationId = f.own.id;
+  await f.store.update(f.supplier.id, { fixedPurchases: [{ amount: 30, days: 30, startDate: "2026-10-10" }] });
+  await f.profit.start({ ownStationId, channelIds: [1] });
+  const [old] = await f.rt.reconciliation.listRules();
+  await f.round("2026-10-11T09:00:00");
+  await f.profit.stop({ ownStationId, channelIds: [1] });
+  f.channelKey[1] = null;
+  f.channelKey[2] = 9;
+  const { ruleId } = await f.profit.selectKey({ ownStationId, channelId: 2, tokenId: 9 });
+  await f.round("2026-10-12T09:00:00");
+  const day = "2026-10-11", startMs = SH(day + "T00:00:00"), endMs = SH("2026-10-12T00:00:00");
+  const facts = f.costOn(day);
+  assert.deepEqual(facts.map((fact) => fact.cost_basis), ["fixed", "fixed"]);
+  for (const basis of ["fixed", "usage"]) {
+    if (basis === "usage") await f.store.update(f.supplier.id, { fixedPurchases: [] });
+    const single = await f.rt.reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true });
+    assert.equal(single.accountingTotals.income, 2 * DAY);
+    assert.equal(single.accountingTotals.actual, 0);
+    const multi = await f.rt.reconciliation.profitPage({ preset: "custom", startMs: startMs - DAY * 1000, endMs });
+    assert.equal(multi.accountingTotals.income, 4 * DAY);
+    const detail = await f.rt.reconciliation.profitDetail({ ruleIds: [old.id, ruleId], day });
+    assert.deepEqual([detail.income.usd, detail.actual.usd, detail.unavailable], [2 * DAY, 0, null]);
+    const dayFacts = await f.rt.reconciliation.financialFacts({ ownStationId, startMs, endMs, tz: old.timezone });
+    assert.equal(dayFacts.reduce((sum, fact) => sum + fact.revenueUsd, 0), 2 * DAY);
+    assert.equal(dayFacts.length, 2);
+  }
+});
+
+test("结束停算确认同步切出受牵连活跃规则，保留前账与待核段，后续重新结账", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", channelKey: { 1: 9, 2: 20 }, keys: [9, 20, 11] });
+  const ownStationId = f.own.id;
+  await f.profit.start({ ownStationId, channelIds: [1, 2] });
+  const rules = await f.rt.reconciliation.listRules();
+  const stopped = rules.find((rule) => rule.tokenId === 9), peer = rules.find((rule) => rule.tokenId === 20);
+  await f.round("2026-10-11T09:00:00");
+  assert.ok(f.costOn("2026-10-10").some((row) => row.rule_id === peer.id));
+  f.channelKey[1] = 20;
+  await f.round("2026-10-11T10:00:00");
+  for (const rule of [stopped, peer]) assert.equal((await f.repository.getRule(rule.id)).keyIssue.code, "KEY_ROTATION_TIME_REQUIRED");
+  await f.profit.stop({ ownStationId, channelIds: [1] });
+  f.channelKey[1] = 11; // 上游不再用同一把 Key，原规则的覆盖可再次核实。
+  await f.at("2026-10-11T11:00:00");
+  await f.profit.selectKey({ ownStationId, channelId: 1, changeMode: "release", expectedRuleId: stopped.id });
+  const [next] = await f.rt.reconciliation.listRules();
+  const oldPeer = await f.repository.getRule(peer.id, { includeArchived: true });
+  assert.deepEqual([next.tokenId, next.rotationStartMs, next.keyIssue], [20, f.state.now, null]);
+  assert.deepEqual(next.channels.map((channel) => channel.channelId), [2]);
+  assert.equal(oldPeer.rotationEndMs, f.state.now);
+  assert.equal(oldPeer.keyIssue.code, "KEY_ROTATION_UNRESOLVED");
+  assert.equal((await f.rt.reconciliation.profitDetail({ ruleIds: [peer.id], day: "2026-10-10" })).settled, true);
+
+  await f.round("2026-10-12T09:00:00");
+  const releasedDay = "2026-10-11";
+  for (const preset of ["yesterday", "month"]) {
+    const page = await f.rt.reconciliation.profitPage({ preset });
+    const row = page.rows.find((item) => item.ruleIds.includes(stopped.id));
+    const cell = row.daily.find((item) => item.day === releasedDay);
+    assert.deepEqual([cell.state, cell.reason], ["attention", "KEY_ROTATION_UNRESOLVED"]);
+  }
+  const detail = await f.rt.reconciliation.profitDetail({ ruleIds: [peer.id], day: releasedDay });
+  assert.deepEqual(detail.unavailable, { code: "KEY_ROTATION_UNRESOLVED", title: "部分账单待确认", detail: "这些日期的费用无法确认，暂不计入利润。" });
+  await f.round("2026-10-13T09:00:00");
+  assert.ok(f.costOn("2026-10-12").some((row) => row.rule_id === next.id));
+  assert.equal((await f.repository.getRule(next.id)).keyIssue, null);
+});
+
+test("月末东京已跨月时历史刷新仍按上海当月登记缺账", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", channelKey: { 1: 9 } });
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
+  const [rule] = await f.rt.reconciliation.listRules();
+  f.repository.tables.rules[0].timezone = "Asia/Tokyo";
+  await f.at("2027-01-31T23:30:00");
+  const result = await f.rt.reconciliation.requestHistory({ preset: "month" });
+  const states = await f.repository.listSettlementStates([rule.id]);
+  assert.equal(result.queued, 31);
+  assert.deepEqual(states.map((state) => state.billDate).sort(),
+    Array.from({ length: 31 }, (_, i) => `2027-01-${String(i + 1).padStart(2, "0")}`));
+});
+
+test("释放停算确认时若仍有停算渠道共用活跃 Key，保留现有的成本覆盖保护", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", channelKey: { 1: 9, 2: 20 }, keys: [9, 20] });
+  const ownStationId = f.own.id;
+  await f.profit.start({ ownStationId, channelIds: [1, 2] });
+  const old = (await f.rt.reconciliation.listRules()).find((rule) => rule.tokenId === 9);
+  await f.round("2026-10-11T09:00:00");
+  f.channelKey[1] = 20;
+  await f.round("2026-10-11T10:00:00");
+  await f.profit.stop({ ownStationId, channelIds: [1] });
+  await f.profit.selectKey({ ownStationId, channelId: 1, changeMode: "release", expectedRuleId: old.id });
+  const [next] = await f.rt.reconciliation.listRules();
+  assert.equal(next.keyIssue.code, "COST_COVERAGE_UNKNOWN");
+  await f.at("2026-10-11T10:01:00");
+  const { results: [live] } = await f.rt.reconciliation.queryRules({ preset: "today", ruleIds: [next.id] }, { mode: "evaluate" });
+  assert.equal(live.calculation.profitUsd, null);
+  f.channelKey[1] = 9;
+  await f.round("2026-10-12T09:00:00");
+  assert.equal((await f.repository.getRule(next.id)).keyIssue, null);
 });

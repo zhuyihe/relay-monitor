@@ -66,8 +66,11 @@ async function readOwnUsers(rt, own, since = 0, beforePage) {
   const inflight = full ?? limited;
   if (inflight) {
     // 进行中的那次发得太早：等它读完再发一次（那时发出的一定不早于这里要的），这期间来的请求都跟这一次
-    return inflight.queued ||= inflight.promise.catch(() => {}).then(() =>
-      readOwnUsers(rt, own, Date.now(), full ? undefined : beforePage));
+    const queued = (inflight.queued ||= {});
+    const next = (queued[lane] ||= { since, promise: inflight.promise.catch(() => {}).then(() =>
+      readOwnUsers(rt, own, queued[lane].since, beforePage)) });
+    next.since = Math.max(next.since, since);
+    return next.promise;
   }
   const startedAt = Date.now(), prev = c?.key === key ? c.unknown : null;
   const version = reads.version = (reads.version ?? 0) + 1;

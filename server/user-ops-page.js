@@ -109,7 +109,7 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   const liveAt = ops.getLiveAt();
   const today = rt._userOpsToday?.stationId === own.id && rt._userOpsToday.day === todayLabel && rt._userOpsToday.at >= liveAt ? rt._userOpsToday : null;
   const key = `${view.quotaPerUnit}|${liveAt}|${view.balanceAt ?? liveAt}|${today?.at ?? 0}|${tz}|${todayLabel}|${own.id}|${rate}|${directory.at}`;
-  if (rt._userOpsPageCache?.key === `${key}|${saved.revision}`) return rt._userOpsPageCache.payload;
+  if (rt._userOpsPageCache?.view === view && rt._userOpsPageCache.key === `${key}|${saved.revision}`) return rt._userOpsPageCache.payload;
 
   const previous = rt._userOpsPageCache;
   let daily, recentHours;
@@ -165,8 +165,9 @@ export async function usersPage(rt, ops, store, { now = Date.now() } = {}) {
   const payload = { quotaPerUnit: view.quotaPerUnit, ...buildUsersView({ now, tz, users: directory.users, daily, recentHours, runways: view.users, selection, backfill: view.backfill, pointsFirstMs: view.pointsFirstMs, prepaidAgo: view.prepaidAgo, syncedMs: today?.at ?? liveAt, fresh: view.fresh }), rate, ownStationId: own.id, level1Days: view.level1Days, statsSyncedMs: view.statsSyncedMs, todaySyncedMs: today?.at ?? view.statsSyncedMs, balanceSyncedMs: view.balanceAt ?? liveAt };
   const problem = sourceProblem();
   if (problem) return problem;
-  if (ops.getView()?.at === view.at) {
-    rt._userOpsPageCache = { key: `${key}|${selection.revision}`, payload, daily, recentHours, usageAt: liveAt, directoryAt: directory.at };
+  const latestDirectory = rt._userOpsDirectory;
+  if (ops.getView() === view && !(latestDirectory?.stationId === own.id && latestDirectory.at > directory.at)) {
+    rt._userOpsPageCache = { view, key: `${key}|${selection.revision}`, payload, daily, recentHours, usageAt: liveAt, directoryAt: directory.at };
   }
   return payload;
 }

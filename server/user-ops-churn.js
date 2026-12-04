@@ -5,6 +5,7 @@
 //     额度紧、断路、读失败都不拦页面，「主要用的模型」写「—」，接口里 modelsError 说原因。
 import { businessTimeZone, dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
 import { ownRequestState } from "../lib/own-request-budget.js";
+import { USER_BALANCE } from "../lib/user-balance.js";
 import { buildChurnView, queryChurn } from "../lib/user-ops-churn.js";
 import { dayGrid, filledFromOf } from "../lib/user-ops-view.js";
 import { readOwnRows } from "./own-raw-rows.js";
@@ -105,23 +106,25 @@ async function mainModels(rt, own, { now, tz }) {
 
 // 地址栏的写法：only=todayLow|down|churned|returned、big=1、q=、page=
 export async function churnResponse(rt, ops, store, params, { now = Date.now(), readModels = false } = {}) {
-  const page = await localUsersPage(rt, ops, store, { now });
-  if (page.unset || page.starting) return page;
-  if (page.basicOnly) return { starting: true };
+  const local = await localUsersPage(rt, ops, store, { now });
+  if (local.unset || local.starting) return local;
+  if (local.basicOnly) return { starting: true };
   const own = ownStationOf(rt);
   if (!own) return { unset: true };
   const { id, authVersion } = own, gen = rt._userOpsGen;
   const tz = businessTimeZone();
   const cache = rt._userOpsPageCache;
-  if (!cache || cache.payload.ownStationId !== own.id || page.ownStationId !== own.id) return { starting: true };
+  const page = cache?.payload;
   const grid = dayGrid(now, tz);
+  if (page?.ownStationId !== own.id || local.ownStationId !== own.id || page.today !== grid.today) return { starting: true };
+  const fresh = page.fresh && now - page.syncedMs <= USER_BALANCE.FRESH_MS;
   const filledFrom = filledFromOf(page.backfill, now);
   const modelKey = [own.id, own.authVersion, grid.today].join("|");
   const sameHour = Math.floor((now - SAME_LAG_MS - grid.starts.at(-1)) / HOUR_MS);
-  const key = `${modelKey}|${tz}|${sameHour}|${page.fresh !== false}|${page.statsSyncedMs ?? 0}`;
+  const key = `${modelKey}|${tz}|${sameHour}|${!!fresh}|${page.statsSyncedMs ?? 0}`;
   let base = rt._userOpsChurnView;
   if (base?.cache !== cache || base.key !== key) {
-    const promise = sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, quotaPerUnit: page.quotaPerUnit, fresh: page.fresh !== false })
+    const promise = sameTimeUsage(rt, store, own, { now, tz, grid, filledFrom, quotaPerUnit: page.quotaPerUnit, fresh: !!fresh })
       .then((sameTime) => ({
         sameUntilMs: sameTime?.upTo ?? null,
         view: buildChurnView({ now, tz, rows: page.users, daily: cache.daily, sameTime: sameTime?.users ?? null, ready: page.ready, backfill: page.backfill }),
@@ -133,7 +136,7 @@ export async function churnResponse(rt, ops, store, params, { now = Date.now(), 
   }
   const [{ view, sameUntilMs }, requestedModels] = await Promise.all([
     base.promise,
-    readModels && !page.paused ? mainModels(rt, own, { now, tz }) : null,
+    readModels && !local.paused ? mainModels(rt, own, { now, tz }) : null,
   ]);
   const current = ownStationOf(rt);
   if (!current) return { unset: true };
@@ -145,7 +148,7 @@ export async function churnResponse(rt, ops, store, params, { now = Date.now(), 
   const list = queryChurn(view, query);
   if (models?.models) list.rows = list.rows.map((item) => ({ ...item, model: models.models.get(item.username) ?? null }));
   return {
-    asOf: page.asOf, syncedMs: page.syncedMs, tz, rate: page.rate, ownStationId: page.ownStationId, fresh: page.fresh,
+    asOf: page.asOf, syncedMs: page.syncedMs, tz, rate: local.rate, ownStationId: page.ownStationId, fresh,
     backfill: page.backfill, ready: view.ready, sameUntilMs, summary: view.summary, modelsError: models?.error ?? null, list,
   };
 }

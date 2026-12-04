@@ -263,3 +263,28 @@ test("统一核算读取失败时返回错误，不退回旧核算路径", async
   assert.ok(value.error);
   assert.equal(value.incomeCny, undefined);
 });
+
+test("限预算的目录请求排在旧完整读取后仍执行自己的翻页预算校验", async (t) => {
+  const { own, users } = incomeFixture(), rt = {};
+  const first = Promise.withResolvers(), resume = Promise.withResolvers();
+  let now = Date.parse("2026-12-01T00:00:00Z"), requests = 0, checks = 0;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "fetch", async (input) => {
+    if (new URL(input).pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    requests += 1;
+    first.resolve();
+    await resume.promise;
+    return Response.json({ success: true, data: { items: users, total: users.length } });
+  });
+  const full = getOwnUsers(rt, own);
+  await first.promise;
+  now += 1;
+  const limited = getOwnUsers(rt, own, { since: now, beforePage() {
+    checks += 1;
+    throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
+  } });
+  const rejected = assert.rejects(limited, { code: "USER_DATA_BUSY" });
+  resume.resolve();
+  await Promise.all([full, rejected]);
+  assert.deepEqual([checks, requests], [1, 1]);
+});

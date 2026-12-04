@@ -1346,3 +1346,59 @@ test("停机一周后按每轮三段追赶，进程重启从已提交的日期�
   assert.equal(rows.length, 7 * 24);
   assert.ok(rows.every((row, i) => row.hourMs === first + i * H && row.quota === QUOTA_PER_UNIT));
 });
+
+test("用户升为管理员后，挂起的旧用户页不能覆盖新缓存，流失页也使用新快照", async (t) => {
+  const f = makeSite(t, churnUsers());
+  await f.stepsTo(10.5);
+  const before = await churnPage(f);
+  assert.ok(before.list.rows.some((row) => row.username === "drop"));
+  const oldView = f.ops.getView();
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const readHours = f.store.listUsageHours.bind(f.store);
+  let first = true;
+  t.mock.method(f.store, "listUsageHours", async (...args) => {
+    if (first) {
+      first = false;
+      entered.resolve();
+      await resume.promise;
+    }
+    return readHours(...args);
+  });
+  f.rt._userOpsPageCache = null;
+  const reading = churnPage(f);
+  await entered.promise;
+  let newCache;
+  try {
+    f.site.users.find((user) => user.username === "drop").role = 100;
+    f.clock.now += MIN;
+    await f.ops.refreshLive();
+    assert.notEqual(f.ops.getView(), oldView);
+    assert.equal(f.ops.getView().at, oldView.at);
+    newCache = f.rt._userOpsPageCache;
+    assert.ok(newCache.payload.users.every((row) => row.username !== "drop"));
+  } finally { resume.resolve(); }
+  const page = await reading;
+  assert.equal(f.rt._userOpsPageCache, newCache);
+  assert.ok(page.list.rows.every((row) => row.username !== "drop"));
+});
+
+test("同一视图期间目录单独更新，旧用户页也不能发布缓存", async (t) => {
+  const f = makeSite(t, crowd());
+  await f.step();
+  const oldView = f.ops.getView(), oldDirectory = f.rt._userOpsDirectory;
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const readHours = f.store.listUsageHours.bind(f.store);
+  t.mock.method(f.store, "listUsageHours", async (...args) => {
+    entered.resolve();
+    await resume.promise;
+    return readHours(...args);
+  });
+  f.rt._userOpsPageCache = null;
+  const old = usersPage(f.rt, f.ops, f.store, { now: f.clock.now });
+  await entered.promise;
+  f.rt._userOpsDirectory = { ...oldDirectory, at: oldDirectory.at + 1 };
+  resume.resolve();
+  await old;
+  assert.equal(f.ops.getView(), oldView);
+  assert.equal(f.rt._userOpsPageCache, null);
+});

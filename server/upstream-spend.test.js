@@ -6,6 +6,7 @@ import { History } from "../db/history.js";
 import { dayStartInTz, shiftDayLabel } from "../lib/business-time.js";
 import { noteOwnRequest, resetOwnRequestBudget } from "../lib/own-request-budget.js";
 import { UPSTREAM_SPEND } from "../lib/upstream-spend.js";
+import { purgeStation } from "../app/api/stations/[id]/purge.js";
 import { createUpstreamSpend, forgetUpstreamSpend } from "./upstream-spend.js";
 import { MemoryUpstreamSpendStore } from "./test-support/upstream-spend-memory-store.js";
 
@@ -368,4 +369,42 @@ test("读失败：页面上和新上游正在读一样是 pending（后台再试
   h.clock.now += 10 * MIN;
   await h.spend.tick();
   assert.equal(h.rt.history.dailySpendView("a").state, "ok");
+});
+
+test("彻底删除从清理日用量到移除资源期间，轮询不能重新采集", async (t) => {
+  const stations = [station("a")], h = harness(t, { stations });
+  await h.spend.tick();
+  h.rt.upstreamSpend = h.spend;
+  h.rt._upstreamSpendStore = h.store;
+  const noop = { deleteStation: async () => {} };
+  h.rt._ownLogStore = h.rt._ownErrorStore = h.rt._userOpsStore = noop;
+  h.rt.history.purge = async () => {};
+  const deleting = Promise.withResolvers(), resumeDelete = Promise.withResolvers();
+  const removing = Promise.withResolvers(), resumeRemove = Promise.withResolvers();
+  const deleteStation = h.store.deleteStation.bind(h.store);
+  h.store.deleteStation = async (id) => {
+    await deleteStation(id);
+    deleting.resolve();
+    await resumeDelete.promise;
+  };
+  h.rt.store.remove = async () => {
+    removing.resolve();
+    await resumeRemove.promise;
+    stations.pop();
+    return true;
+  };
+  const purge = purgeStation(h.rt, "a");
+  await deleting.promise;
+  const duringDelete = h.spend.tick();
+  resumeDelete.resolve();
+  await removing.promise;
+  const duringRemove = h.spend.tick();
+  resumeRemove.resolve();
+  const [result, ...polls] = await Promise.all([purge, duringDelete, duringRemove]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(polls, [[], []]);
+  assert.equal(h.calls.length, 1, "只发生了删除前的首次读取");
+  assert.deepEqual(await h.store.listDays(["a"], "2026-01-01", "2026-12-31"), []);
+  assert.equal(h.spend.stateOf("a"), null);
+  assert.equal(h.rt.history.dailySpend.has("a"), false);
 });
