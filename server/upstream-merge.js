@@ -7,6 +7,7 @@ import { mergedStationPatches, planUpstreamMerges } from "../lib/upstream-merge.
 import { businessTimeZone, dayKeyInTz, shiftDayLabel } from "../lib/business-time.js";
 import { costBasisOf, countsInProfit, rateSnapshotOf } from "../lib/profit.js";
 import { stationBusinessVersion } from "../db/store.js";
+import { serializeReconciliationWrite } from "./reconciliation-repository.js";
 import { dailyUsageRows } from "./station-usage.js";
 import { aliasesAfterUndo, applyMergeRows, countMerges, listMerges, MERGE_LOG_KIND, mergeError, newMergeId, readMergeBasis, undoMergeRows } from "../db/upstream-merge-repository.js";
 
@@ -94,7 +95,7 @@ export async function applyUpstreamMerge(rt, { retainedId, mergedIds }, { now = 
   const mergeId = newMergeId();
   let effective = group, oldAliases = [];
   let rows;
-  await rt.store.mergeUpstreams({
+  await serializeReconciliationWrite(rt, () => rt.store.mergeUpstreams({
     retainedId, mergedIds: requested,
     patchesFor: (retained, merged) => {
       const locked = planUpstreamMerges({ stations: [retained, ...merged] }).groups.find((item) => item.retained.id === retainedId);
@@ -106,7 +107,7 @@ export async function applyUpstreamMerge(rt, { retainedId, mergedIds }, { now = 
       return mergedStationPatches(locked, { nowIso: new Date(now).toISOString() });
     },
     within: async (conn) => { rows = await applyMergeRows(conn, effective, { mergeId, nowMs: now, oldRetainedAliases: oldAliases }); },
-  });
+  }));
   await refreshAfterMerge(rt);
   return { mergeId, retainedId, mergedIds: requested, ...rows };
 }
@@ -134,6 +135,7 @@ async function refreshAfterMerge(rt) {
   rt._keyAgentIdentifyCache = null;
   rt._keyAgentIdentifyInflight = null;
   rt._keyAgentSub2Catalogue = null;
+  rt.reconciliation?.invalidateSources?.();
   await rt.channelOnboarding?.reloadLinks?.();
 }
 
@@ -183,11 +185,11 @@ export async function undoUpstreamMerge(rt, { mergeId }, { now = Date.now() } = 
   const record = (await listMergeRecords(rt)).find((item) => item.mergeId === mergeId);
   if (record?.undoBlocked) throw mergeError("UPSTREAM_MERGE_BLOCKED", record.undoBlocked.detail);
   const detail = merge.rows.find((row) => row.kind === MERGE_LOG_KIND.STATION_RETAINED).detail;
-  await rt.store.unmergeUpstreams({
+  await serializeReconciliationWrite(rt, () => rt.store.unmergeUpstreams({
     retainedId: merge.retainedId, mergedIds: merge.mergedIds,
     costAliasesOf: (current) => aliasesAfterUndo(current, detail) || [],
     within: (conn) => undoMergeRows(conn, merge, { nowMs: now, stations: false }),
-  });
+  }));
   await refreshAfterMerge(rt);
   return { mergeId, retainedId: merge.retainedId, mergedIds: merge.mergedIds };
 }

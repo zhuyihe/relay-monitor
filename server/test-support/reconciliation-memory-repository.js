@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { RELEASED_ROTATION_ISSUE, keyIssueBlocksWindow } from "../../lib/reconciliation-accounting.js";
 // 对账持久化层的内存实现，只给测试用：公开方法与 ReconciliationRepository 一一对应，
 // SQL 之外的判定直接复用生产代码导出的同一批函数。
 // 模拟测试会依赖的 MySQL 行为：
@@ -179,11 +181,11 @@ export class MemoryReconciliationRepository {
     this.log = { snapshotWrites: [], ratioWrites: [], channelStateWrites: [], alertCalls: [], capabilityWrites: [], ledgerWrites: [], commits: [], rollbacks: [] };
   }
 
-  async listRules({ includeArchived = false } = {}) {
-    await this.#read("listRules", [{ includeArchived }]);
+  async listRules({ includeArchived = false, lockOwnStationId = null } = {}) {
+    await this.#read("listRules", [lockOwnStationId == null ? { includeArchived } : { includeArchived, lockOwnStationId }]);
     return this.#plain("rules")
-      .filter((row) => includeArchived || row.archived_at == null)
-      .sort((a, b) => Number(b.enabled) - Number(a.enabled) || nullsFirst(seconds(b.updated_at), seconds(a.updated_at)))
+      .filter((row) => (includeArchived || row.archived_at == null) && (lockOwnStationId == null || sameText(row.own_station_id, lockOwnStationId)))
+      .sort((a, b) => lockOwnStationId != null ? compareText(a.id, b.id) : Number(b.enabled) - Number(a.enabled) || nullsFirst(seconds(b.updated_at), seconds(a.updated_at)))
       .map((row) => ruleFromRow(fresh(row), this.#channelsOf(null, row.id)));
   }
 
@@ -315,22 +317,36 @@ export class MemoryReconciliationRepository {
   }
 
   async bindingTransaction(action, name = "bindingTransaction") {
-    const working = new MemoryReconciliationRepository({ ...structuredClone(this.tables), now: this.now });
+    const baseline = structuredClone(this.tables);
+    const working = new MemoryReconciliationRepository({ ...structuredClone(baseline), now: this.now });
     const record = { name, snapshots: [], archivedRuleIds: [] };
     let saved;
     try {
       saved = await action(working);
       record.archivedRuleIds = working.log.commits.flatMap((entry) => entry.archivedRuleIds);
       await this.hooks.beforeCommit?.(record);
+      const changes = [];
+      for (const [name, rows] of Object.entries(working.tables)) {
+        const primary = SCHEMA[name].keys.PRIMARY;
+        const key = row => primary.map(column => String(row[column])).join("|");
+        const initial = new Map(baseline[name].map(row => [key(row), row]));
+        const next = new Map(rows.map(row => [key(row), row]));
+        const current = new Map(this.tables[name].map(row => [key(row), row]));
+        for (const id of new Set([...initial.keys(), ...next.keys()])) {
+          const before = initial.get(id), after = next.get(id), existing = current.get(id);
+          if (isDeepStrictEqual(before, after)) continue;
+          if (!isDeepStrictEqual(before, existing)) throw repositoryError("STALE_SCOPE");
+          changes.push(() => {
+            if (!existing) this.tables[name].push(after);
+            else if (after) Object.assign(existing, after);
+            else this.tables[name].splice(this.tables[name].indexOf(existing), 1);
+          });
+        }
+      }
+      for (const apply of changes) apply();
     } catch (error) {
       this.log.rollbacks.push(record);
       throw error;
-    }
-    for (const [name, rows] of Object.entries(working.tables)) {
-      const primary = SCHEMA[name].keys.PRIMARY;
-      const key = row => primary.map(column => String(row[column])).join("|");
-      const old = new Map(this.tables[name].map(row => [key(row), row]));
-      this.tables[name].splice(0, this.tables[name].length, ...rows.map(row => old.has(key(row)) ? Object.assign(old.get(key(row)), row) : row));
     }
     this.log.commits.push(record);
     await this.hooks.afterCommit?.(record);
@@ -462,7 +478,9 @@ export class MemoryReconciliationRepository {
       const entry = this.#ruleEntry(tx, ruleId);
       if (!entry || entry.row.archived_at != null || expected && (Number(entry.row.scope_version ?? 1) !== expected.scopeVersion
         || (entry.row.canonical_key ?? null) !== (expected.canonicalKey ?? null)
-        || (entry.row.key_issue_since_ms == null ? null : Number(entry.row.key_issue_since_ms)) !== (expected.keyIssue?.sinceMs ?? null))) return false;
+        || (entry.row.key_issue_since_ms == null ? null : Number(entry.row.key_issue_since_ms)) !== (expected.keyIssue?.sinceMs ?? null)
+        || (entry.row.key_issue_code ?? null) !== (expected.keyIssue?.code ?? null)
+        || keyIssueDetail(ruleFromRow(entry.row).keyIssue) !== keyIssueDetail(expected.keyIssue))) return false;
       this.#update(tx, "rules", [entry], { key_issue_code: issue?.code ?? null, key_issue_since_ms: issue ? bigint(issue.sinceMs) : null,
         key_issue_detail: keyIssueDetail(issue) });
       return true;
@@ -517,12 +535,13 @@ export class MemoryReconciliationRepository {
     });
   }
 
-  async closeStoppedRotation(id, endMs, { clearKeyIssue = false } = {}) {
+  async closeStoppedRotation(id, endMs, { clearKeyIssue = false, releasedSinceMs = null } = {}) {
     return this.#transaction("closeStoppedRotation", async (tx) => {
       await this.#lock(tx, `rule:${id}`);
       const entry = this.#ruleEntry(tx, id, { archived: true });
       if (!entry?.row.archived_at || entry.row.rotation_end_ms != null) return false;
       this.#update(tx, "rules", [entry], { rotation_end_ms: endMs,
+        ...(releasedSinceMs != null ? { key_issue_code: RELEASED_ROTATION_ISSUE, key_issue_since_ms: bigint(releasedSinceMs) } : {}),
         ...(clearKeyIssue ? { key_issue_code: null, key_issue_since_ms: null, key_issue_detail: null } : {}) });
       return true;
     });
@@ -570,7 +589,8 @@ export class MemoryReconciliationRepository {
       const entry = this.#ruleEntry(tx, ruleId, { archived });
       if (!entry) return false;
       const rule = ruleFromRow(entry.row, this.#channelsOf(tx, ruleId));
-      if (rule.archivedAt && !(archived && archivedLedgerAllowed(rule, ledger))) return this.#abort(tx, false);
+      if ((rule.archivedAt && !(archived && archivedLedgerAllowed(rule, ledger)))
+        || (ledger?.entry && keyIssueBlocksWindow(rule, ledger.entry.billDate))) return this.#abort(tx, false);
       if (reconciliationScopeFingerprint(rule, this.#segmentsOf(tx, ruleId).map(({ row }) => segmentFromRow(row))) !== expectedScopeFingerprint) return false;
       if (guard && !guard()) return this.#abort(tx, false);
       for (const snapshot of snapshots) {

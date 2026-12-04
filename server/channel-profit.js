@@ -164,6 +164,7 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     if (!catalogue?.ownSource || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
     const { rules, ruleOf } = await channelRules(ownStationId);
     const stopped = (await reconciliation().listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === ownStationId
+      && rule.ownSource?.namespaceKey === catalogue.ownSource.namespaceKey
       && rule.archivedAt && rule.rotationEndMs == null && rule.keyIssue?.code === "KEY_ROTATION_TIME_REQUIRED");
     const upstreams = rt.store.list({ includeUnmonitored: true }).filter((station) => !station.isOwn && !station.archivedAt && BILLING_TYPES.has(station.type));
     // 抽屉要的：每个渠道绑在哪个上游、哪把 Key（名、分组）、从哪天绑的；还没绑的渠道带它自己的地址和地址对得上的上游。
@@ -171,12 +172,12 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     const tokensOf = new Map();
     await Promise.all([...new Set([...rules, ...stopped].map((rule) => rule.upstreamStationId))].map(async (id) => tokensOf.set(id, await reconciliation().upstreamTokens(id, { force }))));
     const channels = catalogue.channels.filter((channel) => !channel.missing).map((channel) => {
-      const rule = ruleOf.get(Number(channel.id)) || stopped.find((item) => item.keyIssue.channelId === Number(channel.id)) || null;
+      const rule = ruleOf.get(Number(channel.id)) || stopped.find((item) => item.channels.some(({ channelId }) => Number(channelId) === Number(channel.id))) || null;
       const start = rule ? reconciliationAccountingStart(rule) : null;
       const token = tokensOf.get(rule?.upstreamStationId)?.find((token) => Number(token.id) === Number(rule?.tokenId));
       const issue = rule?.keyIssue;
-      const rotation = issue?.code === "KEY_ROTATION_TIME_REQUIRED" && Number(issue.channelId) === Number(channel.id)
-        ? { upstreamStationId: issue.upstreamStationId, tokenId: issue.tokenId, lastConfirmedAtMs: issue.lastConfirmedAtMs ?? null, observedByMs: issue.observedByMs ?? null, ...(issue.multipleChanges ? { multipleChanges: true } : {}) } : null;
+      const rotation = issue?.code === "KEY_ROTATION_TIME_REQUIRED" && (rule.archivedAt || Number(issue.channelId) === Number(channel.id))
+        ? { upstreamStationId: issue.upstreamStationId, tokenId: issue.tokenId, lastConfirmedAtMs: issue.lastConfirmedAtMs ?? null, observedByMs: issue.observedByMs ?? null, ...(issue.multipleChanges ? { multipleChanges: true } : {}), ...(rule.archivedAt ? { stopped: true, channelId: issue.channelId } : {}) } : null;
       return { channelId: Number(channel.id), name: channel.name, address: hostOf(channel.baseUrl), enabled: Number(channel.status) === 1, ruleId: rule?.id ?? null, upstreamStationId: rule?.upstreamStationId ?? null,
         ...(rotation && { rotation }),
         tokenId: rule?.tokenId ?? null, tokenName: rule?.tokenName ?? null,
@@ -191,10 +192,11 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
   async function selectKeyNow({ ownStationId, channelId, upstreamStationId = null, tokenId, changeMode, expectedRuleId, effectiveAtMs }) {
     ownStationOf(ownStationId);
     const id = Number(channelId), token = Number(tokenId);
-    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(token) || token <= 0) throw codedError("INVALID_REQUEST", "请选一把 Key");
+    if (!Number.isSafeInteger(id) || id <= 0 || (changeMode !== "release" && (!Number.isSafeInteger(token) || token <= 0))) throw codedError("INVALID_REQUEST", "请选一把 Key");
     const catalogue = onboarding()?.getSourceCatalogue?.();
     const channel = catalogue?.channels?.find((item) => Number(item.id) === id && !item.missing);
     if (!catalogue?.ownSource || catalogue.stale || !channel) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新后重新选");
+    if (changeMode === "release") return reconciliation().releaseStoppedKeyIssue({ ownStationId, channelId: id, expectedRuleId, namespace: catalogue.ownSource.namespaceKey });
     return reconciliation().rebindCurrentKey({ ownStationId, channelId: id, upstreamStationId, tokenId: token, changeMode, expectedRuleId, effectiveAtMs });
   }
 

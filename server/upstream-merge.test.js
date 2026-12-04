@@ -4,6 +4,8 @@ import { applyUpstreamMerge, cachedMergeCounts, estimateGroups, invalidateMergeC
 import { businessTimeZone, dayKeyInTz, shiftDayLabel } from "../lib/business-time.js";
 import { applyMergeRows } from "../db/upstream-merge-repository.js";
 
+import { serializeReconciliationWrite } from "./reconciliation-repository.js";
+
 const NOW = Date.parse("2026-10-25T06:00:00Z");
 const TODAY = dayKeyInTz(NOW, businessTimeZone());
 const day = (back) => shiftDayLabel(TODAY, -back);
@@ -26,8 +28,9 @@ const fakeRt = (stations, { rows = [], onQuery = () => {} } = {}) => ({
 
 test("提交时锁住保留站和被合并站，并拒绝用不同唯一键格式占用同一个编号", async () => {
   const conn = { async query(sql, params) {
-    assert.match(sql, /FOR UPDATE/);
-    assert.deepEqual(params, [["a", "b"]]);
+    assert.match(sql, /ORDER BY id FOR UPDATE/);
+    assert.match(sql, /key_issue_detail/);
+    assert.deepEqual(params, [["a", "b"], ["b"]]);
     return [[{ id: "a1", upstream_station_id: "a", token_id: 9, enabled: 1, active_token_key: "a:9" },
       { id: "b1", upstream_station_id: "b", token_id: 9, enabled: 1, active_token_key: "canonical-9" }]];
   } };
@@ -128,4 +131,28 @@ test("估算：一组里没有按量算进利润的上游时给 noCounted（都�
   assert.equal((await run({ includeInProfit: false, ...fixed }, { includeInProfit: false })).noCounted, "not_in_profit");
   assert.equal((await run(fixed, {})).noCounted, null, "被合掉的按量算：有按量算的");
   assert.equal((await run({}, {})).noCounted, null);
+});
+
+test("合并与对账绑定写入共用队列，换绑读到先前合并已提交的状态", async () => {
+  const a = station("a", "2026-03-01T00:00:00Z"), b = station("b", "2026-03-02T00:00:00Z");
+  const rt = fakeRt([a, b]);
+  const order = [];
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  rt.store.mergeUpstreams = async ({ patchesFor, within }) => {
+    patchesFor(a, [b]);
+    entered.resolve();
+    await resume.promise;
+    await within({ query: async () => [[]] });
+    b.mergedInto = a.id;
+    order.push("merge");
+  };
+  const merging = applyUpstreamMerge(rt, { retainedId: a.id, mergedIds: [b.id] });
+  await entered.promise;
+  const rebinding = serializeReconciliationWrite(rt, () => {
+    assert.equal(b.mergedInto, a.id);
+    order.push("rebind");
+  });
+  resume.resolve();
+  await Promise.all([merging, rebinding]);
+  assert.deepEqual(order, ["merge", "rebind"]);
 });

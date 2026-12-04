@@ -25,6 +25,14 @@ test("显式轮换与历史更正保留原规则 ID，仅轮换附带时间", as
   }
 });
 
+test("结束停算确认沿用原规则 ID，无需选 Key 或填写切换时间", async () => {
+  const { rt, calls } = runtime();
+  const body = { ownStationId: "own", channelId: 2, changeMode: "release", expectedRuleId: "old" };
+  const result = await handleChannelProfitRequest(post(body), rt, "select-key");
+  assert.equal(result.status, 200);
+  assert.deepEqual(calls.at(-1), ["select-key", { ...body, upstreamStationId: null, tokenId: undefined }]);
+});
+
 test("channels 接口：options 读 ?ownStationId=；select-key / stop 读 body，参数原样交给模块", async () => {
   const { rt, calls } = runtime();
   const options = await handleChannelProfitRequest(new Request("https://console.test/api/reconciliation/channels/options?ownStationId=own"), rt, "options");

@@ -56,10 +56,14 @@ export async function applyMergeRows(conn, group, { mergeId, nowMs, oldRetainedA
   ];
 
   const [locked] = await conn.query(
-    "SELECT id, upstream_station_id, token_id, enabled, active_token_key, canonical_key, archived_at FROM reconciliation_rules WHERE upstream_station_id IN (?) ORDER BY id FOR UPDATE",
-    [[retainedId, ...mergedIds]]);
+    `SELECT id, upstream_station_id, token_id, enabled, active_token_key, canonical_key, archived_at, key_issue_detail
+     FROM reconciliation_rules FORCE INDEX (PRIMARY) WHERE upstream_station_id IN (?)
+       OR JSON_UNQUOTE(JSON_EXTRACT(key_issue_detail, '$.upstreamStationId')) IN (?)
+       OR JSON_CONTAINS_PATH(key_issue_detail, 'one', '$.moves') ORDER BY id FOR UPDATE`,
+    [[retainedId, ...mergedIds], mergedIds]);
   const occupied = new Set();
-  for (const rule of locked.filter((item) => item.enabled && !item.archived_at)) {
+  for (const rule of locked.filter((item) => item.enabled && !item.archived_at
+    && (item.upstream_station_id === retainedId || mergedIds.includes(item.upstream_station_id)))) {
     const tokenId = String(rule.token_id);
     if (occupied.has(tokenId)) throw mergeError(CONFLICT, "有一把 Key 在留下的上游里已经有一条绑定在用");
     occupied.add(tokenId);
@@ -99,10 +103,7 @@ export async function applyMergeRows(conn, group, { mergeId, nowMs, oldRetainedA
       { segmentId: key.segment_id, tokenId: Number(key.token_id), activeBefore: key.active_token_key, activeAfter }));
   }
 
-  const [issueRows] = await conn.query(`SELECT id, key_issue_detail FROM reconciliation_rules
-    WHERE JSON_UNQUOTE(JSON_EXTRACT(key_issue_detail, '$.upstreamStationId')) IN (?)
-       OR JSON_CONTAINS_PATH(key_issue_detail, 'one', '$.moves') ORDER BY id FOR UPDATE`, [mergedIds]);
-  for (const row of issueRows) {
+  for (const row of locked.filter((rule) => rule.key_issue_detail != null)) {
     const before = typeof row.key_issue_detail === "string" ? JSON.parse(row.key_issue_detail) : row.key_issue_detail;
     const after = { ...before };
     if (mergedIds.includes(before.upstreamStationId)) after.upstreamStationId = retainedId;

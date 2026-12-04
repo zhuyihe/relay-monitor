@@ -1729,3 +1729,47 @@ contract("markKeyIssue: stale binding or cleared issue cannot be overwritten", a
   assert.equal(await repository.markKeyIssue(id, issue, withIssue), false);
   assert.equal((await repository.getRule(id)).keyIssue ?? null, null);
 });
+
+contract("markKeyIssue compares the entire issue, including code and merged upstream details", async ({ repository, fixture }) => {
+  const rule = await fixture.createRule();
+  const issue = { code: "KEY_ROTATION_TIME_REQUIRED", sinceMs: 12345, upstreamStationId: fixture.station("up2"),
+    moves: [[fixture.channel(1), fixture.station("up2"), fixture.token(1)]] };
+  await repository.markKeyIssue(rule.id, issue);
+  const previous = await repository.getRule(rule.id);
+  const merged = { ...issue, upstreamStationId: fixture.station("up"), moves: [[fixture.channel(1), fixture.station("up"), fixture.token(1)]] };
+  assert.equal(await repository.markKeyIssue(rule.id, merged, previous), true);
+  assert.equal(await repository.markKeyIssue(rule.id, issue, previous), false);
+  const current = await repository.getRule(rule.id);
+  assert.equal(await repository.markKeyIssue(rule.id, issue, { ...current, keyIssue: { ...merged, code: "CHANNEL_KEY_UNMATCHED" } }), false);
+  assert.deepEqual((await repository.getRule(rule.id)).keyIssue, merged);
+});
+
+contract("saveSnapshotsForScope rechecks a Key issue under the rule lock without invalidating prior days", async ({ repository, fixture }) => {
+  const rule = await fixture.createRule();
+  const [segment] = await repository.listSegments(rule.id);
+  const fingerprint = await fixture.fingerprint(rule.id);
+  const start = Date.UTC(2026, 0, 5);
+  const book = (startMs) => repository.saveSnapshotsForScope(rule.id, fingerprint, [], { ledger: settlement(billingSnapshot({
+    rule, segment, fingerprint, window: { preset: "custom", startMs, endMs: startMs + DAY, timezone: "UTC" },
+    generatedAt: new Date(startMs + DAY + HOUR).toISOString(),
+  })) });
+  await repository.markKeyIssue(rule.id, { code: "KEY_ROTATION_TIME_REQUIRED", sinceMs: start + HOUR }, rule);
+  assert.equal(await book(start), false);
+  assert.equal(await book(start - DAY), true);
+  assert.deepEqual((await repository.listLedgerHistory(rule.id, { startMs: start - DAY, endMs: start + DAY })).records.map((record) => record.billDate), ["2026-01-04"]);
+});
+
+contract("bindingTransaction locks rules for the requested own station and retains unrelated commits", async ({ repository, fixture }) => {
+  const first = await fixture.createRule();
+  const second = await fixture.createRule({ tokenId: fixture.token(2), channels: [{ channelId: fixture.channel(2), name: "Second" }] });
+  const other = await fixture.createRule({ ownStationId: fixture.station("other"), tokenId: fixture.token(3),
+    channels: [{ channelId: fixture.channel(3), name: "Other" }] });
+  await repository.bindingTransaction(async (tx) => {
+    const locked = await tx.listRules({ includeArchived: true, lockOwnStationId: first.ownStationId });
+    assert.deepEqual(locked.map((rule) => rule.id), [first.id, second.id].sort());
+    await tx.markKeyIssue(first.id, { code: "CHANNEL_KEY_UNMATCHED", sinceMs: 1 });
+    await repository.markKeyIssue(other.id, { code: "KEY_REVEAL_DENIED", sinceMs: 2 });
+  });
+  assert.equal((await repository.getRule(first.id)).keyIssue.code, "CHANNEL_KEY_UNMATCHED");
+  assert.equal((await repository.getRule(other.id)).keyIssue.code, "KEY_REVEAL_DENIED");
+});
