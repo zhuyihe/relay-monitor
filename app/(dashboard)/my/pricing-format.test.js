@@ -4,9 +4,16 @@ import {
   applyBatchDelta,
   applyFloorToDraft,
   applyPublicFollow,
+  applyUserGroupBatchDelta,
+  applyUserGroupCostFloor,
+  applyUserGroupFloor,
   buildDraftPlan,
+  buildUserGroupDraftPlan,
+  buildUserGroupViews,
   initGroupDraft,
+  initUserGroupDraft,
   pickInitialGroup,
+  pickInitialUserGroup,
   ratioFromPriceCny,
 } from "./pricing-format.ts";
 
@@ -94,4 +101,77 @@ test("默认选中优先挑低于参考成本的分组，其次有专属价的�
   assert.equal(pickInitialGroup([safe, over, sampleGroup]), "claude-pro");
   assert.equal(pickInitialGroup([safe, over]), "over");
   assert.equal(pickInitialGroup([safe, over, sampleGroup], "safe"), "safe");
+});
+
+test("按客户视角反查专属价、逐渠道拉齐参考成本并生成跨渠道提交计划", () => {
+  const secondGroup = {
+    ...sampleGroup,
+    name: "gpt-pro",
+    publicRatio: 1.0,
+    publicPriceCny: 2.0,
+    cost: { minCny: 1.4, maxCny: 1.85, knownChannels: 1, totalChannels: 1, fixedChannels: 0, missingChannels: 0, sources: [] },
+    overrides: [
+      { userGroup: "vip_a", ratio: 0.8, priceCny: 1.6, diffFromPublicCny: -0.4, activeUsers: 3, totalUsers: 4, sampleUsers: ["alice"], belowCost: true },
+    ],
+  };
+  const data = {
+    own: { id: "own", name: "主站", namespaceKey: "ns", sellRate: 2, sellRateConfigured: true },
+    asOf: 1,
+    tz: "Asia/Shanghai",
+    baseHash: "0".repeat(64),
+    aliasKeysPresent: [],
+    pendingRevision: null,
+    summary: { channelGroupCount: 2, overrideUserGroupCount: 2, overrideEntryCount: 3, belowCostGroupCount: 2, belowCostEntryCount: 3 },
+    userGroups: [
+      { name: "vip_a", activeUsers: 3, totalUsers: 4, sampleUsers: ["alice"] },
+      { name: "vip_b", activeUsers: 1, totalUsers: 1, sampleUsers: ["bob"] },
+      { name: "default", activeUsers: 5, totalUsers: 5, sampleUsers: ["carol"] },
+    ],
+    channelGroups: [sampleGroup, secondGroup],
+  };
+  const views = buildUserGroupViews(data);
+  assert.equal(pickInitialUserGroup(views), "vip_a");
+  const vipA = views.find((v) => v.name === "vip_a");
+  assert.deepEqual(vipA.overrides.map((o) => o.channelGroup), ["claude-pro", "gpt-pro"]);
+
+  const chMap = new Map(data.channelGroups.map((g) => [g.name, g]));
+  const { draft: lifted, lifted: count } = applyUserGroupCostFloor(initUserGroupDraft(vipA), chMap, 2);
+  assert.equal(count, 2);
+  assert.equal(lifted.overrides["claude-pro"].priceText, "1.7");
+  assert.equal(lifted.overrides["gpt-pro"].priceText, "1.85");
+
+  const plan = buildUserGroupDraftPlan(vipA, lifted, 2, chMap);
+  assert.deepEqual(plan.errors, []);
+  assert.equal(plan.belowCostCount, 0);
+  assert.deepEqual(plan.changes, [
+    { channelGroup: "claude-pro", action: "set", ratio: 0.85 },
+    { channelGroup: "gpt-pro", action: "set", ratio: 0.925 },
+  ]);
+});
+
+test("按客户视角批量加减、自定义保底与恢复公开价正确生成 changes", () => {
+  const data = {
+    own: { id: "own", name: "主站", namespaceKey: "ns", sellRate: 3, sellRateConfigured: true },
+    asOf: 1,
+    tz: "Asia/Shanghai",
+    baseHash: "0".repeat(64),
+    aliasKeysPresent: [],
+    pendingRevision: null,
+    summary: { channelGroupCount: 1, overrideUserGroupCount: 1, overrideEntryCount: 1, belowCostGroupCount: 1, belowCostEntryCount: 1 },
+    userGroups: [{ name: "vip_a", activeUsers: 1, totalUsers: 1, sampleUsers: ["alice"] }],
+    channelGroups: [{ ...sampleGroup, publicRatio: 0.6, publicPriceCny: 1.8, overrides: [{ ...sampleGroup.overrides[0], ratio: 0.4, priceCny: 1.2 }] }],
+  };
+  const chMap = new Map(data.channelGroups.map((g) => [g.name, g]));
+  const vipA = buildUserGroupViews(data)[0];
+  let draft = applyUserGroupBatchDelta(initUserGroupDraft(vipA), 0.2, 3);
+  assert.equal(draft.overrides["claude-pro"].priceText, "1.4");
+  const { draft: floored } = applyUserGroupFloor(draft, 1.75, 3);
+  const plan = buildUserGroupDraftPlan(vipA, floored, 3, chMap);
+  assert.equal(plan.floorCny, 1.75);
+  assert.equal(plan.changes[0].ratio, 0.583334);
+  assert.ok(plan.changes[0].ratio * 3 >= 1.75);
+
+  const removed = { ...floored, overrides: { "claude-pro": { ...floored.overrides["claude-pro"], action: "remove" } } };
+  const rmPlan = buildUserGroupDraftPlan(vipA, removed, 3, chMap);
+  assert.deepEqual(rmPlan.changes, [{ channelGroup: "claude-pro", action: "remove" }]);
 });

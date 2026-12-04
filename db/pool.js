@@ -304,7 +304,7 @@ export async function ensureSchema(pool) {
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     station_id VARCHAR(64) NOT NULL,
     own_namespace_key VARCHAR(255) NOT NULL,
-    channel_group VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL,
+    channel_group VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin DEFAULT NULL,
     actor VARCHAR(128) NOT NULL,
     kind VARCHAR(24) NOT NULL,
     source_revision_id BIGINT NULL,
@@ -323,6 +323,15 @@ export async function ensureSchema(pool) {
     KEY idx_pricing_rev_source (station_id, own_namespace_key, created_at_ms, id),
     KEY idx_pricing_rev_station (station_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  const [[pricingChannelGroup]] = await pool.query(
+    `SELECT IS_NULLABLE FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    ["group_pricing_revisions", "channel_group"],
+  );
+  if (pricingChannelGroup?.IS_NULLABLE === "NO") {
+    await pool.query(`ALTER TABLE group_pricing_revisions
+      MODIFY COLUMN channel_group VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin DEFAULT NULL`);
+  }
   await pool.query(`CREATE TABLE IF NOT EXISTS reconciliation_alert_state (
     rule_id VARCHAR(32) NOT NULL,
     event_code VARCHAR(64) NOT NULL,

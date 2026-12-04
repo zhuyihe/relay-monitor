@@ -20,10 +20,15 @@ export function defineGroupPricingStoreContract(name, createStore) {
       const next = await store.createRevision({ ...input, channelGroup: "gold", kind: "rollback", sourceRevisionId: first.id,
         sellRate: 1.234567, sellRateConfigured: true, floorCny: 1.1 });
       assert.deepEqual(await store.getRevision(next.id), next);
+      const batchChanges = ["Gold", "silver"].map(channelGroup => ({ target: "override", channelGroup, userGroup: "customer", applied: true }));
+      const batch = await store.createRevision({ ...input, channelGroup: null, changes: batchChanges, status: "applied" });
+      assert.deepEqual(await store.getRevision(batch.id), batch);
       const swapped = await store.createRevision({ ...input, namespaceKey: "swapped" });
       const other = await store.createRevision({ ...input, stationId: otherStation });
       const filter = { stationId: input.stationId, namespaceKey: input.namespaceKey };
-      assert.deepEqual(await store.listRevisions({ ...filter, limit: 1 }), [next]);
+      assert.deepEqual(await store.listRevisions(filter), [batch, next, settled]);
+      assert.deepEqual(await store.listRevisions({ ...filter, limit: 1 }), [batch]);
+      assert.deepEqual(await store.listRevisions({ ...filter, beforeId: batch.id }), [next, settled]);
       assert.deepEqual(await store.listRevisions({ ...filter, beforeId: next.id }), [settled]);
       assert.deepEqual(await store.listRevisions({ ...filter, channelGroup: "Gold" }), [settled]);
       assert.deepEqual(await store.latestPendingRevision(input.stationId, input.namespaceKey), next);
@@ -31,6 +36,7 @@ export function defineGroupPricingStoreContract(name, createStore) {
       assert.equal((await store.latestPendingRevision(input.stationId, input.namespaceKey)).status, "unverified");
       await store.deleteStation(input.stationId);
       assert.equal(await store.getRevision(first.id), null);
+      assert.equal(await store.getRevision(batch.id), null);
       assert.equal(await store.getRevision(swapped.id), null);
       assert.deepEqual(await store.getRevision(other.id), other);
     } finally {

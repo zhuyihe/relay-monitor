@@ -61,7 +61,7 @@ const legacyLedgerRows = [
 
 async function seedLegacySchema(pool) {
   const tables = ["upstream_key_log_windows", "channel_monitor_links", "reconciliation_fixed_cost_days", "reconciliation_settlement_state", "reconciliation_ledger", "reconciliation_billing_capabilities", "reconciliation_alert_state", "reconciliation_snapshots",
-    "own_log_pending", "channel_health_attempts", "channel_health_state",
+    "own_log_pending", "channel_health_attempts", "channel_health_state", "group_pricing_revisions",
     "reconciliation_segment_keys", "reconciliation_rule_segments", "reconciliation_rule_channels", "reconciliation_rules",
     "station_daily_usage", "history_points", "meta", "stations"];
   for (const table of tables) await pool.query(`DROP TABLE IF EXISTS ${table}`);
@@ -203,6 +203,25 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
     assert.equal(snapshot.downstream_usd, 10);
     assert.equal(snapshot.difference_usd, 4);
     assert.equal(snapshot.segment_id, segments[0].id);
+  });
+
+  await t.test("分组定价新表和旧表都允许跨组记录，重复迁移保留已有历史", async () => {
+    const readColumn = async () => (await pool.query(`SELECT IS_NULLABLE, COLLATION_NAME FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'group_pricing_revisions' AND COLUMN_NAME = 'channel_group'`))[0][0];
+    const expected = { IS_NULLABLE: "YES", COLLATION_NAME: "utf8mb4_0900_bin" };
+    assert.deepEqual(await readColumn(), expected);
+    await pool.query(`ALTER TABLE group_pricing_revisions
+      MODIFY COLUMN channel_group VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL`);
+    assert.equal((await readColumn()).IS_NULLABLE, "NO");
+    const store = new GroupPricingStore(pool);
+    const legacy = await store.createRevision({ stationId: "legacy-own", namespaceKey: "legacy-source", channelGroup: "Gold",
+      actor: "tester", kind: "apply", sellRate: 1, sellRateConfigured: false, summary: "旧改价记录",
+      before: { groupRatio: { Gold: 1 }, groupGroupRatio: {} }, target: { groupRatio: { Gold: 2 }, groupGroupRatio: {} },
+      changes: [], status: "applied", createdAtMs: 1234 });
+    await ensureSchema(pool);
+    await ensureSchema(pool);
+    assert.deepEqual(await readColumn(), expected);
+    assert.deepEqual(await store.getRevision(legacy.id), legacy);
   });
 
   await t.test("渠道健康旧表补列、只回填有自定义模型的行，重启保留取消选择", async () => {

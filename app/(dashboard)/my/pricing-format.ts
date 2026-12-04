@@ -73,7 +73,7 @@ export type GroupPricingChange = {
 export type GroupPricingRevision = {
   id: number;
   stationId: string;
-  channelGroup: string;
+  channelGroup: string | null;
   actor: string;
   kind: "apply" | "rollback";
   sourceRevisionId: number | null;
@@ -98,9 +98,77 @@ export type RollbackConflict = {
 
 export type RollbackPreview = {
   revisionId: number;
-  channelGroup: string;
+  channelGroup: string | null;
   changes: GroupPricingChange[];
   conflicts: RollbackConflict[];
+};
+
+export type CustomerSearchHit = {
+  id: number;
+  username: string;
+  displayName: string;
+  group: string;
+  status: number;
+};
+
+export type UserGroupOverrideRow = {
+  channelGroup: string;
+  description: string | null;
+  publicRatio: number | null;
+  publicPriceCny: number | null;
+  ratio: number;
+  priceCny: number;
+  diffFromPublicCny: number | null;
+  costMaxCny: number | null;
+  belowCost: boolean;
+};
+
+export type UserGroupPricingView = {
+  name: string;
+  activeUsers: number;
+  totalUsers: number;
+  sampleUsers: string[];
+  overrideCount: number;
+  belowCostCount: number;
+  overrides: UserGroupOverrideRow[];
+};
+
+export type UserGroupChannelDraft = {
+  channelGroup: string;
+  selected: boolean;
+  action: "set" | "remove";
+  priceText: string;
+  isNew: boolean;
+  floored: boolean;
+};
+
+export type UserGroupDraft = {
+  floorPriceText: string;
+  overrides: Record<string, UserGroupChannelDraft>;
+  addedOrder: string[];
+};
+
+export type UserGroupDraftPreviewItem = {
+  channelGroup: string;
+  userGroup: string;
+  action: "set" | "remove";
+  beforeRatio: number | null;
+  afterRatio: number | null;
+  beforePriceCny: number | null;
+  afterPriceCny: number | null;
+  effectiveAfterPriceCny: number | null;
+  floored: boolean;
+  belowCost: boolean;
+  isNew: boolean;
+};
+
+export type UserGroupDraftPlan = {
+  items: UserGroupDraftPreviewItem[];
+  errors: string[];
+  belowCostCount: number;
+  flooredCount: number;
+  changes: Array<{ channelGroup: string; action: "set"; ratio: number } | { channelGroup: string; action: "remove" }>;
+  floorCny: number | null;
 };
 
 export type GroupPricingData = {
@@ -484,4 +552,236 @@ export function pickInitialGroup(groups: ChannelGroupPricing[], preferred?: stri
   const withOverrides = groups.find((g) => g.overrideCount > 0);
   if (withOverrides) return withOverrides.name;
   return groups[0]?.name || "";
+}
+
+// 按客户用户组反查其全部渠道专属价（复用同一份 /api/group-pricing 返回体，零额外主站请求）。
+export function buildUserGroupViews(data: GroupPricingData): UserGroupPricingView[] {
+  const byUser = new Map<string, UserGroupPricingView>();
+  for (const ug of data.userGroups) {
+    byUser.set(ug.name, {
+      name: ug.name,
+      activeUsers: ug.activeUsers,
+      totalUsers: ug.totalUsers,
+      sampleUsers: ug.sampleUsers,
+      overrideCount: 0,
+      belowCostCount: 0,
+      overrides: [],
+    });
+  }
+  for (const cg of data.channelGroups) {
+    for (const ov of cg.overrides) {
+      let view = byUser.get(ov.userGroup);
+      if (!view) {
+        view = {
+          name: ov.userGroup,
+          activeUsers: ov.activeUsers,
+          totalUsers: ov.totalUsers,
+          sampleUsers: ov.sampleUsers,
+          overrideCount: 0,
+          belowCostCount: 0,
+          overrides: [],
+        };
+        byUser.set(ov.userGroup, view);
+      }
+      view.overrides.push({
+        channelGroup: cg.name,
+        description: cg.description ?? null,
+        publicRatio: cg.publicRatio,
+        publicPriceCny: cg.publicPriceCny,
+        ratio: ov.ratio,
+        priceCny: ov.priceCny,
+        diffFromPublicCny: ov.diffFromPublicCny,
+        costMaxCny: cg.cost.maxCny,
+        belowCost: ov.belowCost,
+      });
+    }
+  }
+  const list = [...byUser.values()];
+  for (const view of list) {
+    view.overrides.sort((a, b) => a.channelGroup.localeCompare(b.channelGroup));
+    view.overrideCount = view.overrides.length;
+    view.belowCostCount = view.overrides.filter((o) => o.belowCost).length;
+  }
+  return list.sort((a, b) => {
+    if (b.belowCostCount !== a.belowCostCount) return b.belowCostCount - a.belowCostCount;
+    if ((b.overrideCount > 0 ? 1 : 0) !== (a.overrideCount > 0 ? 1 : 0)) return b.overrideCount - a.overrideCount;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+export function pickInitialUserGroup(views: UserGroupPricingView[], preferred?: string | null): string {
+  if (preferred && views.some((v) => v.name === preferred)) return preferred;
+  const below = views.find((v) => v.belowCostCount > 0);
+  if (below) return below.name;
+  const withOverrides = views.find((v) => v.overrideCount > 0);
+  if (withOverrides) return withOverrides.name;
+  return views[0]?.name || "";
+}
+
+export function initUserGroupDraft(view: UserGroupPricingView): UserGroupDraft {
+  const overrides: Record<string, UserGroupChannelDraft> = {};
+  for (const row of view.overrides) {
+    overrides[row.channelGroup] = {
+      channelGroup: row.channelGroup,
+      selected: true,
+      action: "set",
+      priceText: formatInputNumber(row.priceCny),
+      isNew: false,
+      floored: false,
+    };
+  }
+  return { floorPriceText: "", overrides, addedOrder: [] };
+}
+
+export function applyUserGroupBatchDelta(draft: UserGroupDraft, deltaCny: number, sellRate = 1): UserGroupDraft {
+  if (!Number.isFinite(deltaCny) || Math.abs(deltaCny) < 1e-9) return draft;
+  const floor = parsePositiveNumber(draft.floorPriceText);
+  const floorTarget = floor != null ? ceilPriceForFloor(floor, sellRate) : null;
+  const nextOverrides: Record<string, UserGroupChannelDraft> = { ...draft.overrides };
+  for (const [key, row] of Object.entries(nextOverrides)) {
+    if (!row.selected || row.action === "remove") continue;
+    const cur = parsePositiveNumber(row.priceText);
+    if (cur == null) continue;
+    let next = roundPrice(cur + deltaCny);
+    let floored = false;
+    if (floor != null && floorTarget != null && next < floor - EPS) {
+      next = floorTarget;
+      floored = true;
+    }
+    if (next > 0) nextOverrides[key] = { ...row, priceText: formatInputNumber(next), floored };
+  }
+  return { ...draft, overrides: nextOverrides };
+}
+
+export function applyUserGroupFloor(
+  draft: UserGroupDraft,
+  floorCny: number,
+  sellRate = 1,
+): { draft: UserGroupDraft; lifted: number } {
+  if (!Number.isFinite(floorCny) || floorCny <= 0) return { draft, lifted: 0 };
+  const target = ceilPriceForFloor(floorCny, sellRate);
+  if (target == null) return { draft, lifted: 0 };
+  let lifted = 0;
+  const nextOverrides: Record<string, UserGroupChannelDraft> = { ...draft.overrides };
+  for (const [key, row] of Object.entries(nextOverrides)) {
+    if (!row.selected || row.action === "remove") continue;
+    const cur = parsePositiveNumber(row.priceText);
+    if (cur != null && cur < floorCny - EPS) {
+      nextOverrides[key] = { ...row, priceText: formatInputNumber(target), floored: true };
+      lifted += 1;
+    }
+  }
+  return { draft: { ...draft, floorPriceText: formatInputNumber(floorCny), overrides: nextOverrides }, lifted };
+}
+
+// 按每个渠道分组各自的参考成本上限，一键拉齐该客户所有低于成本的已勾选条目。
+export function applyUserGroupCostFloor(
+  draft: UserGroupDraft,
+  channelMap: Map<string, ChannelGroupPricing>,
+  sellRate = 1,
+): { draft: UserGroupDraft; lifted: number } {
+  let lifted = 0;
+  const nextOverrides: Record<string, UserGroupChannelDraft> = { ...draft.overrides };
+  for (const [key, row] of Object.entries(nextOverrides)) {
+    if (!row.selected || row.action === "remove") continue;
+    const costMax = channelMap.get(key)?.cost.maxCny ?? null;
+    if (costMax == null || costMax <= 0) continue;
+    const cur = parsePositiveNumber(row.priceText);
+    if (cur != null && cur < costMax - EPS) {
+      const target = ceilPriceForFloor(costMax, sellRate);
+      if (target != null) {
+        nextOverrides[key] = { ...row, priceText: formatInputNumber(target), floored: true };
+        lifted += 1;
+      }
+    }
+  }
+  return { draft: { ...draft, overrides: nextOverrides }, lifted };
+}
+
+export function buildUserGroupDraftPlan(
+  view: UserGroupPricingView,
+  draft: UserGroupDraft,
+  sellRate: number,
+  channelMap: Map<string, ChannelGroupPricing>,
+): UserGroupDraftPlan {
+  const errors: string[] = [];
+  const items: UserGroupDraftPreviewItem[] = [];
+  const changes: Array<{ channelGroup: string; action: "set"; ratio: number } | { channelGroup: string; action: "remove" }> = [];
+  const floorRaw = draft.floorPriceText.trim();
+  const floorCny = floorRaw ? parsePositiveNumber(floorRaw) : null;
+  if (floorRaw && floorCny == null) {
+    errors.push("保底价须为大于 0 的数字");
+  }
+
+  const existingByChannel = new Map(view.overrides.map((o) => [o.channelGroup, o]));
+  const orderedNames = [...view.overrides.map((o) => o.channelGroup), ...draft.addedOrder];
+
+  for (const cgName of orderedNames) {
+    const row = draft.overrides[cgName];
+    if (!row || !row.selected) continue;
+    const existing = existingByChannel.get(cgName) ?? null;
+    const cg = channelMap.get(cgName) ?? null;
+    const maxCost = cg?.cost.maxCny ?? existing?.costMaxCny ?? null;
+    const publicPrice = cg?.publicPriceCny ?? existing?.publicPriceCny ?? null;
+
+    if (row.action === "remove") {
+      if (!existing) continue;
+      changes.push({ channelGroup: cgName, action: "remove" });
+      items.push({
+        channelGroup: cgName,
+        userGroup: view.name,
+        action: "remove",
+        beforeRatio: existing.ratio,
+        afterRatio: null,
+        beforePriceCny: existing.priceCny,
+        afterPriceCny: null,
+        effectiveAfterPriceCny: publicPrice,
+        floored: false,
+        belowCost: maxCost != null && publicPrice != null && publicPrice < maxCost - EPS,
+        isNew: false,
+      });
+      continue;
+    }
+
+    const parsed = parsePositiveNumber(row.priceText);
+    if (parsed == null) {
+      errors.push(`渠道分组「${cgName}」的价格须为大于 0 的数字`);
+      continue;
+    }
+    const nextRatio = ratioFromPriceCny(parsed, sellRate);
+    if (nextRatio == null) {
+      errors.push(`渠道分组「${cgName}」折算倍率超出允许范围`);
+      continue;
+    }
+    if (existing && Math.abs(nextRatio - existing.ratio) <= EPS) continue;
+    const actualPrice = priceFromRatio(nextRatio, sellRate)!;
+    changes.push({ channelGroup: cgName, action: "set", ratio: nextRatio });
+    items.push({
+      channelGroup: cgName,
+      userGroup: view.name,
+      action: "set",
+      beforeRatio: existing?.ratio ?? null,
+      afterRatio: nextRatio,
+      beforePriceCny: existing?.priceCny ?? null,
+      afterPriceCny: actualPrice,
+      effectiveAfterPriceCny: actualPrice,
+      floored: row.floored,
+      belowCost: maxCost != null && actualPrice < maxCost - EPS,
+      isNew: !existing,
+    });
+  }
+
+  const enforcedFloorCny =
+    floorCny != null && items.length > 0 && items.every((item) => (item.effectiveAfterPriceCny ?? 0) + 1e-9 >= floorCny)
+      ? floorCny
+      : null;
+
+  return {
+    items,
+    errors,
+    belowCostCount: items.filter((i) => i.belowCost).length,
+    flooredCount: items.filter((i) => i.floored).length,
+    changes,
+    floorCny: enforcedFloorCny,
+  };
 }

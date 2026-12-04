@@ -1,5 +1,5 @@
 "use client";
-// 自营业务 → 渠道分组定价：桌面端锁死一屏（外层 0 滚动条），左栏筛查渠道分组，右栏单行快捷调价 + 紧凑专属价表内部滚动。
+// 自营业务 → 定价管理：桌面端整页锁死一屏（外层 0 滚动条），支持「按渠道分组」与「按客户」双视角搜索与批量改价。
 import "../../styles/pages/pricing.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -15,24 +15,37 @@ import { Panel } from "../../components/panel";
 import { StatusSym, StatusText } from "../../components/status";
 import { PricingApplyModal } from "./pricing-apply-modal";
 import { PRICING_COPY as C } from "./pricing-copy";
+import { PricingCustomerPane } from "./pricing-customer-pane";
 import {
   applyBatchDelta,
   applyFloorToDraft,
   applyPublicFollow,
   buildDraftPlan,
+  buildUserGroupViews,
   formatInputNumber,
   formatPriceCny,
   formatRatioText,
   formatSignedPrice,
   initGroupDraft,
+  initUserGroupDraft,
   parsePositiveNumber,
   pickInitialGroup,
+  pickInitialUserGroup,
   ratioFromPriceCny,
   roundPrice,
 } from "./pricing-format";
-import type { ChannelGroupPricing, GroupDraft, GroupPricingData, GroupPricingRevision } from "./pricing-format";
+import type {
+  ChannelGroupPricing,
+  GroupDraft,
+  GroupPricingData,
+  GroupPricingRevision,
+  UserGroupDraft,
+  UserGroupDraftPlan,
+  UserGroupPricingView,
+} from "./pricing-format";
 import { PricingHistoryDrawer } from "./pricing-history-drawer";
 
+type PricingView = "group" | "customer";
 type GroupFilter = "all" | "overrides" | "belowCost";
 
 const QUICK_STEPS = [-0.1, -0.05, 0.05, 0.1, 0.2] as const;
@@ -42,37 +55,62 @@ function formatStepLabel(step: number): string {
 }
 
 export function PricingTab({
+  initialView = "group",
   initialGroup,
-  onSelectGroupParam,
+  initialUserGroup,
+  onUrlPatch,
   onOpenOwnSettings,
   onUnconfigured,
   onFreshness,
   registerRefresh,
-  registerOpenHistory,
 }: {
+  initialView?: PricingView;
   initialGroup?: string | null;
-  onSelectGroupParam?: (group: string) => void;
+  initialUserGroup?: string | null;
+  onUrlPatch?: (patch: Record<string, string | null | undefined>) => void;
   onOpenOwnSettings: (trigger?: HTMLElement | null) => void;
   onUnconfigured?: () => void;
   onFreshness?: (asOf: number | null, tz?: string) => void;
   registerRefresh?: (fn: (() => Promise<void>) | null) => void;
-  registerOpenHistory?: (fn: (() => void) | null) => void;
 }) {
   const { message } = App.useApp();
   const [data, setData] = useState<GroupPricingData | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<{ code?: string; error: Error } | null>(null);
+  const [view, setView] = useState<PricingView>(initialView);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<GroupFilter>("all");
   const [selectedName, setSelectedName] = useState<string>(initialGroup || "");
   const [draft, setDraft] = useState<GroupDraft | null>(null);
+  const [selectedUserGroupName, setSelectedUserGroupName] = useState<string>(initialUserGroup || "");
+  const [userDraft, setUserDraft] = useState<UserGroupDraft | null>(null);
   const [floorPopoverOpen, setFloorPopoverOpen] = useState(false);
   const [batchPopoverOpen, setBatchPopoverOpen] = useState(false);
   const [batchDeltaText, setBatchDeltaText] = useState("");
   const [batchIncludePublic, setBatchIncludePublic] = useState(false);
   const [applyOpen, setApplyOpen] = useState(false);
+  const [customerApplyState, setCustomerApplyState] = useState<{ view: UserGroupPricingView; plan: UserGroupDraftPlan } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const reqSeq = useRef(0);
+
+  const syncSelections = useCallback(
+    (res: GroupPricingData) => {
+      setSelectedName((prev) => {
+        const picked = pickInitialGroup(res.channelGroups, prev || initialGroup);
+        const found = res.channelGroups.find((g) => g.name === picked);
+        setDraft(found ? initGroupDraft(found) : null);
+        return picked;
+      });
+      const views = buildUserGroupViews(res);
+      setSelectedUserGroupName((prev) => {
+        const picked = pickInitialUserGroup(views, prev || initialUserGroup);
+        const found = views.find((v) => v.name === picked);
+        setUserDraft(found ? initUserGroupDraft(found) : null);
+        return picked;
+      });
+    },
+    [initialGroup, initialUserGroup],
+  );
 
   const load = useCallback(async (force = false, rethrow = false) => {
     const mine = ++reqSeq.current;
@@ -83,12 +121,7 @@ export function PricingTab({
       setData(res);
       setLoadErr(null);
       onFreshness?.(res.asOf, res.tz);
-      setSelectedName((prev) => {
-        const picked = pickInitialGroup(res.channelGroups, prev || initialGroup);
-        const found = res.channelGroups.find((g) => g.name === picked);
-        setDraft(found ? initGroupDraft(found) : null);
-        return picked;
-      });
+      syncSelections(res);
     } catch (err: any) {
       if (mine !== reqSeq.current) return;
       const e = err as ApiError;
@@ -101,7 +134,7 @@ export function PricingTab({
     } finally {
       if (mine === reqSeq.current) setLoading(false);
     }
-  }, [initialGroup, onFreshness, onUnconfigured]);
+  }, [onFreshness, onUnconfigured, syncSelections]);
 
   useEffect(() => {
     void load(false);
@@ -113,15 +146,19 @@ export function PricingTab({
     return () => registerRefresh(null);
   }, [registerRefresh, load]);
 
-  useEffect(() => {
-    if (!registerOpenHistory) return;
-    registerOpenHistory(() => setHistoryOpen(true));
-    return () => registerOpenHistory(null);
-  }, [registerOpenHistory]);
-
   const userGroupMap = useMemo(
     () => new Map((data?.userGroups || []).map((u) => [u.name, u])),
     [data?.userGroups],
+  );
+
+  const channelMap = useMemo(
+    () => new Map((data?.channelGroups || []).map((g) => [g.name, g])),
+    [data?.channelGroups],
+  );
+
+  const userGroupViews = useMemo(
+    () => (data ? buildUserGroupViews(data) : []),
+    [data],
   );
 
   const selectedGroup: ChannelGroupPricing | null = useMemo(
@@ -129,13 +166,26 @@ export function PricingTab({
     [data, selectedName],
   );
 
+  const switchView = (next: PricingView) => {
+    setView(next);
+    setFloorPopoverOpen(false);
+    setBatchPopoverOpen(false);
+    onUrlPatch?.({ view: next === "group" ? null : next });
+  };
+
   const selectGroup = (group: ChannelGroupPricing) => {
     setSelectedName(group.name);
     setDraft(initGroupDraft(group));
     setBatchDeltaText("");
     setFloorPopoverOpen(false);
     setBatchPopoverOpen(false);
-    onSelectGroupParam?.(group.name);
+    onUrlPatch?.({ group: group.name });
+  };
+
+  const selectUserGroup = (ugView: UserGroupPricingView) => {
+    setSelectedUserGroupName(ugView.name);
+    setUserDraft(initUserGroupDraft(ugView));
+    onUrlPatch?.({ view: "customer", userGroup: ugView.name });
   };
 
   const filteredGroups = useMemo(() => {
@@ -144,7 +194,14 @@ export function PricingTab({
     return groups.filter((g) => {
       if (filter === "overrides" && g.overrideCount === 0) return false;
       if (filter === "belowCost" && g.belowCostCount === 0) return false;
-      if (q && !g.name.toLowerCase().includes(q) && !(g.description || "").toLowerCase().includes(q)) return false;
+      if (q) {
+        const matchName = g.name.toLowerCase().includes(q);
+        const matchDesc = (g.description || "").toLowerCase().includes(q);
+        const matchCustomer = g.overrides.some(
+          (o) => o.userGroup.toLowerCase().includes(q) || o.sampleUsers.some((u) => u.toLowerCase().includes(q)),
+        );
+        if (!matchName && !matchDesc && !matchCustomer) return false;
+      }
       return true;
     });
   }, [data?.channelGroups, search, filter]);
@@ -190,26 +247,31 @@ export function PricingTab({
       }));
   }, [data, draft]);
 
-  const handleApplyDone = (nextData: GroupPricingData, _rev: GroupPricingRevision) => {
-    setApplyOpen(false);
+  const applyNewSnapshot = (nextData: GroupPricingData) => {
     setData(nextData);
     onFreshness?.(nextData.asOf, nextData.tz);
-    const refreshed = nextData.channelGroups.find((g) => g.name === selectedName) || nextData.channelGroups[0] || null;
-    if (refreshed) {
-      setSelectedName(refreshed.name);
-      setDraft(initGroupDraft(refreshed));
+    const refreshedGroup = nextData.channelGroups.find((g) => g.name === selectedName) || nextData.channelGroups[0] || null;
+    if (refreshedGroup) {
+      setSelectedName(refreshedGroup.name);
+      setDraft(initGroupDraft(refreshedGroup));
     }
+    const nextViews = buildUserGroupViews(nextData);
+    const refreshedUg = nextViews.find((v) => v.name === selectedUserGroupName) || nextViews[0] || null;
+    if (refreshedUg) {
+      setSelectedUserGroupName(refreshedUg.name);
+      setUserDraft(initUserGroupDraft(refreshedUg));
+    }
+  };
+
+  const handleApplyDone = (nextData: GroupPricingData, _rev: GroupPricingRevision) => {
+    setApplyOpen(false);
+    setCustomerApplyState(null);
+    applyNewSnapshot(nextData);
     message.success(C.modalSuccess);
   };
 
   const handleRolledBack = (nextData: GroupPricingData, _rev: GroupPricingRevision) => {
-    setData(nextData);
-    onFreshness?.(nextData.asOf, nextData.tz);
-    const refreshed = nextData.channelGroups.find((g) => g.name === selectedName) || nextData.channelGroups[0] || null;
-    if (refreshed) {
-      setSelectedName(refreshed.name);
-      setDraft(initGroupDraft(refreshed));
-    }
+    applyNewSnapshot(nextData);
     message.success(C.rollbackSuccess);
   };
 
@@ -296,7 +358,7 @@ export function PricingTab({
             <p>{C.readDeniedDesc}</p>
             <ErrorDetail raw={loadErr.error.message} />
             <div className="jy-gp-guard-actions">
-              <Button type="primary" onClick={(e) => onOpenOwnSettings(e.currentTarget)}>自营站点设置</Button>
+              <Button type="primary" onClick={(e) => onOpenOwnSettings(e.currentTarget)}>{C.ownSettingsBtn}</Button>
               <Button onClick={() => void load(true)}>{C.retryBtn}</Button>
             </div>
           </div>
@@ -458,6 +520,36 @@ export function PricingTab({
 
   return (
     <div className="jy-gp">
+      {/* 顶栏双视角切换 + 改价记录与自营站点设置 */}
+      <div className="jy-gp-topbar">
+        <div className="jy-seg jy-gp-view-seg" role="tablist" aria-label="定价视角">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "group"}
+            aria-pressed={view === "group"}
+            onClick={() => switchView("group")}
+          >
+            {C.viewGroup}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "customer"}
+            aria-pressed={view === "customer"}
+            onClick={() => switchView("customer")}
+          >
+            {C.viewCustomer}
+          </button>
+        </div>
+        <div className="jy-gp-tabs-extra">
+          <Button size="small" onClick={() => setHistoryOpen(true)}>{C.historyBtn}</Button>
+          <Button size="small" icon={<Icon name="gear" />} onClick={(e) => onOpenOwnSettings(e.currentTarget)}>
+            {C.ownSettingsBtn}
+          </Button>
+        </div>
+      </div>
+
       {data.pendingRevision && (
         <Alert
           type="warning"
@@ -468,13 +560,30 @@ export function PricingTab({
         />
       )}
 
-      {data.channelGroups.length === 0 ? (
+      {view === "customer" ? (
+        userGroupViews.length === 0 ? (
+          <Panel label={C.tabLabel}>
+            <p className="jy-gp-empty">{C.noUserGroupsOnSite}</p>
+          </Panel>
+        ) : (
+          <PricingCustomerPane
+            data={data}
+            views={userGroupViews}
+            channelMap={channelMap}
+            selectedName={selectedUserGroupName}
+            draft={userDraft}
+            onSelectUserGroup={selectUserGroup}
+            onDraftChange={setUserDraft}
+            onOpenApply={(ugView, ugPlan) => setCustomerApplyState({ view: ugView, plan: ugPlan })}
+          />
+        )
+      ) : data.channelGroups.length === 0 ? (
         <Panel label={C.tabLabel}>
           <p className="jy-gp-empty">{C.noGroupsOnSite}</p>
         </Panel>
       ) : (
         <div className="jy-gp-workspace">
-          {/* 左栏：84+ 渠道分组快速筛选，独立内部滚动 */}
+          {/* 左栏：渠道分组快速筛选，独立内部滚动 */}
           <aside className="jy-gp-rail" aria-label="渠道分组列表">
             <div className="jy-gp-rail-head">
               <Input
@@ -779,7 +888,19 @@ export function PricingTab({
                               <td>
                                 <Tooltip title={`${C.activeUsersText(activeUsers, totalUsers)}${sampleUsers.length ? ` · 示例：${sampleUsers.join("、")}` : ""}`}>
                                   <div className="jy-gp-ug-cell">
-                                    <span className="jy-gp-ug-name">{name}</span>
+                                    <button
+                                      type="button"
+                                      className="jy-my-linkbtn jy-gp-ug-link"
+                                      onClick={() => {
+                                        const target = userGroupViews.find((v) => v.name === name);
+                                        if (target) {
+                                          setView("customer");
+                                          selectUserGroup(target);
+                                        }
+                                      }}
+                                    >
+                                      {name}
+                                    </button>
                                     {totalUsers > 0 && <span className="jy-gp-ug-count">{activeUsers} 人</span>}
                                   </div>
                                 </Tooltip>
@@ -948,18 +1069,24 @@ export function PricingTab({
       )}
 
       <PricingApplyModal
-        open={applyOpen}
+        open={applyOpen || customerApplyState != null}
+        mode={customerApplyState ? "customer" : "group"}
         group={selectedGroup}
         plan={plan}
+        userGroupView={customerApplyState?.view ?? null}
+        userPlan={customerApplyState?.plan ?? null}
         baseHash={data.baseHash}
-        onClose={() => setApplyOpen(false)}
+        onClose={() => {
+          setApplyOpen(false);
+          setCustomerApplyState(null);
+        }}
         onApplied={handleApplyDone}
         onStaleRefresh={() => void load(true)}
       />
 
       <PricingHistoryDrawer
         open={historyOpen}
-        channelGroup={selectedName}
+        channelGroup={view === "group" ? selectedName : null}
         baseHash={data.baseHash}
         tz={data.tz}
         onClose={() => setHistoryOpen(false)}

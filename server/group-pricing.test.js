@@ -185,3 +185,58 @@ test("过滤客户用户组占位并透出 UserUsableGroups 分组描述，不�
   assert.equal(view.channelGroups.find(g => g.name === "standby").description, "备用渠道，暂未开通道");
   assert.equal(view.channelGroups.find(g => g.name === "hidden_active").description, null);
 });
+
+test("客户批次只写一次，校验当前用户组与每个渠道，允许恢复仅该客户存在的专属价", async (t) => {
+  const fixture = groupPricingFixture(t);
+  const { rt } = fixture;
+  fixture.overrides.alice.archived = 2;
+  rt._userOpsDirectory.users.push({ group: "directory-only", username: "d", status: 1, role: 1 });
+  const { baseHash } = await getGroupPricing(rt);
+  const input = { baseHash, userGroup: "alice", changes: [{ channelGroup: "silver", action: "set", ratio: 1.7 },
+    { channelGroup: "archived", action: "remove" }], note: "客户沟通调整" };
+  for (const invalid of [{ ...input, channelGroup: "gold" }, { ...input, userGroup: "new" }, { baseHash },
+    { ...input, changes: [{ channelGroup: "other", action: "remove" }] }, { ...input, changes: [] }]) {
+    await assert.rejects(async () => applyGroupPricing(rt, invalid, actor), { code: "PRICING_INVALID_INPUT" });
+  }
+  const keys = [];
+  fixture.put = (key, replace) => { keys.push(key); replace(); return Response.json({ success: true }); };
+  const { revision, data } = await applyGroupPricing(rt, input, actor);
+  assert.deepEqual(keys, ["GroupGroupRatio"]);
+  assert.deepEqual(fixture.base, { gold: 1.6, legacy: 0 });
+  assert.deepEqual(fixture.overrides.alice, { gold: 1.4, silver: 1.7 });
+  assert.deepEqual(fixture.overrides.bob, { other: 0 });
+  assert.equal(revision.channelGroup, null);
+  assert.equal(revision.summary, "修改「alice」的 2 项专属价。客户沟通调整");
+  assert.deepEqual(revision.changes.map(c => [c.channelGroup, c.applied]), [["silver", true], ["archived", true]]);
+  await assert.rejects(applyGroupPricing(rt, input, actor), { code: "PRICING_STALE" });
+  const added = await applyGroupPricing(rt, { ...input, baseHash: data.baseHash, userGroup: "directory-only", changes: [input.changes[0]] }, actor);
+  assert.equal(added.revision.changes[0].userGroup, "directory-only");
+});
+
+test("客户批次部分回读后只回滚已确认的一项，回退记录保留跨组表头", async (t) => {
+  const fixture = groupPricingFixture(t);
+  const { rt } = fixture;
+  const { baseHash } = await getGroupPricing(rt);
+  fixture.put = () => {
+    fixture.overrides.alice.silver = 1.7;
+    return Response.json({ success: true });
+  };
+  const changes = [{ channelGroup: "silver", action: "set", ratio: 1.7 }, { channelGroup: "gold", action: "remove" }];
+  let revision;
+  await assert.rejects(applyGroupPricing(rt, { baseHash, userGroup: "alice", changes }, actor), error => {
+    assert.equal(error.code, "OWN_OPTION_PARTIAL_WRITE");
+    revision = error.revision;
+    assert.deepEqual(revision.changes.map(change => change.applied), [true, false]);
+    return true;
+  });
+  fixture.put = null;
+  fixture.overrides.alice.gold = 1.42;
+  const current = await getGroupPricing(rt), input = { revisionId: revision.id, baseHash: current.baseHash };
+  const { preview } = await rollbackGroupPricing(rt, { ...input, dryRun: true }, actor);
+  assert.equal(preview.channelGroup, null);
+  assert.deepEqual(preview.changes.map(c => [c.channelGroup, c.afterRatio]), [["silver", null]]);
+  const result = await rollbackGroupPricing(rt, input, actor);
+  assert.equal(result.revision.channelGroup, null);
+  assert.equal(result.revision.sourceRevisionId, revision.id);
+  assert.deepEqual(fixture.overrides.alice, { gold: 1.42 });
+});

@@ -39,6 +39,12 @@ const PATHS: Record<string, React.ReactNode> = {
       <path d="M6.5 14v-4h3v4" />
     </>
   ),
+  pricing: (
+    <>
+      <path d="M2.5 8.5V3.5a1 1 0 0 1 1-1h5L14 8l-5.5 5.5L2.5 8.5Z" />
+      <circle cx="5.75" cy="5.75" r=".85" fill="currentColor" stroke="none" />
+    </>
+  ),
   analytics: (
     <>
       <path d="M2 14h12" />

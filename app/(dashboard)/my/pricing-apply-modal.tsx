@@ -1,5 +1,5 @@
 "use client";
-// 改价确认弹窗：逐行展示改价前、改价后、主站倍率与影响用户数，提交并处理并发冲突或部分写入。
+// 改价确认弹窗：同时支持「按渠道分组」与「按客户跨多渠道」两种提交模式，逐行展示变动、处理并发冲突或部分写入。
 import { useEffect, useState } from "react";
 import { Alert, Button, Input, Modal } from "antd";
 import { api } from "../../../lib/client";
@@ -9,20 +9,33 @@ import { ErrorDetail } from "../../components/error-detail";
 import { StatusText } from "../../components/status";
 import { PRICING_COPY as C } from "./pricing-copy";
 import { formatPriceCny, formatRatioText, formatSignedPrice } from "./pricing-format";
-import type { ChannelGroupPricing, DraftPlan, GroupPricingData, GroupPricingRevision } from "./pricing-format";
+import type {
+  ChannelGroupPricing,
+  DraftPlan,
+  GroupPricingData,
+  GroupPricingRevision,
+  UserGroupDraftPlan,
+  UserGroupPricingView,
+} from "./pricing-format";
 
 export function PricingApplyModal({
   open,
+  mode = "group",
   group,
   plan,
+  userGroupView,
+  userPlan,
   baseHash,
   onClose,
   onApplied,
   onStaleRefresh,
 }: {
   open: boolean;
-  group: ChannelGroupPricing | null;
-  plan: DraftPlan;
+  mode?: "group" | "customer";
+  group?: ChannelGroupPricing | null;
+  plan?: DraftPlan | null;
+  userGroupView?: UserGroupPricingView | null;
+  userPlan?: UserGroupDraftPlan | null;
   baseHash: string;
   onClose: () => void;
   onApplied: (nextData: GroupPricingData, revision: GroupPricingRevision) => void;
@@ -35,6 +48,12 @@ export function PricingApplyModal({
   const [partialRevision, setPartialRevision] = useState<GroupPricingRevision | null>(null);
   const [genericError, setGenericError] = useState<{ text: string; raw?: string } | null>(null);
 
+  const isCustomer = mode === "customer";
+  const targetName = isCustomer ? userGroupView?.name : group?.name;
+  const activeCount = isCustomer ? (userPlan?.items.length ?? 0) : (plan?.items.length ?? 0);
+  const activeErrors = isCustomer ? (userPlan?.errors.length ?? 0) : (plan?.errors.length ?? 0);
+  const belowCostCount = isCustomer ? (userPlan?.belowCostCount ?? 0) : (plan?.belowCostCount ?? 0);
+
   useEffect(() => {
     if (!open) return;
     setNote("");
@@ -43,27 +62,36 @@ export function PricingApplyModal({
     setWriteDenied(null);
     setPartialRevision(null);
     setGenericError(null);
-  }, [open, baseHash, group?.name]);
+  }, [open, baseHash, mode, targetName]);
 
   const submit = async () => {
-    if (!group || submitting || !plan.items.length || plan.errors.length) return;
+    if (submitting || !activeCount || activeErrors > 0) return;
+    if (isCustomer && (!userGroupView || !userPlan)) return;
+    if (!isCustomer && (!group || !plan)) return;
+
     setSubmitting(true);
     setStaleError(null);
     setWriteDenied(null);
     setPartialRevision(null);
     setGenericError(null);
     try {
-      const res = await api("/api/group-pricing/apply", {
-        method: "POST",
-        body: {
+      const body = isCustomer
+        ? {
           baseHash,
-          channelGroup: group.name,
-          floorCny: plan.floorCny,
-          publicChange: plan.publicChange,
-          overrideChanges: plan.overrideChanges,
+          userGroup: userGroupView!.name,
+          floorCny: userPlan!.floorCny,
+          changes: userPlan!.changes,
           note: note.trim() || undefined,
-        },
-      });
+        }
+        : {
+          baseHash,
+          channelGroup: group!.name,
+          floorCny: plan!.floorCny,
+          publicChange: plan!.publicChange,
+          overrideChanges: plan!.overrideChanges,
+          note: note.trim() || undefined,
+        };
+      const res = await api("/api/group-pricing/apply", { method: "POST", body });
       if (res?.data && res?.revision) {
         onApplied(res.data, res.revision);
       } else {
@@ -95,7 +123,7 @@ export function PricingApplyModal({
     <Modal
       open={open}
       onCancel={() => { if (!submitting) onClose(); }}
-      title={C.modalTitle}
+      title={isCustomer ? C.modalCustomerTitle : C.modalTitle}
       width={720}
       destroyOnHidden
       mask={{ closable: !submitting }}
@@ -115,7 +143,7 @@ export function PricingApplyModal({
             <Button
               type="primary"
               loading={submitting}
-              disabled={!plan.items.length || plan.errors.length > 0}
+              disabled={!activeCount || activeErrors > 0}
               onClick={() => void submit()}
             >
               {submitting ? C.modalApplying : C.modalConfirmBtn}
@@ -124,12 +152,18 @@ export function PricingApplyModal({
         )
       }
     >
-      {group && (
-        <div className="jy-gp-modal">
-          <p className="jy-gp-modal-sub">{C.modalSub(group.name)}</p>
+      {targetName && (
+        <div className="jy-gp-modal-body">
+          <p className="jy-gp-modal-sub">
+            {isCustomer ? C.modalCustomerSub(targetName) : C.modalSub(targetName)}
+          </p>
 
-          {plan.belowCostCount > 0 && !partialRevision && (
-            <Alert type="warning" showIcon title={C.modalBelowCostWarn(plan.belowCostCount)} />
+          {isCustomer && userGroupView && userGroupView.totalUsers > 1 && !partialRevision && (
+            <Alert type="info" showIcon title={C.sharedGroupWarn(userGroupView.totalUsers)} />
+          )}
+
+          {belowCostCount > 0 && !partialRevision && (
+            <Alert type="warning" showIcon title={C.modalBelowCostWarn(belowCostCount)} />
           )}
 
           {staleError && (
@@ -167,7 +201,7 @@ export function PricingApplyModal({
             <table className="jy-gp-preview-table jy-num">
               <thead>
                 <tr>
-                  <th>调整对象</th>
+                  <th>{isCustomer ? C.colChannelGroup : "调整对象"}</th>
                   <th className="r">改价前</th>
                   <th className="r">改价后</th>
                   <th className="r">写入主站倍率</th>
@@ -177,9 +211,15 @@ export function PricingApplyModal({
               <tbody>
                 {partialRevision
                   ? partialRevision.changes.map((ch, idx) => (
-                    <tr key={`${ch.target}:${ch.userGroup ?? ""}:${idx}`}>
+                    <tr key={`${ch.target}:${ch.channelGroup}:${ch.userGroup ?? ""}:${idx}`}>
                       <td>
-                        <strong>{ch.target === "public" ? "公开价" : ch.userGroup}</strong>
+                        <strong>
+                          {isCustomer
+                            ? ch.channelGroup
+                            : ch.target === "public"
+                              ? "公开价"
+                              : ch.userGroup}
+                        </strong>
                       </td>
                       <td className="r">{formatPriceCny(ch.beforePriceCny)}</td>
                       <td className="r">
@@ -197,50 +237,90 @@ export function PricingApplyModal({
                       </td>
                     </tr>
                   ))
-                  : plan.items.map((item) => {
-                    const delta =
-                      item.beforePriceCny != null && item.effectiveAfterPriceCny != null
-                        ? item.effectiveAfterPriceCny - item.beforePriceCny
-                        : null;
-                    return (
-                      <tr key={`${item.target}:${item.userGroup ?? ""}`}>
-                        <td>
-                          <strong>{item.target === "public" ? "公开价" : item.userGroup}</strong>
-                          {item.target === "override" && item.totalUsers > 0 && (
-                            <span className="jy-gp-cell-sub">{C.activeUsersText(item.activeUsers, item.totalUsers)}</span>
-                          )}
-                        </td>
-                        <td className="r">
-                          <div>{formatPriceCny(item.beforePriceCny)}</div>
-                          <span className="jy-gp-cell-sub">{formatRatioText(item.beforeRatio)}</span>
-                        </td>
-                        <td className="r">
-                          <div>
-                            {item.action === "remove"
-                              ? formatPriceCny(item.effectiveAfterPriceCny)
-                              : formatPriceCny(item.afterPriceCny)}
-                          </div>
-                          <span className="jy-gp-cell-sub">
-                            {item.action === "remove" ? C.willRemoveTag : formatSignedPrice(delta)}
-                          </span>
-                        </td>
-                        <td className="r">
-                          {item.action === "remove" ? "移除专属项" : formatRatioText(item.afterRatio)}
-                        </td>
-                        <td className="r">
-                          {item.belowCost ? (
-                            <StatusText level="crit">{C.belowCostTag}</StatusText>
-                          ) : item.floored ? (
-                            <StatusText level="warn">{C.flooredTag}</StatusText>
-                          ) : item.isNew ? (
-                            <StatusText level="info">{C.newOverrideTag}</StatusText>
-                          ) : (
-                            <StatusText level="good">就绪</StatusText>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  : isCustomer
+                    ? (userPlan?.items || []).map((item) => {
+                      const delta =
+                        item.beforePriceCny != null && item.effectiveAfterPriceCny != null
+                          ? item.effectiveAfterPriceCny - item.beforePriceCny
+                          : null;
+                      return (
+                        <tr key={item.channelGroup}>
+                          <td><strong>{item.channelGroup}</strong></td>
+                          <td className="r">
+                            <div>{formatPriceCny(item.beforePriceCny)}</div>
+                            <span className="jy-gp-cell-sub">{formatRatioText(item.beforeRatio)}</span>
+                          </td>
+                          <td className="r">
+                            <div>
+                              {item.action === "remove"
+                                ? formatPriceCny(item.effectiveAfterPriceCny)
+                                : formatPriceCny(item.afterPriceCny)}
+                            </div>
+                            <span className="jy-gp-cell-sub">
+                              {item.action === "remove" ? C.willRemoveTag : formatSignedPrice(delta)}
+                            </span>
+                          </td>
+                          <td className="r">
+                            {item.action === "remove" ? "移除专属项" : formatRatioText(item.afterRatio)}
+                          </td>
+                          <td className="r">
+                            {item.belowCost ? (
+                              <StatusText level="crit">{C.belowCostTag}</StatusText>
+                            ) : item.floored ? (
+                              <StatusText level="warn">{C.flooredTag}</StatusText>
+                            ) : item.isNew ? (
+                              <StatusText level="info">{C.newOverrideTag}</StatusText>
+                            ) : (
+                              <StatusText level="good">就绪</StatusText>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                    : (plan?.items || []).map((item) => {
+                      const delta =
+                        item.beforePriceCny != null && item.effectiveAfterPriceCny != null
+                          ? item.effectiveAfterPriceCny - item.beforePriceCny
+                          : null;
+                      return (
+                        <tr key={`${item.target}:${item.userGroup ?? ""}`}>
+                          <td>
+                            <strong>{item.target === "public" ? "公开价" : item.userGroup}</strong>
+                            {item.target === "override" && item.totalUsers > 0 && (
+                              <span className="jy-gp-cell-sub">{C.activeUsersText(item.activeUsers, item.totalUsers)}</span>
+                            )}
+                          </td>
+                          <td className="r">
+                            <div>{formatPriceCny(item.beforePriceCny)}</div>
+                            <span className="jy-gp-cell-sub">{formatRatioText(item.beforeRatio)}</span>
+                          </td>
+                          <td className="r">
+                            <div>
+                              {item.action === "remove"
+                                ? formatPriceCny(item.effectiveAfterPriceCny)
+                                : formatPriceCny(item.afterPriceCny)}
+                            </div>
+                            <span className="jy-gp-cell-sub">
+                              {item.action === "remove" ? C.willRemoveTag : formatSignedPrice(delta)}
+                            </span>
+                          </td>
+                          <td className="r">
+                            {item.action === "remove" ? "移除专属项" : formatRatioText(item.afterRatio)}
+                          </td>
+                          <td className="r">
+                            {item.belowCost ? (
+                              <StatusText level="crit">{C.belowCostTag}</StatusText>
+                            ) : item.floored ? (
+                              <StatusText level="warn">{C.flooredTag}</StatusText>
+                            ) : item.isNew ? (
+                              <StatusText level="info">{C.newOverrideTag}</StatusText>
+                            ) : (
+                              <StatusText level="good">就绪</StatusText>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
               </tbody>
             </table>
           </div>
@@ -250,10 +330,10 @@ export function PricingApplyModal({
               <label htmlFor="jy-gp-note">{C.modalNoteLabel}</label>
               <Input
                 id="jy-gp-note"
+                maxLength={128}
+                placeholder={C.modalNotePlaceholder}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder={C.modalNotePlaceholder}
-                maxLength={120}
                 disabled={submitting}
               />
             </div>

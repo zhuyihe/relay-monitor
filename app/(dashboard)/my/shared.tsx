@@ -11,10 +11,10 @@ export type OwnRange = (typeof RANGES)[number];
 // 接口只支持这三档；名字和别的页同一份（RANGE_TEXT）
 export const RANGE_OPTIONS: { value: OwnRange; label: string }[] = RANGES.map((value) => ({ value, label: RANGE_TEXT[value] }));
 
-export const TABS = ["overview", "models", "pricing"] as const;
+export const TABS = ["overview", "models"] as const;
 export type MyTab = (typeof TABS)[number];
 // 标签名：标签栏和页里「去某某标签看」的提示共用
-export const TAB_TEXT: Record<MyTab, string> = { overview: "概览", models: "模型与渠道", pricing: "渠道分组定价" };
+export const TAB_TEXT: Record<MyTab, string> = { overview: "概览", models: "模型与渠道" };
 
 // 自营业务里几个面板的名字：按钮、标题、提示里提到时同一个说法（design/ui-copy-spec.md §11）；
 // 「利润怎么算」日报也用，在 lib/format.js 的 BASIS_TITLE

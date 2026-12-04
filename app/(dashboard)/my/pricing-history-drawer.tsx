@@ -32,7 +32,7 @@ export function PricingHistoryDrawer({
   onNeedRefresh,
 }: {
   open: boolean;
-  channelGroup: string;
+  channelGroup: string | null;
   baseHash: string;
   tz: string;
   onClose: () => void;
@@ -40,7 +40,7 @@ export function PricingHistoryDrawer({
   onNeedRefresh: () => void;
 }) {
   const phone = Grid.useBreakpoint().md === false;
-  const [scope, setScope] = useState<"current" | "all">("current");
+  const [scope, setScope] = useState<"current" | "all">(channelGroup ? "current" : "all");
   const [revisions, setRevisions] = useState<GroupPricingRevision[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -72,6 +72,10 @@ export function PricingHistoryDrawer({
       setLoading(false);
     }
   }, [scope, channelGroup]);
+
+  useEffect(() => {
+    if (!channelGroup && scope === "current") setScope("all");
+  }, [channelGroup, scope]);
 
   useEffect(() => {
     if (open) void loadList(false);
@@ -196,7 +200,10 @@ export function PricingHistoryDrawer({
                 <article key={rev.id} className="jy-gp-rev-item">
                   <div className="jy-gp-rev-head">
                     <div className="jy-gp-rev-meta">
-                      <strong>{rev.channelGroup}</strong>
+                      <strong>
+                        {rev.channelGroup
+                          || (rev.changes[0]?.userGroup ? `客户组 · ${rev.changes[0].userGroup}` : "跨分组改价")}
+                      </strong>
                       <span className="jy-caption">
                         {rev.kind === "rollback" ? C.historyKindRollback : C.historyKindApply} · {rev.actor} · {formatZonedTime(rev.createdAtMs, tz)}
                       </span>
@@ -240,7 +247,13 @@ export function PricingHistoryDrawer({
                       <tbody>
                         {rev.changes.map((ch, idx) => (
                           <tr key={`${rev.id}:${idx}`}>
-                            <td>{ch.target === "public" ? "公开价" : ch.userGroup}</td>
+                            <td>
+                              {ch.target === "public"
+                                ? "公开价"
+                                : rev.channelGroup == null
+                                  ? `${ch.channelGroup} · ${ch.userGroup}`
+                                  : ch.userGroup}
+                            </td>
                             <td className="r">{formatPriceCny(ch.beforePriceCny)}</td>
                             <td className="r">
                               {ch.action === "remove"
@@ -324,7 +337,13 @@ export function PricingHistoryDrawer({
                   <tbody>
                     {previewData.conflicts.map((cf, i) => (
                       <tr key={i}>
-                        <td>{cf.target === "public" ? "公开价" : cf.userGroup}</td>
+                        <td>
+                          {cf.target === "public"
+                            ? (previewData.channelGroup ? "公开价" : `${cf.channelGroup} · 公开价`)
+                            : previewData.channelGroup == null
+                              ? `${cf.channelGroup} · ${cf.userGroup}`
+                              : cf.userGroup}
+                        </td>
                         <td className="r">{cf.expectedRatio == null ? "无专属价" : formatRatioText(cf.expectedRatio)}</td>
                         <td className="r">{cf.currentRatio == null ? "无专属价" : formatRatioText(cf.currentRatio)}</td>
                       </tr>
@@ -349,7 +368,13 @@ export function PricingHistoryDrawer({
                 <tbody>
                   {previewData.changes.map((ch, idx) => (
                     <tr key={idx}>
-                      <td>{ch.target === "public" ? "公开价" : ch.userGroup}</td>
+                      <td>
+                        {ch.target === "public"
+                          ? (previewData.channelGroup ? "公开价" : `${ch.channelGroup} · 公开价`)
+                          : previewData.channelGroup == null
+                            ? `${ch.channelGroup} · ${ch.userGroup}`
+                            : ch.userGroup}
+                      </td>
                       <td className="r">{formatPriceCny(ch.beforePriceCny)}</td>
                       <td className="r">
                         {ch.action === "remove"

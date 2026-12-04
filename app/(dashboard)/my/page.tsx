@@ -6,6 +6,7 @@
 // 按明细细算另走 /api/own/audit，开销大，只在点按钮时请求。
 import "../../styles/pages/my.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "antd";
 import { api } from "../../../lib/client";
 import { visibleInterval } from "../../../lib/visible-interval.js";
@@ -24,8 +25,6 @@ import type { StationDrawerHandle } from "../stations/station-drawer";
 import { useUrlParams, useUrlState } from "../../components/use-url-state";
 import { ModelsTab } from "./models-tab";
 import { FC_TITLE, OVERVIEW_TITLES, OverviewTab } from "./overview-tab";
-import { PricingTab } from "./pricing-tab";
-import { PRICING_COPY } from "./pricing-copy";
 import { describeError } from "../../../lib/error-copy";
 import { MY_TEXT, RANGES, RANGE_OPTIONS, TABS, TAB_TEXT, deriveOwn } from "./shared";
 import type { MyTab, OwnRange } from "./shared";
@@ -50,15 +49,21 @@ const COPY = {
 };
 
 export default function MyStationPage() {
+  const router = useRouter();
   // 默认近 7 天：「今天」在早上几乎是空的，首屏看不出走势
-  const [urlParams, setUrlParams] = useUrlParams();
+  const [urlParams] = useUrlParams();
   const [range, setRange] = useUrlState<OwnRange>("range", "7d", RANGES);
   const [tab, setTab] = useUrlState<MyTab>("tab", "overview", TABS);
-  const pricingGroup = urlParams.get("group");
-  const isPricing = tab === "pricing";
-  const pricingRefreshRef = useRef<(() => Promise<void>) | null>(null);
-  const pricingHistoryRef = useRef<(() => void) | null>(null);
-  const [pricingMeta, setPricingMeta] = useState<{ asOf: number | null; tz?: string }>({ asOf: null });
+  const legacyPricing = urlParams.get("tab") === "pricing";
+  const legacyGroup = urlParams.get("group");
+
+  useEffect(() => {
+    if (!legacyPricing) return;
+    const qs = new URLSearchParams();
+    if (legacyGroup) qs.set("group", legacyGroup);
+    const suffix = qs.toString();
+    router.replace(suffix ? `/pricing?${suffix}` : "/pricing");
+  }, [legacyPricing, legacyGroup, router]);
 
   // data 是最近一次成功的结果（可能是上一个范围的，换范围时先留着变淡显示）
   const [data, setData] = useState<any>(null);
@@ -120,12 +125,12 @@ export default function MyStationPage() {
     }
   }, []);
 
-  // 范围变化立即拉取；约 60 秒自动刷新一次，切回标签页立即刷一次；分组定价页签独立加载，不触发分析轮询
+  // 范围变化立即拉取；约 60 秒自动刷新一次，切回标签页立即刷一次；旧链接跳 /pricing 时不触发分析轮询
   useEffect(() => {
-    if (isPricing) return;
+    if (legacyPricing) return;
     load(false, range);
     return visibleInterval(() => load(true), 60000);
-  }, [range, load, isPricing]);
+  }, [range, load, legacyPricing]);
 
   // 范围一换，上一次细算的结果就不是这段时间的了
   useEffect(() => {
@@ -150,28 +155,19 @@ export default function MyStationPage() {
     }
   };
 
-  const reload = useCallback(() => {
-    if (isPricing && pricingRefreshRef.current) return pricingRefreshRef.current().catch(() => {});
-    return load(true);
-  }, [isPricing, load]);
-  const onRefresh = useCallback(() => {
-    if (isPricing && pricingRefreshRef.current) return pricingRefreshRef.current();
-    return load(true, rangeRef.current, true, true);
-  }, [isPricing, load]);
-  const onPricingFreshness = useCallback((nextAsOf: number | null, tz?: string) => setPricingMeta({ asOf: nextAsOf, tz }), []);
-  const registerPricingRefresh = useCallback((fn: (() => Promise<void>) | null) => { pricingRefreshRef.current = fn; }, []);
-  const registerPricingHistory = useCallback((fn: (() => void) | null) => { pricingHistoryRef.current = fn; }, []);
-  const onSelectPricingGroup = useCallback((group: string) => setUrlParams({ group: group || null }), [setUrlParams]);
-  const onPricingUnconfigured = useCallback(() => setUnconfigured(true), []);
+  const reload = useCallback(() => load(true), [load]);
+  const onRefresh = useCallback(() => load(true, rangeRef.current, true, true), [load]);
 
-  // 外壳会把范围控件渲染两次，元素要稳定；没设置自营站点或处于分组定价时不给时间范围
+  // 外壳会把范围控件渲染两次，元素要稳定；没设置自营站点时不给时间范围
   const rangePicker = useMemo(
-    () => (unconfigured || isPricing ? undefined : <RangePicker value={range} options={RANGE_OPTIONS} tz={data?.tz} range={data?.range === range && data.startMs != null ? data : undefined} onChange={(x) => setRange(x as OwnRange)} />),
-    [unconfigured, isPricing, range, setRange, data],
+    () => (unconfigured || legacyPricing ? undefined : <RangePicker value={range} options={RANGE_OPTIONS} tz={data?.tz} range={data?.range === range && data.startMs != null ? data : undefined} onChange={(x) => setRange(x as OwnRange)} />),
+    [unconfigured, legacyPricing, range, setRange, data],
   );
-  useShellPage({ onRefresh, asOf: isPricing ? pricingMeta.asOf : asOf, range: rangePicker, tz: isPricing ? pricingMeta.tz : data?.tz });
+  useShellPage({ onRefresh, asOf, range: rangePicker, tz: data?.tz });
 
   const view = useMemo(() => (data ? deriveOwn(data) : null), [data]);
+
+  if (legacyPricing) return null;
 
   if (unconfigured) {
     return (
@@ -200,39 +196,13 @@ export default function MyStationPage() {
       idPrefix="my"
       label={COPY.tabsLabel}
       extra={
-        <div className="jy-gp-tabs-extra">
-          {isPricing && (
-            <Button onClick={() => pricingHistoryRef.current?.()}>{PRICING_COPY.historyBtn}</Button>
-          )}
-          {/* 已经设置好：按钮写它去的那一页的名字，不写「去设置」（规范 §3.5 只用于还没设置） */}
-          <Button icon={<Icon name="gear" />} onClick={(event) => void openOwnStation(event.currentTarget)}>
-            {COPY.ownSettings}
-          </Button>
-        </div>
+        // 已经设置好：按钮写它去的那一页的名字，不写「去设置」（规范 §3.5 只用于还没设置）
+        <Button icon={<Icon name="gear" />} onClick={(event) => void openOwnStation(event.currentTarget)}>
+          {COPY.ownSettings}
+        </Button>
       }
     />
   );
-
-  // 分组定价独立加载，不依赖自营分析接口成功
-  if (isPricing) {
-    return (
-      <div className="jy-page jy-my">
-        {tabsBar}
-        <TabPanel idPrefix="my" tabKey="pricing" active>
-          <PricingTab
-            initialGroup={pricingGroup}
-            onSelectGroupParam={onSelectPricingGroup}
-            onOpenOwnSettings={(trigger) => void openOwnStation(trigger)}
-            onUnconfigured={onPricingUnconfigured}
-            onFreshness={onPricingFreshness}
-            registerRefresh={registerPricingRefresh}
-            registerOpenHistory={registerPricingHistory}
-          />
-        </TabPanel>
-        <StationDrawer ref={drawerRef} types={stationTypes} onSaved={reload} />
-      </div>
-    );
-  }
 
   const currentErr = err && err.range === range ? err : null;
   // 没有数据，或手里只有别的范围的旧数据而当前范围失败了：整页报错

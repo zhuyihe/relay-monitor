@@ -12,7 +12,7 @@ const revisionFromRow = (row) => row ? {
   createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
 } : null;
 
-const initialRevision = (data) => ({ sourceRevisionId: null, floorCny: null, after: null, errorMessage: null,
+const initialRevision = (data) => ({ channelGroup: null, sourceRevisionId: null, floorCny: null, after: null, errorMessage: null,
   updatedAtMs: data.createdAtMs, status: "pending", ...data });
 
 export class GroupPricingStore {

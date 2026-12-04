@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { ACCESS_TOKEN_LEGACY_RETIRED, ACCESS_TOKEN_SCOPE_DENIED } from "../lib/access-token-scopes.js";
 import { businessTimeZone } from "../lib/business-time.js";
-import { planGroupPricingApply, planGroupPricingRollback, pricingBaseHash, pricingInputError, reconcileActualState } from "../lib/group-pricing.js";
+import { planGroupPricingApply, planGroupPricingCustomerApply, planGroupPricingRollback, pricingBaseHash, pricingGroupNameIsValid as nameIsValid, pricingInputError, reconcileActualState } from "../lib/group-pricing.js";
 import { invalidateOwnOptionShare, queryAccountIdentity, readOwnGroupRatiosStrict, updateOwnOption } from "../lib/providers.js";
 import { groupPricingStoreOf } from "./group-pricing-store.js";
 import { ownChannelList } from "./own-helpers.js";
 import { ownStationOf } from "./user-ops.js";
+import { UserOpsStore } from "./user-ops-store.js";
 
 const pricingError = (code, message, details) => Object.assign(new Error(message), { code, ...details });
 const stalePricing = () => pricingError("PRICING_STALE", "主站价格或站点设置已变化，请重新查看价格");
@@ -13,7 +14,6 @@ const unavailable = () => pricingError("UPSTREAM_UNAVAILABLE", "暂时读不到�
 const WRITE_RESULTS = {
   partial: "主站只改了部分价格", unchanged: "主站价格没有修改", unverified: "还不能确认主站价格", failed: "主站价格没有修改",
 };
-const nameIsValid = (name) => typeof name === "string" && name.trim() !== "" && [...name].length <= 128;
 const validHash = (hash) => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash);
 const validId = (id) => (typeof id === "number" || typeof id === "string" && /^\d+$/.test(id)) && Number.isSafeInteger(Number(id)) && Number(id) > 0;
 const ratioIn = (record, key) => Object.hasOwn(record, key) ? record[key] : null;
@@ -85,10 +85,13 @@ async function readCurrent(rt, station, own, writing) {
   return { options, asOf: Date.now(), baseHash: pricingBaseHash({ ...own, authVersion: station.authVersion || 1, ...options }) };
 }
 
+const localDirectory = (rt, stationId) => rt._userOpsDirectory?.stationId === stationId
+  ? rt._userOpsDirectory
+  : (rt._userOpsStore || (typeof rt.pool?.query === "function" ? (rt._userOpsStore = new UserOpsStore(rt.pool)) : null))?.getDirectory(stationId);
+
 async function readPageInputs(rt, station, own) {
-  const directory = rt._userOpsDirectory?.stationId === own.id ? rt._userOpsDirectory : rt._userOpsStore?.getDirectory(own.id);
   const [users, channels, sources] = await Promise.all([
-    directory,
+    localDirectory(rt, own.id),
     ownChannelList(rt, station).catch(() => { throw unavailable(); }),
     rt.reconciliation?.cachedGroupPricingSources?.(own, own.namespaceKey),
   ]);
@@ -159,6 +162,27 @@ export function getGroupPricing(rt) {
   });
 }
 
+export async function searchGroupPricingCustomers(rt, { q = "", limit: rawLimit = "20" }) {
+  const limit = Number(rawLimit);
+  if (typeof q !== "string" || [...q].length > 128 || !/^\d+$/.test(rawLimit) || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+    throw pricingInputError("客户搜索的条件不正确");
+  }
+  const own = ownStationOf(rt);
+  if (!own) throw pricingError("OWN_STATION_UNSET", "请先设置自营站点");
+  const directory = await localDirectory(rt, own.id);
+  if (directory?.stationId !== own.id || ownStationOf(rt)?.id !== own.id) {
+    return { customers: [], directoryAt: null, truncated: false };
+  }
+  const keyword = q.trim().toLowerCase();
+  const matches = directory.users.filter(user => user.role < 10 && (!keyword ||
+    [user.username, user.displayName ?? user.display_name, user.group].some(value => String(value ?? "").toLowerCase().includes(keyword))));
+  matches.sort((a, b) => a.username.localeCompare(b.username));
+  const customers = matches.slice(0, limit).map(user => ({
+    id: user.id, username: user.username, displayName: user.displayName ?? user.display_name ?? "", group: user.group ?? "", status: user.status,
+  }));
+  return { customers, directoryAt: directory.at ?? null, truncated: matches.length > limit };
+}
+
 export function listGroupPricingRevisions(rt, input) {
   const limit = input.limit == null || input.limit === "" ? 20 : Number(input.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || input.beforeId && !validId(input.beforeId) || input.channelGroup && !nameIsValid(input.channelGroup)) {
@@ -216,18 +240,30 @@ async function publish(rt, station, own, { options }, inputs, plan, { channelGro
 }
 
 export function applyGroupPricing(rt, input, { actor }) {
-  if (!input || !validHash(input.baseHash) || !nameIsValid(input.channelGroup) ||
+  const byCustomer = input != null && Object.hasOwn(input, "userGroup");
+  if (!input || !validHash(input.baseHash) || byCustomer === Object.hasOwn(input, "channelGroup") ||
+    !nameIsValid(byCustomer ? input.userGroup : input.channelGroup) ||
     input.note != null && (typeof input.note !== "string" || [...input.note].length > 128) ||
     input.floorCny != null && (!Number.isFinite(input.floorCny) || input.floorCny < 0 || input.floorCny > 999999.999999)) {
     throw pricingInputError("请检查要修改的分组、最低价和备注");
   }
-  const { channelGroup, floorCny, publicChange, overrideChanges } = input;
+  const { channelGroup = null, userGroup, floorCny, publicChange, overrideChanges = [] } = input;
   return withOwn(rt, true, async (station, own) => {
     const current = await readCurrent(rt, station, own, true);
     if (current.baseHash !== input.baseHash) throw stalePricing();
+    const tables = current.options;
+    if (byCustomer) {
+      const inputs = await readPageInputs(rt, station, own);
+      if (!Object.hasOwn(tables.groupGroupRatio, userGroup) && !inputs.users.some(user => user.group === userGroup)) {
+        throw pricingInputError("找不到要修改的用户组");
+      }
+      const activeChannelGroups = new Set(inputs.channels.flatMap(channel => channel.groups));
+      const plan = planGroupPricingCustomerApply({ ...tables, userGroup, sellRate: own.sellRate, floorCny,
+        changes: input.changes, activeChannelGroups });
+      return publish(rt, station, own, current, inputs, plan, { channelGroup: null, actor, floorCny, note: input.note?.trim() });
+    }
     const plan = planGroupPricingApply({ ...current.options, channelGroup, sellRate: own.sellRate, floorCny, publicChange, overrideChanges });
     const inputs = await readPageInputs(rt, station, own);
-    const tables = current.options;
     const existingGroup = Object.hasOwn(tables.groupRatio, channelGroup) || inputs.channels.some(channel => channel.groups.includes(channelGroup)) ||
       Object.values(tables.groupGroupRatio).some(overrides => Object.hasOwn(overrides, channelGroup));
     if (!existingGroup) throw pricingInputError("找不到要修改的渠道分组");
@@ -252,7 +288,7 @@ export function rollbackGroupPricing(rt, input, { actor }) {
     if (!revision || revision.stationId !== own.id || revision.namespaceKey !== own.namespaceKey || !["applied", "partial"].includes(revision.status)) {
       throw pricingInputError("找不到可恢复的改价记录");
     }
-    const { channelGroup } = revision;
+    const channelGroup = revision.channelGroup ?? null;
     const plan = planGroupPricingRollback({ currentGroupRatio: current.options.groupRatio,
       currentGroupGroupRatio: current.options.groupGroupRatio, revision, sellRate: own.sellRate });
     if (input.dryRun) return { ok: true, preview: { revisionId: revision.id, channelGroup, changes: plan.changes, conflicts: plan.conflicts } };
