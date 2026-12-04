@@ -65,8 +65,11 @@ const pendingFromRow = (row) => {
 // 站点彻底删除、或者自营站点换了地址（同一个 id 读另一个站）时：进度和桶一起清掉，不然会从旧进度接着读新站点、两个站的数混在一个桶里
 export async function forgetOwnLog(rt, stationId) {
   if (!rt?.pool) return;
-  await (rt._ownLogStore ||= new OwnLogStore(rt.pool)).deleteStation(stationId);
-  await (rt._ownErrorStore ||= new OwnLogStore(rt.pool, ERROR_SPEC)).deleteStation(stationId);
+  const clear = async () => {
+    await (rt._ownLogStore ||= new OwnLogStore(rt.pool)).deleteStation(stationId);
+    await (rt._ownErrorStore ||= new OwnLogStore(rt.pool, ERROR_SPEC)).deleteStation(stationId);
+  };
+  return rt.store?.withStationLocks ? rt.store.withStationLocks([stationId], clear) : clear();
 }
 
 export class OwnLogStore {

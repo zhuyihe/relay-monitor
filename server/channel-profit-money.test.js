@@ -2272,6 +2272,74 @@ test("跨上游重结没有目标日采购价时用目标自身设置，参与�
   assert.equal(summary.incomeUnconfirmed.errorCode, "NO_INCLUDED_GROUPS");
 });
 
+test("跨上游更正后，后台固定采购日结等待新版渠道账", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", channelKey: { 1: 9 }, keys: [9], secondKeys: [20] });
+  const ownStationId = f.own.id, day = "2026-10-10";
+  await f.store.update(f.supplier2.id, { fixedPurchases: [{ amount: 240, days: 10, startDate: day }] });
+  await f.profit.start({ ownStationId, channelIds: [1] });
+  const [old] = await f.rt.reconciliation.listRules();
+  await f.at("2026-10-11T00:30:00");
+  await f.rt.reconciliation.queryRules({ preset: "yesterday" }, { mode: "observe", force: true });
+  assert.deepEqual(f.costOn(day).map((row) => row.cost_basis), ["usage"]);
+  await f.setSourceAndSelect({ ownStationId, channelId: 1, upstreamStationId: f.supplier2.id, tokenId: 20, changeMode: "correct", expectedRuleId: old.id });
+  const save = f.repository.saveSnapshotsForScope.bind(f.repository);
+  const gate = Promise.withResolvers();
+  t.mock.method(f.repository, "saveSnapshotsForScope", async (...args) => {
+    if (args[3]?.ledger?.entry?.billDate === day) await gate.promise;
+    return save(...args);
+  });
+  const fixedDays = () => f.repository.listFixedCostDays([f.supplier2.id], day, day);
+  await f.at("2026-10-11T00:40:00");
+  try {
+    await f.rt.reconciliation.refreshDue(f.state.now, { background: true });
+    assert.deepEqual(await fixedDays(), [], "旧上游的 usage 行不能固定新上游的采购费");
+  } finally {
+    gate.resolve();
+    await Promise.all([...f.rt._reconciliationBgInflight.values()]);
+  }
+  assert.deepEqual(f.costOn(day).map((row) => row.cost_basis), ["usage", "fixed"]);
+  await f.round("2026-10-11T00:41:00");
+  assert.deepEqual((await fixedDays()).map(({ basis, costCny }) => [basis, costCny]), [["fixed", 24]]);
+  const { financialSummary } = await f.rt.reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true });
+  assert.deepEqual([financialSummary.upstreamCostCny, financialSummary.fixedCostCny], [0, 24]);
+});
+
+test("跨上游更正后，超过 31 天不再重结的旧上游账本不会永久卡住新上游的固定采购日结", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", channelKey: { 1: 9 }, keys: [9], secondKeys: [20] });
+  const ownStationId = f.own.id, oldDay = "2026-10-10";
+  f.supplier2.createdAt = "2026-10-10T01:00:00.000Z";
+  await f.store.update(f.supplier2.id, { fixedPurchases: [{ amount: 240, days: 10, startDate: oldDay }] });
+  await f.profit.start({ ownStationId, channelIds: [1] });
+  const [old] = await f.rt.reconciliation.listRules();
+  await f.at("2026-10-11T00:30:00");
+  await f.rt.reconciliation.queryRules({ preset: "yesterday" }, { mode: "observe", force: true });
+  assert.deepEqual(f.costOn(oldDay).map((row) => row.cost_basis), ["usage"]);
+  await f.at("2026-11-16T00:30:00");
+  await f.setSourceAndSelect({ ownStationId, channelId: 1, upstreamStationId: f.supplier2.id, tokenId: 20, changeMode: "correct", expectedRuleId: old.id });
+  await f.round("2026-11-16T00:40:00");
+  const rows = await f.repository.listFixedCostDays([f.supplier2.id], oldDay, oldDay);
+  assert.deepEqual(rows.map(({ basis, costCny }) => [basis, costCny]), [["fixed", 24]]);
+});
+
+test("同账号合并保留旧账，已按量记账的日子不重复扣固定采购", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", channelKey: { 1: 9 }, keys: [9], secondKeys: [9] });
+  const day = "2026-10-10";
+  await f.store.update(f.supplier2.id, { fixedPurchases: [{ amount: 240, days: 10, startDate: day }] });
+  await f.profit.start({ ownStationId: f.own.id, channelIds: [1] });
+  await f.at("2026-10-11T00:30:00");
+  await f.rt.reconciliation.queryRules({ preset: "yesterday" }, { mode: "observe", force: true });
+  assert.deepEqual(f.costOn(day).map((row) => row.cost_basis), ["usage"]);
+  await f.store.mergeUpstreams({
+    retainedId: f.supplier2.id, mergedIds: [f.supplier.id],
+    patchesFor: () => ({ retained: {}, merged: { [f.supplier.id]: { mergedInto: f.supplier2.id } } }),
+    within: async () => { f.repository.tables.rules[0].upstream_station_id = f.supplier2.id; },
+  });
+  await f.round("2026-10-11T00:40:00");
+  assert.deepEqual(f.costOn(day).map((row) => row.cost_basis), ["usage"], "合并保留历史渠道账");
+  const [fixed] = await f.repository.listFixedCostDays([f.supplier2.id], day, day);
+  assert.deepEqual([fixed.basis, fixed.costCny], ["usage", 0]);
+});
+
 for (const fixedRate of [5, null]) test(`跨到包月上游使用目标日固定模式及系数 ${fixedRate ?? "未配置"}；同站换 Key 保持旧账`, async (t) => {
   const f = await setup(t, { upstreamType: "newapi", keys: [9, 10], secondKeys: [50], channelKey: {}, noAgent: true });
   await f.at("2026-10-10T10:00:00");
@@ -2882,4 +2950,34 @@ test("释放停算确认时若仍有停算渠道共用活跃 Key，保留现有�
   f.channelKey[1] = 9;
   await f.round("2026-10-12T09:00:00");
   assert.equal((await f.repository.getRule(next.id)).keyIssue, null);
+});
+
+test("多条停算规则逐条解套，最后一条解除时恢复共同牵连的活跃规则", async (t) => {
+  const f = await setup(t, { upstreamType: "newapi", keys: [9, 10, 11, 12, 13], channelKey: { 1: 9, 2: 10, 3: 11 } });
+  const ownStationId = f.own.id;
+  await f.profit.start({ ownStationId, channelIds: [1, 2, 3] });
+  const rules = await f.rt.reconciliation.listRules();
+  const [first, second, peer] = [9, 10, 11].map((tokenId) => rules.find((rule) => rule.tokenId === tokenId));
+  await f.round("2026-10-11T09:00:00");
+  f.channelKey[1] = 11;
+  await f.round("2026-10-11T09:30:00");
+  f.channelKey[2] = 11;
+  await f.round("2026-10-11T10:00:00");
+  assert.deepEqual((await f.repository.getRule(peer.id)).keyIssue.moves.map(([id]) => id), [1, 2]);
+  await f.profit.stop({ ownStationId, channelIds: [1] });
+  f.channelKey[1] = 12;
+  await f.at("2026-10-11T10:15:00");
+  await f.profit.stop({ ownStationId, channelIds: [2] });
+  f.channelKey[2] = 13;
+  await f.at("2026-10-11T11:00:00");
+  await f.profit.selectKey({ ownStationId, channelId: 1, changeMode: "release", expectedRuleId: first.id });
+  assert.equal((await f.repository.getRule(peer.id)).keyIssue.code, "KEY_ROTATION_TIME_REQUIRED");
+  await f.profit.selectKey({ ownStationId, channelId: 2, changeMode: "release", expectedRuleId: second.id });
+  const [active] = await f.rt.reconciliation.listRules();
+  const ended = await f.repository.getRule(peer.id, { includeArchived: true });
+  assert.deepEqual([ended.rotationEndMs, ended.keyIssue.code], [f.state.now, "KEY_ROTATION_UNRESOLVED"]);
+  assert.deepEqual([active.tokenId, active.rotationStartMs, active.keyIssue], [11, f.state.now, null]);
+  await f.round("2026-10-12T09:00:00");
+  await f.round("2026-10-13T09:00:00");
+  assert.ok(f.costOn("2026-10-12").some((row) => row.rule_id === active.id));
 });

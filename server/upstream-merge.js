@@ -9,7 +9,7 @@ import { costBasisOf, countsInProfit, rateSnapshotOf } from "../lib/profit.js";
 import { stationBusinessVersion } from "../db/store.js";
 import { serializeReconciliationWrite } from "./reconciliation-repository.js";
 import { dailyUsageRows } from "./station-usage.js";
-import { aliasesAfterUndo, applyMergeRows, countMerges, listMerges, MERGE_LOG_KIND, mergeError, newMergeId, readMergeBasis, undoMergeRows } from "../db/upstream-merge-repository.js";
+import { aliasesAfterUndo, applyMergeRows, countMerges, listMerges, MERGE_LOG_KIND, MERGE_UNDO_DEPENDENCY, mergeError, newMergeId, readMergeBasis, undoMergeRows } from "../db/upstream-merge-repository.js";
 
 const ESTIMATE_DAYS = [7, 30];
 const nonEmptyString = (value) => typeof value === "string" && value.trim() !== "";
@@ -167,8 +167,13 @@ export async function listMergeRecords(rt) {
     let undoBlocked = null;
     if (merge.undoneAtMs == null) {
       const gone = [retained, ...merged].find((station) => !rt.store.getWithMerged(station.id));
+      const ids = new Set([merge.retainedId, ...merge.mergedIds]);
       if (gone) undoBlocked = { code: "UPSTREAM_DELETED", detail: `「${gone.name}」已经删了，退回不了`, stationId: gone.id };
-      else if (merged.some((station) => rt.store.getWithMerged(station.id).mergedInto !== merge.retainedId)) {
+      else if (rt.store.getWithMerged(merge.retainedId).mergedInto != null
+        || merges.some((later) => later.undoneAtMs == null && later.rows[0].id > merge.rows[0].id
+          && (ids.has(later.retainedId) || later.mergedIds.some((id) => ids.has(id))))) {
+        undoBlocked = { code: "UPSTREAM_MERGE_BLOCKED", detail: MERGE_UNDO_DEPENDENCY };
+      } else if (merged.some((station) => rt.store.getWithMerged(station.id).mergedInto !== merge.retainedId)) {
         undoBlocked = { code: "UPSTREAM_CHANGED", detail: "这次合并之后上游又变过，退回不了" };
       }
     }

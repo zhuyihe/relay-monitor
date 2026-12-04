@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyUpstreamMerge, cachedMergeCounts, estimateGroups, invalidateMergeCounts, previewUpstreamMerges as previewUpstreamMerge, undoUpstreamMerge } from "./upstream-merge.js";
+import { applyUpstreamMerge, cachedMergeCounts, estimateGroups, invalidateMergeCounts, listMergeRecords, previewUpstreamMerges as previewUpstreamMerge, undoUpstreamMerge } from "./upstream-merge.js";
 import { businessTimeZone, dayKeyInTz, shiftDayLabel } from "../lib/business-time.js";
-import { applyMergeRows } from "../db/upstream-merge-repository.js";
+import { applyMergeRows, MERGE_LOG_KIND } from "../db/upstream-merge-repository.js";
 
 import { serializeReconciliationWrite } from "./reconciliation-repository.js";
 
@@ -24,6 +24,24 @@ const fakeRt = (stations, { rows = [], onQuery = () => {} } = {}) => ({
     if (/station_daily_usage/.test(sql)) return [rows.filter((row) => params[0].includes(row.stationId))];
     throw new Error("unexpected query: " + sql);
   } },
+});
+
+test("合并记录只阻止有依赖的旧合并，且同一毫秒也能区分先后", async () => {
+  const docs = [{ id: "a" }, { id: "b", mergedInto: "a" }, { id: "c", mergedInto: "a" }, { id: "d" }, { id: "e", mergedInto: "d" }];
+  const logged = (id, mergeId, retained, merged) => [
+    { id, merge_id: mergeId, merged_at_ms: NOW, retained_id: retained, kind: MERGE_LOG_KIND.STATION_RETAINED, detail: { id: retained, name: retained } },
+    { id: id + 1, merge_id: mergeId, merged_at_ms: NOW, retained_id: retained, merged_id: merged, kind: MERGE_LOG_KIND.STATION_MERGED, detail: { id: merged, name: merged } },
+  ];
+  const rows = [...logged(1, "first", "a", "b"), ...logged(3, "later", "a", "c"), ...logged(5, "independent", "d", "e")];
+  const rt = { store: { getWithMerged: (id) => docs.find((doc) => doc.id === id) }, pool: { query: async () => [rows] } };
+  const records = await listMergeRecords(rt);
+  assert.deepEqual(records.map(({ mergeId, undoable }) => [mergeId, undoable]), [["independent", true], ["later", true], ["first", false]]);
+  assert.match(records.at(-1).undoBlocked.detail, /先退回后续合并/);
+  await assert.rejects(undoUpstreamMerge(rt, { mergeId: "first" }), { code: "UPSTREAM_MERGE_BLOCKED" });
+
+  rows[2].undone_at_ms = rows[3].undone_at_ms = NOW + 1;
+  delete docs[2].mergedInto;
+  assert.equal((await listMergeRecords(rt)).find(({ mergeId }) => mergeId === "first").undoable, true);
 });
 
 test("提交时锁住保留站和被合并站，并拒绝用不同唯一键格式占用同一个编号", async () => {

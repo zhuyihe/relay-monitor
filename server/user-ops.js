@@ -38,7 +38,8 @@ export const USER_OPS = Object.freeze({
   PRUNE_EVERY_MS: 6 * HOUR_MS,
 });
 
-export const ownStationOf = (rt) => rt.store?.list?.().find((station) => station.isOwn && station.type === "newapi" && !station.archivedAt) || null;
+export const ownStationOf = (rt) => rt.store?.list?.().find((station) => station.isOwn && station.type === "newapi"
+  && !station.archivedAt && !rt._purgingStations?.has(station.id)) || null;
 
 // 站点彻底删除、或者自营站点换了地址（同一个 id 读另一个站）：快照、用量、进度、提醒状态全清，从头来。
 // 先把「代数」加一：正在跑的那一轮每次 await 回来都比一下代数，变了就不再写（不然迟到的写会把进度行写回来，回补目标是空的，一路往 1970 年读；
@@ -52,7 +53,10 @@ export async function forgetUserOps(rt, stationId) {
   rt._userOpsToday = null;
   rt._userOpsPageCache = null; rt._userOpsDayCache = null; rt._userOpsHourCache = null; rt._userOpsModels = null; rt._userOpsChurnModels = null; rt._userOpsChurnView = null;
   rt._userOpsModelsInflight = null;
-  await queueUserOpsWrite(rt, () => (rt._userOpsStore ||= new UserOpsStore(rt.pool)).deleteStation(stationId));
+  await queueUserOpsWrite(rt, async () => {
+    rt._userOpsUsageCutoffs?.delete(stationId);
+    await (rt._userOpsStore ||= new UserOpsStore(rt.pool)).deleteStation(stationId);
+  });
 }
 
 // 接口用：同一个运行时共用的后台和存储（轮询里建的就是它）
@@ -107,10 +111,12 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       } });
       // 管理员只存目录身份，用于区分已选用户升为管理员和账号消失。
       const users = list.map((user) => user.role < 10 ? user : { id: user.id, username: user.username, role: user.role, status: user.status });
-      await store.saveDirectory(own.id, users, at);
-      rt._userOpsDirectory = { stationId: own.id, users, at };
-      state.lastUsers = list;
-      state.error = null;
+      await queueUserOpsWrite(rt, async () => {
+        await store.saveDirectory(own.id, users, at);
+        rt._userOpsDirectory = { stationId: own.id, users, at };
+        state.lastUsers = list;
+        state.error = null;
+      });
       return list;
     })().catch((error) => {
       if (error?.code !== STALE) state.error = error?.code || "USER_DATA_UNAVAILABLE";
@@ -129,13 +135,31 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       if (last && Math.abs(last.balanceUsd - user.quotaUsd) <= 1e-9 && at - last.t < USER_OPS.SNAPSHOT_REFRESH_MS) continue;
       rows.push({ userId: id, t: at, balanceUsd: user.quotaUsd });
     }
-    if (rows.length) await ops.addBalancePoints(own.id, rows);
-    for (const row of rows) known.set(row.userId, { t: row.t, balanceUsd: row.balanceUsd });
-    await ops.saveProgress(own.id, { balanceSyncedMs: at }, at);
+    await queueUserOpsWrite(rt, async () => {
+      if (rows.length) await ops.addBalancePoints(own.id, rows);
+      for (const row of rows) known.set(row.userId, { t: row.t, balanceUsd: row.balanceUsd });
+      await ops.saveProgress(own.id, { balanceSyncedMs: at }, at);
+    });
     return rows.length;
   }
 
   const usageRows = (rows) => rows.map((row) => ({ username: row.key, hourMs: row.t, quota: row.quotaUnits, requests: row.requests }));
+
+  function writeUsage(ops, stationId, rows, cutoff, progress, at) {
+    return queueUserOpsWrite(rt, async () => {
+      const byStation = (rt._userOpsUsageCutoffs ||= new Map());
+      const hours = byStation.get(stationId) ?? new Map();
+      // 分钟同步读今天，保留两天的小时水位以覆盖跨午夜的并发采集。
+      const keepFrom = Math.floor(now() / HOUR_MS) * HOUR_MS - 47 * HOUR_MS;
+      for (const hour of hours.keys()) if (hour < keepFrom) hours.delete(hour);
+      const newer = rows.filter((row) => cutoff >= (hours.get(row.hourMs) ?? -Infinity));
+      const written = await ops.upsertUsageHours(stationId, newer);
+      for (const { hourMs } of newer) if (hourMs >= keepFrom) hours.set(hourMs, cutoff);
+      if (hours.size) byStation.set(stationId, hours);
+      if (progress) await ops.saveProgress(stationId, progress, at);
+      return written;
+    });
+  }
 
   async function syncUsage(ops, own, at) {
     const recent = Math.floor(at / HOUR_MS) * HOUR_MS - (USER_OPS.USAGE_LOOKBACK_HOURS - 1) * HOUR_MS;
@@ -149,14 +173,12 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       if (behind && catchupSteps >= USER_OPS.BACKFILL_PER_RUN) break;
       const end = behind ? Math.min(at, dayStartInTz(shiftDayLabel(dayKeyInTz(start, tz), 1), tz)) : at;
       const rows = await queryOwnData(own, start, end, "user", { includeQuotaUnits: true });
-      await ops.upsertUsageHours(own.id, usageRows(rows));
-      await ops.saveProgress(own.id, { usageSyncedMs: end }, at);
+      written += await writeUsage(ops, own.id, usageRows(rows), end, { usageSyncedMs: end }, at);
       if (behind) {
         catchupSteps += 1;
         rt._userOpsDayCache = rt._userOpsHourCache = rt._userOpsPageCache = null;
       }
       start = end;
-      written += rows.length;
     }
     return { written, catchupSteps };
   }
@@ -173,19 +195,18 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     // 进度行没有、或者只有半截（别的字段先写进去、回补目标是空的）：重新初始化，不然目标是空就一路往 1970 年读
     if (progress?.backfillCursorMs == null || progress.backfillTargetMs == null) {
       const first = progress.usageSyncedMs;
-      progress = await ops.saveProgress(own.id, { backfillCursorMs: first, backfillStartedMs: first, backfillTargetMs: targetOf(first, USER_OPS.BACKFILL_DAYS) }, at);
+      progress = await queueUserOpsWrite(rt, () => ops.saveProgress(own.id, { backfillCursorMs: first, backfillStartedMs: first, backfillTargetMs: targetOf(first, USER_OPS.BACKFILL_DAYS) }, at));
     } else if (progress.backfillStartedMs != null && progress.backfillTargetMs > targetOf(progress.backfillStartedMs, USER_OPS.BACKFILL_DAYS)) {
-      progress = await ops.saveProgress(own.id, { backfillTargetMs: targetOf(progress.backfillStartedMs, USER_OPS.BACKFILL_DAYS) }, at);
+      progress = await queueUserOpsWrite(rt, () => ops.saveProgress(own.id, { backfillTargetMs: targetOf(progress.backfillStartedMs, USER_OPS.BACKFILL_DAYS) }, at));
     }
     let cursor = progress.backfillCursorMs, steps = 0;
     while (cursor > progress.backfillTargetMs && steps < maxSteps && budgetOk(own)) {
       const from = Math.max(progress.backfillTargetMs, dayStartInTz(dayKeyInTz(cursor - 1, tz), tz));
       let rows;
       try { rows = await queryOwnData(own, from, cursor, "user", { includeQuotaUnits: true }); } catch { break; }
-      await ops.upsertUsageHours(own.id, usageRows(rows));
+      await writeUsage(ops, own.id, usageRows(rows), cursor, { backfillCursorMs: from }, at);
       cursor = from;
       steps += 1;
-      await ops.saveProgress(own.id, { backfillCursorMs: cursor }, at);
     }
     const startedMs = progress.backfillStartedMs;
     return { steps, done: cursor <= progress.backfillTargetMs, core: startedMs != null && cursor <= targetOf(startedMs, USER_OPS.BACKFILL_CORE_DAYS), cursor, target: progress.backfillTargetMs, startedMs };
@@ -342,7 +363,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     state.lastBalanceAt = at;
     try {
       await readDirectory(own, ops, at, at);
-      await ops.saveProgress(own.id, { balanceSyncedMs: at }, at);
+      await queueUserOpsWrite(rt, () => ops.saveProgress(own.id, { balanceSyncedMs: at }, at));
     } catch (error) {
       if (error?.code === STALE) return { skipped: "changed" };
       out.errors.push(`users:${error?.code || "ERROR"}`);
@@ -351,10 +372,11 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     try {
       if (!budgetOk(own)) throw Object.assign(new Error("busy"), { code: "BUSY" });
       const rows = await queryOwnData(own, start, at, "user", { includeQuotaUnits: true });
+      const hours = usageRows(rows);
+      out.usageRows = await writeUsage(ops, own.id, hours, at);
+      const quotaPerUnit = await stationQuotaUnit(own);
       check();
-      await ops.upsertUsageHours(own.id, usageRows(rows));
-      rt._userOpsToday = { stationId: own.id, day, at, rows: usageRows(rows), quotaPerUnit: await stationQuotaUnit(own) };
-      out.usageRows = rows.length;
+      rt._userOpsToday = { stationId: own.id, day, at, rows: hours, quotaPerUnit };
     } catch (error) {
       if (error?.code === STALE) return { skipped: "changed" };
       out.errors.push(`usage:${error?.code || "ERROR"}`);

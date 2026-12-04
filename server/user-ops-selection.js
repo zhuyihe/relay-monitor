@@ -3,7 +3,7 @@ import { dayGrid, weekReadyOf } from "../lib/user-ops-view.js";
 import { ownStationOf } from "./user-ops.js";
 import { DEFAULT_USER_SELECTION } from "./user-ops-store.js";
 
-// 名单保存与告警写入共用写入顺序。采集、页面读取和外部投递都不占用这个队列。
+// 采集落库、名单保存、告警写入和删除共用写入顺序。源站读取、页面读取和外部投递不占用队列。
 export function queueUserOpsWrite(rt, write) {
   const result = (rt._userOpsWrite || Promise.resolve()).then(write);
   rt._userOpsWrite = result.catch(() => {});

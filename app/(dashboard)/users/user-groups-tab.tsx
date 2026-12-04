@@ -15,7 +15,7 @@ export type UserGroupRow = { id: number; username: string; big: boolean; disable
 export type UserGroupsPage = { preset: string; startMs: number; endMs: number; asOf: number | null; balanceAt: number | null; rate: number; tz: string; paused: boolean;
   starting: boolean; error: string | null; ratiosAt: number | null; ratiosError: string | null; intervalMs: number; pendingUsers: number; channelGroups: string[]; hasUnclassified: boolean; selectedUser: UserGroupRow | null;
   summary: { users: number; amount: number | null }; list: { rows: UserGroupRow[]; total: number; page: number; pages: number; pageSize: number } };
-export type GroupQuery = { q: string; channelGroup: string; active: boolean; sort: string; dir: string; page: number };
+export type GroupQuery = { q: string; channelGroup: string; unclassified: boolean; active: boolean; sort: string; dir: string; page: number };
 
 function GroupDetails({ row, groups, rate }: { row: UserGroupRow; groups: UserGroup[] | null; rate: number }) {
   if (groups == null) return <p className="jy-ug-empty">{row.total == null ? "分组消费尚未读取，当前余额仍可查看。" : "分组明细正在更新，用户总消费保持主站金额。"}</p>;
@@ -42,6 +42,7 @@ export function UserGroupsTab({ data, base, query, rangeKey, userId, loading, er
   const isOpen = (id: number) => expanded ? expanded.has(id) : rows[0]?.id === id;
   const toggle = (id: number) => { const next = new Set(expanded ?? (rows[0] ? [rows[0].id] : [])); next.has(id) ? next.delete(id) : next.add(id); setExpanded(next); };
   const allOpen = rows.length > 0 && rows.every(row => isOpen(row.id));
+  const groupFilter = query.unclassified ? "unclassified" : query.channelGroup ? `group:${query.channelGroup}` : "";
   const asOf = (at: number | null | undefined) => at == null ? "尚未同步" : formatZonedTime(at, tz);
   const ratioNote = data?.ratiosError ? "当前倍率暂未读到，消费金额仍按实际扣费展示。" : `倍率为主站当前设置${data?.ratiosAt ? `，读于 ${asOf(data.ratiosAt)}` : ""}；历史消费保留当时的实际扣费金额。`;
   const sort = (key: string) => onQuery({ sort: key, dir: query.sort === key && query.dir === "desc" ? "asc" : "desc" });
@@ -56,7 +57,7 @@ export function UserGroupsTab({ data, base, query, rangeKey, userId, loading, er
     {!!data?.pendingUsers && <p className="jy-users-progress" role="status">{data.pendingUsers} 位用户的分组明细尚未齐全，总消费保留主站金额。</p>}
     <Panel title="用户渠道分组消费" sub="客户总消费由各渠道分组金额相加" body="flush" extra={<Input className="jy-ug-search" prefix={<Icon name="search" />} type="search" allowClear aria-label="搜索用户" placeholder="搜索用户" value={text} onChange={event => setText(event.target.value)} />}>
       <div className="jy-ug-filters">
-        <label>渠道分组 <Select aria-label="筛选渠道分组" value={query.channelGroup} onChange={channelGroup => onQuery({ channelGroup })} options={[{ value: "", label: "全部渠道分组" }, ...(data?.channelGroups || []).map(group => ({ value: group, label: group })), ...(data?.hasUnclassified ? [{ value: "__unknown", label: "未归类" }] : [])]} /></label>
+        <label>渠道分组 <Select aria-label="筛选渠道分组" value={groupFilter} onChange={value => onQuery({ channelGroup: value.startsWith("group:") ? value.slice(6) : "", unclassified: value === "unclassified" })} options={[{ value: "", label: "全部渠道分组" }, ...(data?.channelGroups || []).map(group => ({ value: `group:${group}`, label: group })), ...(data?.hasUnclassified ? [{ value: "unclassified", label: "未归类" }] : [])]} /></label>
         <Checkbox checked={query.active} onChange={event => onQuery({ active: event.target.checked })}>仅看有消费</Checkbox>
         <label className="jy-ug-sort">排序 <Select aria-label="用户渠道分组排序" value={`${query.sort}:${query.dir}`} onChange={value => { const [key, dir] = value.split(":"); onQuery({ sort: key, dir }); }} options={[
           { value: "amount:desc", label: "消费从高到低" }, { value: "amount:asc", label: "消费从低到高" }, { value: "balance:asc", label: "余额从低到高" }, { value: "balance:desc", label: "余额从高到低" }, { value: "user:asc", label: "用户名称" },
@@ -64,11 +65,11 @@ export function UserGroupsTab({ data, base, query, rangeKey, userId, loading, er
         <Button type="link" className="jy-ug-expand-all" onClick={() => setExpanded(allOpen ? new Set() : new Set(rows.map(row => row.id)))}>{allOpen ? "收起全部" : "展开全部"}</Button>
       </div>
       <div className="jy-ug-results" aria-busy={loading}>
-        {rows.length ? <table className="jy-ug-table" aria-label="用户渠道分组消费列表"><thead><tr><th><button onClick={() => sort("user")}>用户{query.sort === "user" ? query.dir === "asc" ? " ↑" : " ↓" : ""}</button></th><th>渠道分组</th><th className="r"><button onClick={() => sort("amount")}>{query.channelGroup ? "所选分组消费" : "用户总消费"}{query.sort === "amount" ? query.dir === "asc" ? " ↑" : " ↓" : ""}</button></th><th className="r">总请求数</th><th><span className="sr-only">展开分组明细</span></th></tr></thead><tbody>{rows.map(row => {
+        {rows.length ? <table className="jy-ug-table" aria-label="用户渠道分组消费列表"><thead><tr><th><button onClick={() => sort("user")}>用户{query.sort === "user" ? query.dir === "asc" ? " ↑" : " ↓" : ""}</button></th><th>渠道分组</th><th className="r"><button onClick={() => sort("amount")}>{groupFilter ? "所选分组消费" : "用户总消费"}{query.sort === "amount" ? query.dir === "asc" ? " ↑" : " ↓" : ""}</button></th><th className="r">总请求数</th><th><span className="sr-only">展开分组明细</span></th></tr></thead><tbody>{rows.map(row => {
           const known = row.groups?.filter(group => group.name != null), lead = row.shownGroups?.[0];
           return <UserGroupRows key={row.id} row={row} open={isOpen(row.id)} onToggle={() => toggle(row.id)} name={name(row)} lead={lead?.name || (lead ? lead.pending ? "明细待补齐" : "未归类" : row.groups == null ? "明细更新中" : "暂无分组消费")}
-            groupCount={known?.length ?? null} selectedGroup={!!query.channelGroup} rate={rate} onOpen={() => onOpenUser(row.id)} />;
-        })}</tbody></table> : <div className="jy-ug-empty"><strong>没有符合条件的用户消费</strong><p>可以更换时间范围、用户名称或渠道分组。</p><Button onClick={() => { setText(""); onQuery({ q: "", channelGroup: "", active: false, page: 1 }); }}>清除筛选</Button></div>}
+            groupCount={known?.length ?? null} selectedGroup={!!groupFilter} rate={rate} onOpen={() => onOpenUser(row.id)} />;
+        })}</tbody></table> : <div className="jy-ug-empty"><strong>没有符合条件的用户消费</strong><p>可以更换时间范围、用户名称或渠道分组。</p><Button onClick={() => { setText(""); onQuery({ q: "", channelGroup: "", unclassified: false, active: false, page: 1 }); }}>清除筛选</Button></div>}
       </div>
       <div className="jy-ug-footer"><span>{data ? `${data.list.total} 位用户` : "正在读取分组明细"}</span><span>占比以该用户在所选时间内的全部消费为准</span>{data && data.list.pages > 1 && <span><Button disabled={data.list.page <= 1} onClick={() => onQuery({ page: data.list.page - 1 })}>上一页</Button> {data.list.page} / {data.list.pages} <Button disabled={data.list.page >= data.list.pages} onClick={() => onQuery({ page: data.list.page + 1 })}>下一页</Button></span>}</div>
     </Panel>

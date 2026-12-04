@@ -71,3 +71,18 @@ test("拿到锁以后按那一刻的上游文档重新算改动：patchesFor 抛
   assert.deepEqual(seen, [["a", ["b"]]]);
   assert.equal(store.get("b").mergedInto, undefined);
 });
+
+test("链式合并必须逆序退回，站点锁内拒绝先退 B → A", async () => {
+  const store = await new Store(fakePool([doc("a"), doc("b"), doc("c")])).load();
+  await store.mergeUpstreams(mergeInput("a", ["b"]));
+  await store.mergeUpstreams(mergeInput("c", ["a"]));
+  const undo = (retainedId, mergedId) => store.unmergeUpstreams({
+    retainedId, mergedIds: [mergedId], costAliasesOf: () => [],
+  });
+
+  await assert.rejects(undo("a", "b"), { code: "UPSTREAM_MERGE_BLOCKED", message: /先退回后续合并/ });
+  assert.equal(store.getWithMerged("b").mergedInto, "a");
+  await undo("c", "a");
+  await undo("a", "b");
+  assert.deepEqual(store.list().map((s) => s.id), ["a", "b", "c"]);
+});

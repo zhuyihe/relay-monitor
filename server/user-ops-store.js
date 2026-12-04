@@ -71,16 +71,27 @@ export class UserOpsStore {
   }
 
   async upsertUsageHours(stationId, rows) {
-    let written = 0;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const chunk = rows.slice(i, i + CHUNK);
-      if (!chunk.length) continue;
-      await this.pool.query(
-        "INSERT INTO user_usage_hours (station_id, username, hour_ms, quota, requests) VALUES ? ON DUPLICATE KEY UPDATE quota = VALUES(quota), requests = VALUES(requests)",
-        [chunk.map((row) => [stationId, String(row.username).slice(0, 128), Math.round(row.hourMs), Math.round(row.quota) || 0, Math.round(row.requests) || 0])]);
-      written += chunk.length;
+    if (!rows.length) return 0;
+    const insert = (executor, batch) => executor.query(
+      "INSERT INTO user_usage_hours (station_id, username, hour_ms, quota, requests) VALUES ? ON DUPLICATE KEY UPDATE quota = VALUES(quota), requests = VALUES(requests)",
+      [batch.map((row) => [stationId, String(row.username).slice(0, 128), Math.round(row.hourMs), Math.round(row.quota) || 0, Math.round(row.requests) || 0])]);
+    if (rows.length <= CHUNK) {
+      await insert(this.pool, rows);
+      return rows.length;
     }
-    return written;
+    // 采集截止时刻只在整批成功后更新，多条 INSERT 必须一起提交。
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      for (let offset = 0; offset < rows.length; offset += CHUNK) await insert(conn, rows.slice(offset, offset + CHUNK));
+      await conn.commit();
+      return rows.length;
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
   }
 
   // [fromMs, toMs) 里每个用户每小时的用量（只取算法要的三列）

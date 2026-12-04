@@ -6,6 +6,30 @@ import { UserOpsStore } from "./user-ops-store.js";
 
 defineUserOpsStoreContract({ name: "memory", create: () => new MemoryUserOpsStore() });
 
+test("MySQL 多批小时用量一起提交，后半批失败会回滚", async () => {
+  const calls = [];
+  let fail = true;
+  const conn = {
+    beginTransaction: async () => { calls.push("begin"); },
+    query: async (sql, [rows]) => {
+      assert.match(sql, /INSERT INTO user_usage_hours/);
+      calls.push(rows.length);
+      if (fail && rows.length === 1) throw new Error("第二条 INSERT 失败");
+    },
+    commit: async () => { calls.push("commit"); },
+    rollback: async () => { calls.push("rollback"); },
+    release: () => { calls.push("release"); },
+  };
+  const store = new UserOpsStore({ getConnection: async () => conn });
+  const rows = Array.from({ length: 2001 }, (_, id) => ({ username: `u${id}`, hourMs: 0, quota: 500, requests: 1 }));
+  await assert.rejects(store.upsertUsageHours("own", rows), /第二条 INSERT 失败/);
+  assert.deepEqual(calls, ["begin", 2000, 1, "rollback", "release"]);
+  calls.length = 0;
+  fail = false;
+  assert.equal(await store.upsertUsageHours("own", rows), rows.length);
+  assert.deepEqual(calls, ["begin", 2000, 1, "commit", "release"]);
+});
+
 test("MySQL 目录和名单兼容字符串 JSON，损坏的 JSON 会报错", async () => {
   const directory = { synced_ms: "123", users: '[{"id":1,"username":"u"}]' };
   const selection = { mode: "manual", user_ids: "[1,2]", revision: "3" };

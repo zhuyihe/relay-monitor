@@ -34,7 +34,7 @@ export function createUpstreamSpend(rt, {
     const rows = await store.listDays(stationIds, keepFrom(today), today);
     for (const id of stationIds) {
       if (!current()) return;
-      if (rt._upstreamSpendPurging?.has(id)) continue;
+      if (rt._purgingStations?.has(id)) continue;
       const mine = rows.filter((row) => row.stationId === id).map(({ day, usd }) => ({ day, usd }));
       rt.history.setDailySpend(id, mine, { denied: states.get(id)?.status === "denied" });
     }
@@ -42,7 +42,7 @@ export function createUpstreamSpend(rt, {
 
   // 这个上游这轮要读哪几天：{ from, through }（业务时区日期，含两头）；不用读返回 null
   function plan(station, at) {
-    if (rt._upstreamSpendPurging?.has(station.id) || !spendReadable(station) || station.archivedAt || station.monitorEnabled === false) return null;
+    if (rt._purgingStations?.has(station.id) || !spendReadable(station) || station.archivedAt || station.monitorEnabled === false) return null;
     if (!station.balance?.ok) return null; // 第一次读余额成功以后才读
     if ((retry.get(station.id)?.until ?? 0) > at) return null;
     const tz = businessTimeZone();
@@ -130,7 +130,7 @@ export function createUpstreamSpend(rt, {
         const revision = revisions.get(station.id);
         const current = () => {
           const saved = rt.store.get(station.id);
-          return !rt._upstreamSpendPurging?.has(station.id) && !!saved && !saved.archivedAt && stationBusinessVersion(saved) === version && revisions.get(station.id) === revision;
+          return !rt._purgingStations?.has(station.id) && !!saved && !saved.archivedAt && stationBusinessVersion(saved) === version && revisions.get(station.id) === revision;
         };
         if (!first) await sleep(UPSTREAM_SPEND.BACKFILL_GAP_MS);
         if (!current()) continue;

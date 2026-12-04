@@ -877,6 +877,16 @@ export class ReconciliationRepository {
     return rows.map(settlementStateFromRow);
   }
 
+  // 固定采购日结只需要知道哪些日期仍有重结请求，不读取重试明细。
+  async listPendingResettlementDays(ruleIds, throughDate) {
+    if (!ruleIds.length) return [];
+    const [rows] = await this.pool.query(
+      `SELECT rule_id, DATE_FORMAT(bill_date, '%Y-%m-%d') AS bill_date FROM reconciliation_settlement_state
+       WHERE rule_id IN (?) AND bill_date <= ? AND resettle_requested_at_ms IS NOT NULL`,
+      [ruleIds, throughDate]);
+    return rows.map((row) => ({ ruleId: row.rule_id, billDate: row.bill_date }));
+  }
+
   // 账本里这些绑定从 sinceDate（含）起有哪些日子。必须带 rule_id IN 走主键前缀：账本没有单独的 bill_date 索引，只按日期查会扫整本账
   async listLedgerDays(ruleIds, sinceDate) {
     if (!ruleIds?.length) return [];
@@ -976,6 +986,8 @@ export class ReconciliationRepository {
     const [rows] = await this.pool.query(
       `SELECT ${LEDGER_DAY_FACT_SELECT}, JSON_UNQUOTE(JSON_EXTRACT(l.detail, '$.result.accounting.basis')) AS accounting_basis,
          JSON_UNQUOTE(JSON_EXTRACT(l.detail, '$.result.accounting.includedInProfit')) AS included_in_profit,
+         NULLIF(JSON_UNQUOTE(JSON_EXTRACT(l.detail, '$.result.accounting.purchaseStationId')), 'null') AS purchase_station_id,
+         NULLIF(JSON_UNQUOTE(JSON_EXTRACT(l.detail, '$.result.accounting.cost.stationId')), 'null') AS billed_station_id,
          JSON_EXTRACT(l.detail, '$.result.downstream.adminUsageAmountUsd') AS admin_usage_usd FROM reconciliation_ledger l
        WHERE rule_id IN (?) AND bill_date >= ? AND bill_date <= ?
          AND revision = (SELECT MAX(revision) FROM reconciliation_ledger m WHERE m.rule_id = l.rule_id AND m.bill_date = l.bill_date)

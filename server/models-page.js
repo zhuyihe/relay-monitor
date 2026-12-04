@@ -131,19 +131,20 @@ export async function modelsPage(rt, options) {
 // 一个模型的成功率时间序列（近 30 天，缓存 10 分钟）；读不到返回 null
 async function seriesOf(rt, own, model, now) {
   const cache = (rt._modelsSeries ||= new Map());
-  const hit = cache.get(model);
+  const key = JSON.stringify([own.id, own.baseUrl, own.userId || "", own.authVersion ?? "", model]);
+  const hit = cache.get(key);
   if (hit && now - hit.at < MODELS_TTL_MS) return hit.value;
   if (hit?.promise) return hit.promise;
   // 额度紧、断路时不发：这一次写「读不到成功率」，不缓存
   try { guardOf(own, now)(); } catch { return null; }
   const promise = queryOwnPerfSeries(own, model, MODELS_VIEW.DAYS * 24).then((value) => value, () => null).then((value) => {
-    if (cache.get(model)?.promise === promise) {
-      cache.set(model, { at: now, value });
+    if (cache.get(key)?.promise === promise) {
+      cache.set(key, { at: now, value });
       while (cache.size > SERIES_KEEP) cache.delete(cache.keys().next().value);
     }
     return value;
   });
-  cache.set(model, { promise, at: now });
+  cache.set(key, { promise, at: now });
   return promise;
 }
 

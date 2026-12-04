@@ -215,6 +215,23 @@ test("抽屉：多读成功率时间序列一个请求（模型名里的「/」�
   assert.equal(slash.successLine.points.every((p) => p.rate == null), true, "没有点就是 null，不画 0");
 });
 
+test("抽屉成功率缓存随自营站和授权版本变化重新读取", async (t) => {
+  const data = world(), { rt, requests } = makeRt(t, data);
+  const read = async (now) => (await modelDetail(rt, "gpt-5", { now })).successLine.points[N - 3].rate;
+  assert.equal(await read(NOW), 95);
+
+  let station = { ...own, id: "own2" };
+  rt.store.list = () => [station, ...data.upstreams];
+  const series = data.series["gpt-5"][0];
+  series.points = series.points.map(([ts]) => [ts, 60]);
+  assert.equal(await read(NOW + 60000), 60);
+
+  station = { ...station, authVersion: 2 };
+  series.points = series.points.map(([ts]) => [ts, 75]);
+  assert.equal(await read(NOW + 120000), 75);
+  assert.equal(pathsOf(requests).filter((path) => path === "/api/perf-metrics").length, 3);
+});
+
 test("找货帮手：价格按「倍率 × 你在那边的分组倍率」从低到高；新上游没有分组时按 default；Sub2API 在供写读不到价格；价目表里没有这个模型又没渠道的不列", async (t) => {
   const { rt } = makeRt(t, world());
   await modelsPage(rt, { now: NOW });

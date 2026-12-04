@@ -5,7 +5,7 @@ import { forgetUpstreamSpend } from "../../../../server/upstream-spend.js";
 // 历史必须先物理清除再移除资源文档。清除失败时资源仍在，管理员可以安全重试。
 export async function purgeStation(rt, stationId) {
   if (!rt.store.get(stationId)) return { ok: false, alreadyPurged: false };
-  const purging = (rt._upstreamSpendPurging ||= new Map());
+  const purging = (rt._purgingStations ||= new Map());
   purging.set(stationId, (purging.get(stationId) ?? 0) + 1);
   try {
     await rt.history.purge(stationId);

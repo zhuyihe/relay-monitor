@@ -13,6 +13,7 @@ import { knownChannelConfig, resolveChannelConfig } from "../lib/notify.js";
 import { CHANNEL_HEALTH_DEFAULTS } from "../lib/channel-health.js";
 import { assertKeyAgentSecretStrength, assertKeyAgentUrl, CHANNEL_HEALTH_PROBE_SECRET, secretError } from "./secrets.js";
 import { canOpen, hasSecretValue, isCiphertext, META_SECRETS, metaAad, openText, sealText, secretSlots, secretText, secretValue } from "./secrets.js";
+import { mergeError, MERGE_UNDO_DEPENDENCY } from "./upstream-merge-repository.js";
 
 export const ACCOUNT_USE_VALUES = Object.freeze(["only_mine", "elsewhere", "unsure"]);
 // 不认识的值当没回答（null），不抛错：旧数据、手改库都不会让整个站点读不出来
@@ -896,6 +897,7 @@ export class Store {
     const stale = () => Object.assign(new Error("上游在这期间变了，请刷新后再看"), { code: "UPSTREAM_MERGE_STALE" });
     return this.withStationLocks([retainedId, ...mergedIds], () => this._saveChange(() => {
       const retained = this.getWithMerged(retainedId), merged = mergedIds.map((id) => this.getWithMerged(id));
+      if (retained?.mergedInto != null) throw mergeError("UPSTREAM_MERGE_BLOCKED", MERGE_UNDO_DEPENDENCY);
       if (!retained || merged.some((s) => !s || s.mergedInto !== retainedId)) throw stale();
       const without = (s) => { const { mergedInto, mergedAt, ...rest } = s; return rest; };
       const costAliases = costAliasesOf(retained.costAliases || []);

@@ -12,7 +12,8 @@ export function resolveUserGroupsWindow(input, now = Date.now(), tz = businessTi
   const preset = input.preset || "today";
   if (!["today", "yesterday", "7d", "month", "custom"].includes(preset)) throw invalid("请选择有效的消费时间范围。");
   const window = preset === "custom" ? { startMs: Number(input.startMs), endMs: Number(input.endMs) } : presetTimeRange(preset, { now, tz });
-  if (!Number.isSafeInteger(window.startMs) || !Number.isSafeInteger(window.endMs) || window.startMs < 0 || window.startMs >= window.endMs || window.endMs > now || window.endMs - window.startMs > 31 * 86400000) throw invalid("请选择有效的起止时间，一次最多查询 31 天。");
+  if (!Number.isSafeInteger(window.startMs) || !Number.isSafeInteger(window.endMs) || window.startMs < 0 || window.startMs >= window.endMs || window.endMs > now
+    || (preset === "custom" && window.endMs - window.startMs > 31 * 86400000)) throw invalid("请选择有效的起止时间，一次最多查询 31 天。");
   const live = preset !== "custom" && window.endMs >= now - 60000;
   if (preset === "custom" && (window.startMs % HOUR !== 0 || window.endMs % HOUR !== 0)) throw invalid("主站按小时汇总，自定义时间请选择整点；实时消费可选择今天、近 7 天或本月。");
   return { ...window, preset, tz, live };
@@ -67,7 +68,13 @@ export function buildUserGroupPage({ directory, current = [], usage = [], flow =
       if (gap > 0) gaps.set(live === true, (gaps.get(live === true) || 0) + gap);
     }
     const groups = [...grouped.values()].sort((a, b) => b.quota - a.quota || String(a.name).localeCompare(String(b.name)));
-    for (const [isPending, amount] of gaps) groups.push({ name: null, quota: amount, requests: null, pending: isPending });
+    const unclassified = gaps.get(false);
+    if (unclassified != null) {
+      const group = grouped.get(null);
+      if (group) { group.quota += unclassified; group.requests = null; }
+      else groups.push({ name: null, quota: unclassified, requests: null });
+    }
+    if (gaps.has(true)) groups.push({ name: null, quota: gaps.get(true), requests: null, pending: true });
     const hasGroups = ready && (confirmed || (!pending && quota === 0));
     return { id: user.id, username: user.username, disabled: user.status !== 1, big: user.status === 1 && previous?.big === true,
       balanceUsd: user.quotaUsd ?? previous?.balanceUsd ?? null, days: previous?.days ?? null, runwayState: previous?.runwayState ?? "unknown",
@@ -82,10 +89,11 @@ export function buildUserGroupPage({ directory, current = [], usage = [], flow =
   }).filter(user => !user.disabled || user.total > 0);
   const groupNames = [...new Set(allRows.flatMap(user => user.groups || []).filter(group => group.name != null).map(group => group.name))].sort((a, b) => a.localeCompare(b));
   const q = String(input.q || "").trim().toLowerCase(), group = input.channelGroup || "", sort = ["amount", "balance", "user"].includes(input.sort) ? input.sort : "amount", dir = input.dir === "asc" ? 1 : -1;
+  const unclassified = input.unclassified === "1", filtered = unclassified || !!group;
   const matched = allRows.filter(user => user.username.toLowerCase().includes(q) && (input.active === "false" || user.total == null || user.total > 0))
-    .map(user => ({ ...user, shownGroups: user.groups?.filter(item => !group || (group === "__unknown" ? item.name == null && !item.pending : item.name === group)) ?? null }))
-    .filter(user => !group || user.shownGroups?.length)
-    .map(user => ({ ...user, shownAmount: !ready ? null : !group ? user.total : user.shownGroups == null ? null : user.shownGroups.reduce((sum, item) => sum + item.amount, 0) }));
+    .map(user => ({ ...user, shownGroups: user.groups?.filter(item => !filtered || (unclassified ? item.name == null && !item.pending : item.name === group)) ?? null }))
+    .filter(user => !filtered || user.shownGroups?.length)
+    .map(user => ({ ...user, shownAmount: !ready ? null : !filtered ? user.total : user.shownGroups.reduce((sum, item) => sum + item.amount, 0) }));
   matched.sort((a, b) => {
     if (sort === "user") return a.username.localeCompare(b.username) * dir;
     const av = sort === "balance" ? a.balanceUsd : a.shownAmount, bv = sort === "balance" ? b.balanceUsd : b.shownAmount;

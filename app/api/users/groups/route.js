@@ -11,6 +11,7 @@ async function handle(request, rt) {
   const directory = rt._userOpsDirectory?.stationId === own.id ? rt._userOpsDirectory : await store?.getDirectory(own.id);
   const refresh = request.method === "POST";
   if (refresh && page.paused) return json({ code: "USER_DATA_DISABLED" }, 403);
+  // channelGroup 是真实组名。系统「未归类」使用 unclassified=1。
   const input = Object.fromEntries(new URL(request.url).searchParams);
   try {
     const result = await userGroupsPage(rt, { own, page, directory, ops, input, refresh });

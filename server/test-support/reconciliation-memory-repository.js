@@ -715,6 +715,13 @@ export class MemoryReconciliationRepository {
     return this.#rows("settlementState").map(({ row }) => row).filter((row) => wanted.has(String(row.rule_id)) && (!fromDate || row.bill_date >= fromDate && row.bill_date <= toDate) && (!billDates || billDates.includes(row.bill_date))).map((row) => settlementStateFromRow(fresh(row)));
   }
 
+  async listPendingResettlementDays(ruleIds, throughDate) {
+    const wanted = new Set(ruleIds.map(String));
+    return this.#rows("settlementState").map(({ row }) => row)
+      .filter((row) => wanted.has(String(row.rule_id)) && row.bill_date <= throughDate && row.resettle_requested_at_ms != null)
+      .map((row) => ({ ruleId: row.rule_id, billDate: row.bill_date }));
+  }
+
   // MySQL 那边必须带 rule_id IN 走主键前缀；这里记下收到的条件，契约测试钉住
   async listLedgerDays(ruleIds, sinceDate) {
     if (!ruleIds?.length) return [];

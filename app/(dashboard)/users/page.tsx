@@ -127,8 +127,10 @@ export default function UsersPageRoute() {
   const groupPreset = params.get("groupsRange") || "today";
   const groupStart = params.get("groupsStart"), groupEnd = params.get("groupsEnd");
   const groupQuery: GroupQuery = { q: groupSearch, channelGroup: params.get("channelGroup") || "", active: params.get("groupsActive") !== "false",
+    unclassified: params.get("groupsUnclassified") === "1",
     sort: ["amount", "balance", "user"].includes(params.get("groupsSort") || "") ? params.get("groupsSort")! : "amount", dir: params.get("groupsDir") === "asc" ? "asc" : "desc", page: parsePageNo(params.get("groupsPage")) };
   const groupParams = new URLSearchParams({ preset: groupPreset, q: groupQuery.q, channelGroup: groupQuery.channelGroup, active: String(groupQuery.active), sort: groupQuery.sort, dir: groupQuery.dir, page: String(groupQuery.page) });
+  if (groupQuery.unclassified) groupParams.set("unclassified", "1");
   if (groupPreset === "custom") { groupParams.set("startMs", groupStart || ""); groupParams.set("endMs", groupEnd || ""); }
   const groupListQs = groupParams.toString();
   if (userId != null) groupParams.set("user", String(userId));
@@ -156,7 +158,7 @@ export default function UsersPageRoute() {
   const onGroupQuery = (patch: Partial<GroupQuery>) => {
     if (patch.q != null) setGroupSearch(patch.q);
     const next = { ...groupQuery, ...patch };
-    setParams({ channelGroup: next.channelGroup || null, groupsActive: next.active ? null : "false", groupsSort: next.sort === "amount" ? null : next.sort,
+    setParams({ channelGroup: next.unclassified ? null : next.channelGroup || null, groupsUnclassified: next.unclassified ? "1" : null, groupsActive: next.active ? null : "false", groupsSort: next.sort === "amount" ? null : next.sort,
       groupsDir: next.dir === "desc" ? null : next.dir, groupsPage: patch.page && patch.page > 1 ? String(patch.page) : null });
   };
   const groupsRange = useMemo(() => <TimeRangePicker value={{ preset: groupPreset }}
@@ -173,7 +175,7 @@ export default function UsersPageRoute() {
   // 换页签：两个表的筛选各是各的，地址栏里的筛选、页码、排法、搜索的字都清掉
   const setTab = (next: TabKey) => {
     setQ(""); setGroupSearch("");
-    setParams({ tab: next === "overview" ? null : next, scope: null, big: null, only: null, group: null, sort: null, dir: null, page: null, channelGroup: null, groupsActive: null, groupsSort: null, groupsDir: null, groupsPage: null, user: null, manageBig: null });
+    setParams({ tab: next === "overview" ? null : next, scope: null, big: null, only: null, group: null, sort: null, dir: null, page: null, channelGroup: null, groupsUnclassified: null, groupsActive: null, groupsSort: null, groupsDir: null, groupsPage: null, user: null, manageBig: null });
   };
   const onChurnQuery = (patch: Partial<ChurnQuery>) => {
     if ("q" in patch) setQ(patch.q || "");

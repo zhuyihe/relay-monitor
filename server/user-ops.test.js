@@ -147,6 +147,38 @@ test("第一轮：给非管理员用户记余额快照、读最近 3 小时用�
   assert.ok(usage.length > 0 && usage.every((row) => row.quota > 0));
 });
 
+test("迟到的十分钟同步不会覆盖分钟同步写入的同一小时", async (t) => {
+  const { rt, store, ops, clock } = makeSite(t, [{ id: 1, username: "alice", balance: 8 }]);
+  clock.now += 15000;
+  const earlier = Math.floor(clock.now / 1000) - 1, hourMs = Math.floor(clock.now / H) * H;
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname !== "/api/data/users") return fetch(input, init);
+    const end = Number(url.searchParams.get("end_timestamp"));
+    if (end === earlier) {
+      started.resolve();
+      await finish.promise;
+    }
+    const data = end < hourMs / 1000 ? [] : [{ username: "alice", created_at: hourMs / 1000, quota: end === earlier ? 100 : 500, count: 1 }];
+    return Response.json({ success: true, data });
+  });
+
+  const full = ops.runOnce({ force: true });
+  try {
+    await Promise.race([started.promise, full.then(() => assert.fail("较旧的用量请求没有发出"))]);
+    clock.now += MIN;
+    await ops.refreshLive();
+    assert.deepEqual(await store.listUsageHours(own.id, hourMs), [{ username: "alice", hourMs, quota: 500 }]);
+  } finally {
+    finish.resolve();
+    await full;
+  }
+  assert.deepEqual(await store.listUsageHours(own.id, hourMs), [{ username: "alice", hourMs, quota: 500 }]);
+  assert.equal(rt._userOpsToday.rows[0].quota, 500);
+});
+
 test("回补 90 天：每轮最多 3 个请求，30 轮补完；补完以后每轮只剩用户列表 + 最近 3 小时两个请求；回补期间页面写补全进度", async (t) => {
   const f = makeSite(t, crowd());
   const progress = [];

@@ -416,6 +416,33 @@ test("合并重复上游：拿锁后重判、退回时键的守卫、脚本退�
     assert.equal((await listMerges(pool)).length, 1, "日志还是没退回的状态");
   });});
 
+test("链式合并乱序退回被接口和离线脚本拒绝，逆序恢复上游归属", { timeout: 60000 }, async (t) => {
+  const pool = mysql.createPool({ host: process.env.DB_HOST, port, user: process.env.DB_USER, password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME, connectionLimit: 8 });
+  t.after(() => pool.end());
+  const { store, ids, rt } = await seedFixture(pool);
+  await store._changeStation(ids.c, (s) => { s.createdAt = "2026-02-01T00:00:00.000Z"; s.cnyPerUsd = 7; });
+  await store.archive(ids.c);
+  const now = Date.parse("2026-10-26T00:00:00.000Z");
+  const first = await applyUpstreamMerge(rt, { retainedId: ids.a, mergedIds: [ids.b] }, { now });
+  await store.restore(ids.c);
+  const later = await applyUpstreamMerge(rt, { retainedId: ids.c, mergedIds: [ids.a] }, { now });
+  const [latest, original] = await listMergeRecords(rt);
+  assert.deepEqual([latest.mergeId, latest.undoable, original.mergeId, original.undoable], [later.mergeId, true, first.mergeId, false]);
+  const blocked = { code: "UPSTREAM_MERGE_BLOCKED", message: /先退回后续合并/ };
+  await assert.rejects(undoUpstreamMerge(rt, first), blocked);
+  await assert.rejects(undoMerges(pool, { mergeId: first.mergeId, apply: true }), blocked);
+
+  await undoUpstreamMerge(rt, later, { now: now + 1 });
+  assert.equal(store.getWithMerged(ids.b).mergedInto, ids.a);
+  let [[owner]] = await pool.query("SELECT upstream_station_id FROM reconciliation_rules WHERE id = 'r_b'");
+  assert.equal(owner.upstream_station_id, ids.a);
+  await undoUpstreamMerge(rt, first, { now: now + 2 });
+  assert.equal(store.get(ids.b).mergedInto, undefined);
+  [[owner]] = await pool.query("SELECT upstream_station_id FROM reconciliation_rules WHERE id = 'r_b'");
+  assert.equal(owner.upstream_station_id, ids.b);
+});
+
 test("合并重复上游：退回只改还指着留下上游的绑定；拿锁后重判看的是那一刻的成员和别名", { timeout: 60000 }, async (t) => {
   const pool = mysql.createPool({ host: process.env.DB_HOST, port, user: process.env.DB_USER, password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME, connectionLimit: 8 });

@@ -48,6 +48,21 @@ test("分组筛选保留用户全部消费和原分母，搜索大小写、余�
   assert.equal(missing.summary.amount, null); assert.equal(missing.list.rows[0].total, null); assert.equal(missing.list.rows[0].groups, null);
 });
 
+test("真实的 __unknown 与未归类分开筛选，空分组与历史差额合成一行", () => {
+  const source = input({
+    flow: [{ user: "alice", group: "__unknown", quotaUnits: 3500000, requests: 7 },
+      { user: "alice", group: null, quotaUnits: 500000, requests: 1 },
+      { user: "bob", group: "其他", quotaUnits: 500000, requests: 1 }],
+  });
+  const named = buildUserGroupPage(source, { channelGroup: "__unknown" });
+  assert.deepEqual(named.list.rows[0].shownGroups.map(({ name, amount }) => [name, amount]), [["__unknown", 7]]);
+  const unclassified = buildUserGroupPage(source, { unclassified: "1" });
+  const [alice] = unclassified.list.rows;
+  assert.equal(unclassified.list.total, 1);
+  assert.deepEqual(alice.shownGroups.map(({ name, pending, amount, requests }) => [name, pending, amount, requests]), [[null, false, 3, null]]);
+  assert.equal(alice.groups.reduce((sum, group) => sum + group.amount, 0), alice.total);
+});
+
 test("实时差额只能称明细待补齐，超过总额的明细不发布虚假的占比，用户总消费仍保留", () => {
   const live = buildUserGroupPage(input({ live: true }));
   const alice = live.list.rows.find(row => row.id === 1);
@@ -88,6 +103,14 @@ test("近7天含今天、昨天为完整自然日；自定义拒绝伪秒级历�
   assert.equal(resolveUserGroupsWindow({ preset: "7d" }, now).startMs, Date.parse("2026-11-17T16:00:00Z"));
   assert.equal(resolveUserGroupsWindow({ preset: "yesterday" }, now).endMs, startMs);
   for (const request of [{ preset: "bad" }, { preset: "custom", startMs, endMs: now + 1000 }, { preset: "custom", startMs: startMs + 1000, endMs: now }, { preset: "custom", startMs: startMs - 32 * 86400000, endMs: now }]) assert.throws(() => resolveUserGroupsWindow(request, now), { code: "USER_GROUPS_RANGE_INVALID" });
+});
+
+test("柏林夏令时回拨月的本月预设按自然月生效", () => {
+  const tz = "Europe/Berlin", endMs = Date.parse("2026-10-31T23:30:00+01:00");
+  const startMs = Date.parse("2026-10-01T00:00:00+02:00");
+  const window = resolveUserGroupsWindow({ preset: "month" }, endMs, tz);
+  assert.deepEqual([window.startMs, window.endMs], [startMs, endMs]);
+  assert.throws(() => resolveUserGroupsWindow({ preset: "custom", startMs, endMs }, endMs, tz), { code: "USER_GROUPS_RANGE_INVALID" });
 });
 
 test("消费和分组使用自营站点公布的额度单位", () => {

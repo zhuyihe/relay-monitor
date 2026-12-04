@@ -15,6 +15,7 @@ export const MERGE_LOG_KIND = Object.freeze({
 });
 
 export const mergeError = (code, message) => Object.assign(new Error(message), { code });
+export const MERGE_UNDO_DEPENDENCY = "这次合并涉及的上游还有后续合并，请先退回后续合并";
 async function refreshSegmentKeys(conn, ruleId) {
   for (const { sql, params } of refreshSegmentKeysSql(ruleId)) await conn.query(sql, params);
 }
@@ -141,7 +142,7 @@ export async function applyMergeRows(conn, group, { mergeId, nowMs, oldRetainedA
 
 // ---- 回滚 ----------------------------------------------------------------------
 
-// 合并，按合并时间从新到旧：[{ mergeId, mergedAtMs, undoneAtMs, retainedId, mergedIds, rows: [{ id, kind, mergedId, detail }] }]
+// 合并，按日志写入顺序从新到旧（相同时间也能按合并顺序退回）。
 // 默认只列还没改回的；includeUndone 连改回过的一起列（页面上的合并记录要写「已退回」）
 export async function listMerges(executor, { mergeId = null, includeUndone = false } = {}) {
   if (mergeId !== null && (typeof mergeId !== "string" || !mergeId)) throw mergeError("UPSTREAM_MERGE_INVALID", "合并编号不对");
@@ -150,7 +151,7 @@ export async function listMerges(executor, { mergeId = null, includeUndone = fal
   if (mergeId) filters.push("merge_id = ?");
   const [rows] = await executor.query(
     `SELECT id, merge_id, merged_at_ms, retained_id, merged_id, kind, detail, undone_at_ms FROM upstream_merge_log
-     ${filters.length ? `WHERE ${filters.join(" AND ")}` : ""} ORDER BY merged_at_ms DESC, merge_id, id`, mergeId ? [mergeId] : []);
+     ${filters.length ? `WHERE ${filters.join(" AND ")}` : ""} ORDER BY id`, mergeId ? [mergeId] : []);
   const merges = new Map();
   for (const row of rows) {
     if (!merges.has(row.merge_id)) {
@@ -162,7 +163,7 @@ export async function listMerges(executor, { mergeId = null, includeUndone = fal
     merge.rows.push({ id: Number(row.id), kind: row.kind, mergedId: row.merged_id, detail });
     if (row.kind === MERGE_LOG_KIND.STATION_MERGED) merge.mergedIds.push(row.merged_id);
   }
-  return [...merges.values()];
+  return [...merges.values()].reverse();
 }
 
 // 退回时留下那个的别名：只去掉合并加进去的，合并以后用户自己在留下的上游上加的留着（老日志没有记加了哪些，就改回合并前的）
@@ -192,11 +193,20 @@ export function describeUndo(merge) {
 
 // 退回前先看留下的和被合掉的上游还在不在：删了就退回不了（退回会把绑定指回一个不存在的上游，留下孤儿绑定）。服务里退回和脚本退回共用这一道
 export async function assertUndoable(conn, merge) {
-  const [rows] = await conn.query("SELECT id FROM stations WHERE id IN (?)", [[merge.retainedId, ...merge.mergedIds]]);
+  const ids = [merge.retainedId, ...merge.mergedIds];
+  const [rows] = await conn.query(`SELECT id, NULLIF(JSON_UNQUOTE(JSON_EXTRACT(doc, '$.mergedInto')), 'null') AS merged_into
+    FROM stations WHERE id IN (?) FOR UPDATE`, [ids]);
   const present = new Set(rows.map((row) => row.id));
   const nameOf = (id) => merge.rows.find((row) => row.detail?.id === id)?.detail.name ?? id;
-  const gone = [merge.retainedId, ...merge.mergedIds].find((id) => !present.has(id));
+  const gone = ids.find((id) => !present.has(id));
   if (gone) throw mergeError("UPSTREAM_MERGE_BLOCKED", `「${nameOf(gone)}」已经删了，退回不了`);
+  const [later] = await conn.query(`SELECT id FROM upstream_merge_log
+    WHERE id > ? AND merge_id <> ? AND undone_at_ms IS NULL AND kind IN (?)
+      AND (retained_id IN (?) OR merged_id IN (?)) LIMIT 1 FOR UPDATE`,
+    [merge.rows[0].id, merge.mergeId, [MERGE_LOG_KIND.STATION_RETAINED, MERGE_LOG_KIND.STATION_MERGED], ids, ids]);
+  if (rows.find((row) => row.id === merge.retainedId).merged_into != null || later.length) {
+    throw mergeError("UPSTREAM_MERGE_BLOCKED", MERGE_UNDO_DEPENDENCY);
+  }
 }
 
 // 一次合并照日志改回。调用的人先开事务（apply 时才改）。上游文档只改合并时碰过的两个字段，别的（包括加密的登录信息）原样不动。

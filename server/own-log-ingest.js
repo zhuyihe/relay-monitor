@@ -111,6 +111,13 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
 
   async function ingestOnce(own, { justTurnedOn = false } = {}) {
     if (!own?.isOwn || own.type !== "newapi") return { skipped: "not-own" };
+    const unavailable = () => rt._purgingStations?.has(own.id) || (rt.store?.get && !rt.store.get(own.id));
+    if (unavailable()) return { skipped: "station-removed" };
+    // 只让已发起的落库操作先结束。读源站期间不持站点锁。
+    const write = (apply) => {
+      const guarded = () => unavailable() ? null : apply();
+      return rt.store?.withStationLocks ? rt.store.withStationLocks([own.id], guarded) : guarded();
+    };
     const at = now();
     const base = ownBase(own);
     const allowance = ingestAllowance(base, { now: at });
@@ -131,10 +138,11 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
     // 跳过的缺口记在 cursor 的 disabledFromMs/disabledToMs（结账时这段范围给 EXPECTED_COST_DISABLED），不清桶（已经读进来的留着）。
     // 这一行跑到了（不管后面读不读得到日志），就算真的判断过了：skipChecked 给 true
     if (justTurnedOn && cursor && cursor.coveredToMs < firstFromMs(at)) {
-      cursor = await store.skipCursor(own.id, firstFromMs(at), at);
+      cursor = await write(() => store.skipCursor(own.id, firstFromMs(at), at));
       log(kind.tag, own.id, "off->on, skipped stale progress");
     }
-    cursor ??= await store.startCursor(own.id, firstFromMs(at), at);
+    cursor ??= await write(() => store.startCursor(own.id, firstFromMs(at), at));
+    if (!cursor) return { skipped: "station-removed" };
     const horizon = wholeSecond(at - INGEST.LAG_MS);
     // 落后不到 minAdvanceMs 而且没有没读完的窗口：这轮不读（消费日志 minAdvanceMs 是 0，就是「追平了」）
     const gap = horizon - cursor.coveredToMs;
@@ -147,7 +155,7 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
     const maxPages = behind > limit.behindMs ? limit.pagesBehind : limit.pagesPerRound;
     let budget = Math.min(allowance.allowed, maxPages), pages = 0, windows = 0;
     const deadline = at + INGEST.MAX_ROUND_MS;
-    const mayRequest = () => budget > 0 && now() < deadline && !ownRequestState(base, now()).broken;
+    const mayRequest = () => !unavailable() && budget > 0 && now() < deadline && !ownRequestState(base, now()).broken;
     let coveredTo = cursor.coveredToMs;
     let windowMs = windowSizes.get(own.id) ?? limit.windowStartMs;
     const context = kind.prepare ? await kind.prepare({ rt, own, now: at }) : {};
@@ -174,8 +182,8 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
         }
         // 最后一页已经落暂存、正式入桶前进程退出：直接提交，不必重读接口。
         if (pending?.complete) {
-          const applied = await store.applyWindow(own.id, { fromMs: pending.fromMs, toMs: pending.toMs,
-            buckets: pending.buckets, pendingRevision: pending.revision }, now());
+          const applied = await write(() => store.applyWindow(own.id, { fromMs: pending.fromMs, toMs: pending.toMs,
+            buckets: pending.buckets, pendingRevision: pending.revision }, now()));
           if (!applied) return result({ error: "cursor-moved" });
           coveredTo = pending.toMs; windows += 1;
           if (pending.seenIds.length < INGEST.PAGE_SIZE / 2 && pending.toMs - pending.fromMs >= windowMs)
@@ -233,9 +241,9 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
         kind.accumulate(fresh, { adminSet, resoldKeys, ...context }, buckets);
         // 只读了样本（窗口里的条数比读到的多）：窗口读完时把样本里的比例摊到 total 上，桶标成估算；不满 samplePages 页读完的是实数
         const finalBuckets = complete && plan && seen.size < total ? kind.finalize(buckets, { total, sample: seen.size }) : buckets;
-        const saved = await store.savePending(own.id, { fromMs, toMs, nextPage: nextPage ?? page + 1, total,
+        const saved = await write(() => store.savePending(own.id, { fromMs, toMs, nextPage: nextPage ?? page + 1, total,
           seenIds: [...seen], buckets: [...finalBuckets.values()], complete, classificationKey },
-          { expectedRevision: pending?.revision ?? null }, now());
+          { expectedRevision: pending?.revision ?? null }, now()));
         if (!saved) return result({ error: "cursor-moved" });
         pending = saved;
       }

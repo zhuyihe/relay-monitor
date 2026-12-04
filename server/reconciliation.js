@@ -1359,11 +1359,17 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       if (!own?.isOwn || own.type !== "newapi") throw codedError("OWN_STATION_UNSET", OWN_STATION_UNSET);
       const version = stationBusinessVersion(own);
       const affectedPeers = (rules, stopped) => {
-        const channels = new Set(stopped.channels.map((channel) => channel.channelId));
-        return rules.filter((peer) => {
+        const sameSource = rules.filter((rule) => rule.ownStationId === own.id && rule.ownSource?.namespaceKey === namespace);
+        const channels = new Set(sameSource.filter((rule) => rule.id === stopped.id
+          || (rule.archivedAt && rule.keyIssue?.code === RELEASED_ROTATION_ISSUE))
+          .flatMap((rule) => rule.channels.map((channel) => channel.channelId)));
+        for (const rule of sameSource) {
+          if (rule.id === stopped.id || rule.keyIssue?.code !== "KEY_ROTATION_TIME_REQUIRED") continue;
+          for (const channel of rule.channels) channels.delete(channel.channelId);
+        }
+        return sameSource.filter((peer) => {
           const issue = peer.keyIssue;
-          if (!peer.enabled || peer.archivedAt || peer.ownStationId !== own.id || peer.ownSource?.namespaceKey !== namespace
-            || issue?.code !== "KEY_ROTATION_TIME_REQUIRED") return false;
+          if (!peer.enabled || peer.archivedAt || issue?.code !== "KEY_ROTATION_TIME_REQUIRED") return false;
           const moves = issue.moves ?? [[issue.channelId, issue.upstreamStationId, issue.tokenId]];
           return moves.every(([id]) => channels.has(id)) && moves.some(([, stationId, tokenId]) =>
             stationId === peer.upstreamStationId && Number(tokenId) === peer.tokenId);
@@ -1373,7 +1379,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       if (!before?.archivedAt || before.rotationEndMs != null || before.ownStationId !== own.id
         || before.ownSource?.namespaceKey !== namespace || before.keyIssue?.code !== "KEY_ROTATION_TIME_REQUIRED"
         || !before.channels.some((channel) => channel.channelId === channelId)) throw staleScope();
-      const candidatePeers = affectedPeers(await repository.listRules(), before);
+      const candidatePeers = affectedPeers(await repository.listRules({ includeArchived: true }), before);
       const identified = candidatePeers.length ? await identifyKeyBindings(rt, own, { fresh: true,
         requiredChannelIds: candidatePeers.flatMap((peer) => peer.channels.map((channel) => channel.channelId)) }) : null;
       const releasedSince = (issue) => Math.min(issue.sinceMs, issue.lastConfirmedAtMs ?? Infinity);
@@ -3703,6 +3709,17 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   // 每个业务日只做一次（内存里记着补到哪天）；每个上游从它已写的最后一天往后接着补（没写过的从最早有账本的那天补，不设天数上限）。
   // 补以前的日子：那天有账本行，计法和汇率取账本里结账那天记的（页面上线前读的就是它，数不跳；一个上游一天只记一次，任一绑定那天是按用量的就记 usage，#126 M3）；
   // 没有账本行的，用补数那一刻上游现在的计法和汇率，写了就不再变。
+  // 同账号合并只转移规则归属，不重结旧账。比较采购来源时沿合并关系找到保留站。
+  function fixedCostSourceOf(fact) {
+    let id = fact.purchaseStationId ?? fact.billedStationId;
+    while (id != null) {
+      const retained = rt.store.getWithMerged?.(id)?.mergedInto;
+      if (retained == null) break;
+      id = retained;
+    }
+    return id;
+  }
+
   let fixedCostFilledThrough = null;
   async function settleFixedCostDays(now) {
     const tz = businessTimeZone();
@@ -3713,7 +3730,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     if (!stations.length) { fixedCostFilledThrough = lastDay; return; }
     let deferred = false; // 昨天的账还没结的上游这一轮先不写昨天，下一轮再写（零点写昨天时账还没结，不能一律走「没有账本行」）
     let earliest = null; // 没写过的上游才要：账本最早的一天（用到才读，每天最多一次）
-    const allRules = (await repository.listRules({ includeArchived: true }));
+    const allRules = await repository.listRules({ includeArchived: true });
+    const stationIds = new Set(stations.map((station) => station.id));
+    const pending = await repository.listPendingResettlementDays(allRules.filter((rule) => stationIds.has(rule.upstreamStationId)).map((rule) => rule.id), lastDay);
     for (const station of stations) {
       const last = await repository.latestFixedCostDay(station.id);
       let from;
@@ -3725,10 +3744,14 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       // 第一次写：从最早有账本的那天写起；这个上游建立以前的日子记 excluded、0 元（那时它还不存在，不能按现在的购买记录摊）
       const createdDay = !last && Number.isFinite(Date.parse(station.createdAt)) ? dayKeyInTz(Date.parse(station.createdAt), tz) : null;
       if (from > lastDay) continue;
-      const mine = allRules.filter((rule) => String(rule.upstreamStationId) === String(station.id)).map((rule) => rule.id);
-      const facts = mine.length ? await repository.listLedgerDayFacts(mine, from, lastDay) : [];
+      const mineRules = allRules.filter((rule) => rule.upstreamStationId === station.id);
+      const mine = new Set(mineRules.map((rule) => rule.id));
+      const facts = mine.size ? await repository.listLedgerDayFacts([...mine], from, lastDay) : [];
+      const pendingDays = new Set(pending.filter((state) => mine.has(state.ruleId)).map((state) => state.billDate));
       const dayFact = new Map();
       for (const fact of facts) {
+        const sourceId = fixedCostSourceOf(fact);
+        if (sourceId != null && sourceId !== station.id) continue;
         const prior = dayFact.get(fact.billDate);
         if (!prior || (fact.costBasis && fact.costBasis !== "fixed") || (!prior.costBasis && fact.costBasis)) dayFact.set(fact.billDate, fact);
       }
@@ -3736,9 +3759,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       let carry = null;
       if (last) { const [row] = await repository.listFixedCostDays([station.id], last, last); carry = row && ["fixed", "usage"].includes(row.basis) ? row.basis : null; }
       const nowBasis = costBasisOf(station), rate = rateSnapshotOf(station), purchases = purchasesOf(station), rows = [];
-      const hasLiveRule = allRules.some((rule) => String(rule.upstreamStationId) === String(station.id) && rule.enabled && !rule.archivedAt);
+      const hasLiveRule = mineRules.some((rule) => rule.enabled && !rule.archivedAt);
       // 那一天这个上游有没有在跑的绑定：那一天落在某条绑定的 [核算起点, 归档时刻) 里（没归档的要还开着）
-      const mineRules = allRules.filter((rule) => String(rule.upstreamStationId) === String(station.id));
       const liveOn = (day) => {
         const dayStart = dayStartInTz(day, tz), dayEnd = shiftedDayStartInTz(dayStart, 1, tz);
         return mineRules.some((rule) => {
@@ -3748,6 +3770,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         });
       };
       for (let day = from; day <= lastDay; day = shiftDayLabel(day, 1)) {
+        if (pendingDays.has(day)) { deferred = true; break; }
         const fact = dayFact.get(day);
         // 上游现在不算进利润（关了「算进利润」、没在监控）：每一天都记 excluded、0 元
         const included = fact?.includedInProfit ?? profitInclusionOn(station, day, tz, dayKeyInTz(now, tz));
@@ -4547,7 +4570,9 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const supplierOfRule = new Map(candidates.map(({ rule }) => [rule.id, rule.upstreamStationId]));
       const includedByDay = new Map();
       for (const fact of allDayFacts) {
-        const key = `${supplierOfRule.get(fact.ruleId)}:${fact.billDate}`;
+        const stationId = supplierOfRule.get(fact.ruleId), sourceId = fixedCostSourceOf(fact);
+        if (sourceId != null && sourceId !== stationId) continue;
+        const key = `${stationId}:${fact.billDate}`;
         if (!includedByDay.has(key) || fact.includedInProfit != null) includedByDay.set(key, fact.includedInProfit ?? null);
       }
       const includedOn = (id, day) => {
@@ -4563,7 +4588,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         return fact ? fact.revenueRate ?? 1 : currentIncomeRate;
       };
       const { usd: fixedCostUsd, cny: fixedCostCny, main: fixedCostMain, items: fixedCosts } = fixedCostOfRange({ stations: fixedStations, includedOn, nameOf: (id) => upstreamStation(id)?.name, results, labels, window, now, tz, dayFacts, fixedDays, stickyDays,
-        incomeRateOfDay, offPeriodsOf: (ownStationId) => upstreamStation(ownStationId)?.consumeLogOffPeriods });
+        incomeRateOfDay, purchaseSourceOf: fixedCostSourceOf, offPeriodsOf: (ownStationId) => upstreamStation(ownStationId)?.consumeLogOffPeriods });
       // 整站收入读不到：从各绑定的 health.issues 扫（不另发请求，运营总览走的是现读一次 computeProfit，这里只有结果里带着的问题可查，
       // 审核 #126 M5 要的「同一份」做不到不额外读站点；改法：自营站点侧的令牌类问题（ACCESS_TOKEN_*）也算进来，不只挑第一条、按最新一个）
       const ownIssues = results.flatMap((row) => row.health?.issues || []).filter((issue) =>

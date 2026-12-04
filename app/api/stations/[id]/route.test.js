@@ -6,6 +6,11 @@ import { Store, stationBusinessVersion } from "../../../../db/store.js";
 import { isCiphertext, openText, secretKeyOf, secretValue } from "../../../../db/secrets.js";
 import { fakePool } from "../../../../db/test-support/fake-pool.js";
 import { businessTimeZone } from "../../../../lib/business-time.js";
+import { createUserOps } from "../../../../server/user-ops.js";
+import { createOwnLogIngest, ERROR_KIND } from "../../../../server/own-log-ingest.js";
+import { ERROR_SPEC } from "../../../../server/own-log-store.js";
+import { MemoryUserOpsStore } from "../../../../server/test-support/user-ops-memory-store.js";
+import { MemoryOwnLogStore } from "../../../../server/test-support/own-log-memory-store.js";
 
 async function stationRoute() {
   // Replace only the Next/runtime authentication adapter; execute the actual PUT handler and Store.
@@ -444,6 +449,47 @@ test("彻底删除先清除历史；历史清除失败后保留资源以便重�
 
   assert.deepEqual(await purgeStation(rt, station.id), { ok: true, alreadyPurged: false });
   assert.equal(removeCalls, 1);
+});
+
+test("彻底删除清完采集表到移除站点之间，用户运营和整站日志不能重新写回", async (t) => {
+  const pool = fakePool();
+  const store = await new Store(pool).load();
+  const station = await store.add({ type: "newapi", name: "自营", isOwn: true, baseUrl: "https://purge-own.test", accessToken: "test", userId: "1" });
+  const stationId = station.id, now = Date.now(), hourMs = Math.floor(now / 3600000) * 3600000;
+  const users = new MemoryUserOpsStore(), logs = new MemoryOwnLogStore(), errors = new MemoryOwnLogStore(ERROR_SPEC);
+  const rt = { pool, store, history: { purge: async () => {}, setDailySpend() {} }, _userOpsStore: users, _ownLogStore: logs, _ownErrorStore: errors,
+    _upstreamSpendStore: { deleteStation: async () => {} } };
+  const ops = createUserOps(rt), ingest = createOwnLogIngest(rt, { store: logs }), errorIngest = createOwnLogIngest(rt, { store: errors, kind: ERROR_KIND });
+  await users.saveDirectory(stationId, [{ id: 1, username: "alice", role: 1 }], now);
+  await users.upsertUsageHours(stationId, [{ username: "alice", quota: 100, hourMs }]);
+  await users.saveProgress(stationId, { usageSyncedMs: now });
+  await logs.startCursor(stationId, now);
+  await errors.startCursor(stationId, now);
+
+  const removing = Promise.withResolvers(), finish = Promise.withResolvers();
+  const remove = store.remove.bind(store);
+  t.mock.method(store, "remove", async (id) => { removing.resolve(); await finish.promise; return remove(id); });
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    return Response.json({ success: true, data: { total: 0, items: [] } });
+  });
+  const purge = purgeStation(rt, stationId);
+  try {
+    await Promise.race([removing.promise, purge.then(() => assert.fail("删除没有进入移除站点阶段"))]);
+    assert.ok(store.get(stationId));
+    assert.equal((await ops.refreshLive()).skipped, "no-own");
+    assert.equal((await ops.runOnce({ force: true })).skipped, "no-own");
+    assert.equal((await ingest.ingestOnce(station)).skipped, "station-removed");
+    assert.equal((await errorIngest.ingestOnce(station)).skipped, "station-removed");
+    assert.equal(fetch.mock.callCount(), 0);
+  } finally {
+    finish.resolve();
+    assert.deepEqual(await purge, { ok: true, alreadyPurged: false });
+  }
+  assert.equal(await users.getDirectory(stationId), null);
+  assert.equal(await users.getProgress(stationId), null);
+  assert.deepEqual(await users.listUsageHours(stationId, 0), []);
+  assert.equal(await logs.getCursor(stationId), null);
+  assert.equal(await errors.getCursor(stationId), null);
 });
 
 test("PUT 渠道 Key 读取服务配置（K2a）：令牌太弱报 400，响应里不回传令牌、只回 hasKeyAgentSecret 和地址", async () => {

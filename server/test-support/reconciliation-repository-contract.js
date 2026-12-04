@@ -1324,7 +1324,9 @@ contract("listLedgerDayFacts gives each rule's latest revision per day inside [f
     const snapshot = billingSnapshot({ rule: target, segment, fingerprint, window, generatedAt: `2026-01-${String(day + 1).padStart(2, "0")}T00:20:00.000Z`, profitUsd });
     // 重算那一版换个汇率（账本内容变了才写新版）；第二版带应付成本三列，第一版算不出
     const ledger = settlement(snapshot, { resettle, ...(resettle ? { revenueRate: 7 } : {}) });
-    if (day === 9) ledger.entry.detail.result.accounting = { ...ledger.entry.detail.result.accounting, includedInProfit: !resettle };
+    if (day === 9) ledger.entry.detail.result.accounting = { ...ledger.entry.detail.result.accounting, includedInProfit: !resettle,
+      purchaseStationId: resettle ? fixture.station("purchase") : null,
+      cost: { stationId: fixture.station("billed") } };
     ledger.entry = { ...ledger.entry, expectedCostUsd: profitUsd === 3 ? 1.25 : null, gapReason: profitUsd === 3 ? null : "MODEL_PRICE_UNREADABLE", tokens: profitUsd === 3 ? 2880000 : null };
     assert.equal(await repository.saveSnapshotsForScope(target.id, fingerprint, [snapshot], { ledger }), true);
   };
@@ -1333,10 +1335,16 @@ contract("listLedgerDayFacts gives each rule's latest revision per day inside [f
   assert.deepEqual(facts.map((fact) => [fact.billDate, fact.revision, fact.expectedCostUsd, fact.gapReason, fact.tokens, fact.costBasis]),
     [["2026-01-09", 2, 1.25, null, 2880000, "usage"]], "只有范围里的天、每天最新一版、别的绑定不要");
   assert.equal(facts[0].includedInProfit, false);
+  assert.equal(facts[0].purchaseStationId, fixture.station("purchase"));
+  assert.equal(facts[0].billedStationId, fixture.station("billed"));
   const recorded = await repository.listLedgerDayFacts([other.id], "2026-01-09", "2026-01-09");
   assert.equal(recorded[0].includedInProfit, true);
+  assert.equal(recorded[0].purchaseStationId, undefined);
+  assert.equal(recorded[0].billedStationId, fixture.station("billed"));
   const legacy = await repository.listLedgerDayFacts([rule.id], "2026-01-08", "2026-01-08");
   assert.equal(legacy[0].includedInProfit, undefined);
+  assert.equal(legacy[0].purchaseStationId, undefined);
+  assert.equal(legacy[0].billedStationId, undefined);
   assert.ok(facts[0].settledAt && Number.isFinite(facts[0].revenueUsd), "带固定时刻和原有金额");
   assert.deepEqual((await repository.listLedgerDayFacts([rule.id, other.id], "2026-01-01", "2026-01-31")).map((fact) => [fact.billDate, fact.ruleId === rule.id ? "r" : "o"]).sort(),
     [["2026-01-08", "r"], ["2026-01-09", "o"], ["2026-01-09", "r"], ["2026-01-12", "r"]]);
@@ -1480,6 +1488,9 @@ contract("resettle requests: one multi-row write; a newer request moves the valu
   const now = Date.UTC(2026, 0, 12, 3);
   assert.equal(await repository.requestResettle(rule.id, ["2026-01-08", "2026-01-09", "2026-01-10"], { now }), 3);
   assert.equal(await repository.requestResettle(rule.id, [], { now }), 0);
+  assert.deepEqual((await repository.listPendingResettlementDays([rule.id], "2026-01-09")).map(({ ruleId, billDate }) => [ruleId, billDate]).sort(),
+    [[rule.id, "2026-01-08"], [rule.id, "2026-01-09"]]);
+  assert.deepEqual(await repository.listPendingResettlementDays([], "2026-01-10"), []);
   const rows = await repository.listSettlementStates([rule.id]);
   assert.deepEqual(rows.map((row) => [row.billDate, row.resettleRequestedAt, row.resettleReason, row.attempts]), [
     ["2026-01-08", now, "transition", 0], ["2026-01-09", now, "transition", 0], ["2026-01-10", now, "transition", 0]]);
