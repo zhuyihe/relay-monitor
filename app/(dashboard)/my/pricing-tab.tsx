@@ -144,7 +144,7 @@ export function PricingTab({
     return groups.filter((g) => {
       if (filter === "overrides" && g.overrideCount === 0) return false;
       if (filter === "belowCost" && g.belowCostCount === 0) return false;
-      if (q && !g.name.toLowerCase().includes(q)) return false;
+      if (q && !g.name.toLowerCase().includes(q) && !(g.description || "").toLowerCase().includes(q)) return false;
       return true;
     });
   }, [data?.channelGroups, search, filter]);
@@ -458,20 +458,6 @@ export function PricingTab({
 
   return (
     <div className="jy-gp">
-      {!data.own.sellRateConfigured && (
-        <Alert
-          type="info"
-          showIcon
-          title={C.sellRateNoticeTitle}
-          description={C.sellRateNoticeDesc}
-          action={
-            <Button size="small" onClick={(e) => onOpenOwnSettings(e.currentTarget)}>
-              {C.sellRateAction}
-            </Button>
-          }
-        />
-      )}
-
       {data.pendingRevision && (
         <Alert
           type="warning"
@@ -553,9 +539,12 @@ export function PricingTab({
                       onClick={() => selectGroup(g)}
                     >
                       <div className="jy-gp-group-row1">
-                        <span className="jy-gp-group-name" title={g.name}>{g.name}</span>
+                        <span className="jy-gp-group-name" title={g.description ? `${g.name} — ${g.description}` : g.name}>{g.name}</span>
                         <span className="jy-gp-group-price jy-num">{formatPriceCny(g.publicPriceCny)}</span>
                       </div>
+                      {g.description && (
+                        <div className="jy-gp-group-desc" title={g.description}>{g.description}</div>
+                      )}
                       <div className="jy-gp-group-row2">
                         <span className="jy-caption jy-num">
                           {g.cost.maxCny != null
@@ -580,40 +569,45 @@ export function PricingTab({
           {selectedGroup && draft && (
             <section className="jy-gp-editor" aria-label={`${selectedGroup.name} 渠道分组调价`}>
               <header className="jy-gp-editor-head">
-                <div className="jy-gp-head-main">
-                  <h2>{selectedGroup.name}</h2>
-                  <span className="jy-gp-head-meta jy-num">
-                    <span>{selectedGroup.channelCount} 条启用渠道</span>
-                    <span className="jy-gp-dot">·</span>
-                    <span>
-                      {C.costTitle}{" "}
-                      <strong>
-                        {selectedGroup.cost.minCny != null && selectedGroup.cost.maxCny != null
-                          ? C.costRange(formatPriceCny(selectedGroup.cost.minCny), formatPriceCny(selectedGroup.cost.maxCny))
-                          : selectedGroup.cost.fixedChannels > 0
-                            ? C.costFixedOnly(selectedGroup.cost.fixedChannels)
-                            : C.costEmpty}
-                      </strong>
+                <div className="jy-gp-head-stack">
+                  <div className="jy-gp-head-main">
+                    <h2>{selectedGroup.name}</h2>
+                    <span className="jy-gp-head-meta jy-num">
+                      <span>{selectedGroup.channelCount} 条启用渠道</span>
+                      <span className="jy-gp-dot">·</span>
+                      <span>
+                        {C.costTitle}{" "}
+                        <strong>
+                          {selectedGroup.cost.minCny != null && selectedGroup.cost.maxCny != null
+                            ? C.costRange(formatPriceCny(selectedGroup.cost.minCny), formatPriceCny(selectedGroup.cost.maxCny))
+                            : selectedGroup.cost.fixedChannels > 0
+                              ? C.costFixedOnly(selectedGroup.cost.fixedChannels)
+                              : C.costEmpty}
+                        </strong>
+                      </span>
+                      {costPopoverContent && (
+                        <Popover
+                          content={costPopoverContent}
+                          title={`${selectedGroup.name} · ${C.costCoverage(selectedGroup.cost.knownChannels, selectedGroup.cost.totalChannels)}`}
+                          trigger="click"
+                          placement="bottomLeft"
+                        >
+                          <button type="button" className="jy-my-linkbtn jy-link jy-gp-inline-link">
+                            {C.costSourcesToggle}
+                          </button>
+                        </Popover>
+                      )}
+                      {data.own.sellRateConfigured && (
+                        <>
+                          <span className="jy-gp-dot">·</span>
+                          <span>{C.sellRateConfigured(formatPriceCny(data.own.sellRate))}</span>
+                        </>
+                      )}
                     </span>
-                    {costPopoverContent && (
-                      <Popover
-                        content={costPopoverContent}
-                        title={`${selectedGroup.name} · ${C.costCoverage(selectedGroup.cost.knownChannels, selectedGroup.cost.totalChannels)}`}
-                        trigger="click"
-                        placement="bottomLeft"
-                      >
-                        <button type="button" className="jy-my-linkbtn jy-link jy-gp-inline-link">
-                          {C.costSourcesToggle}
-                        </button>
-                      </Popover>
-                    )}
-                    {data.own.sellRateConfigured && (
-                      <>
-                        <span className="jy-gp-dot">·</span>
-                        <span>{C.sellRateConfigured(formatPriceCny(data.own.sellRate))}</span>
-                      </>
-                    )}
-                  </span>
+                  </div>
+                  {selectedGroup.description && (
+                    <p className="jy-gp-head-desc">{selectedGroup.description}</p>
+                  )}
                 </div>
                 <Link
                   className="jy-link jy-gp-usage-link"

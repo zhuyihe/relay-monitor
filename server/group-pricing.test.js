@@ -154,3 +154,34 @@ test("主站写权限和令牌失败按业务码处理，不转成控制台登�
     return true;
   });
 });
+
+test("过滤客户用户组占位并透出 UserUsableGroups 分组描述，不漏有启用渠道或有专属价的隐藏分组", async (t) => {
+  const fixture = groupPricingFixture(t);
+  fixture.base = {
+    gold: 1.6,
+    alice: 10,
+    zhangzhou: 10,
+    orphan_client: 10,
+    standby: 2.2,
+    hidden_active: 1.5,
+    hidden_override: 2.8,
+  };
+  fixture.overrides = {
+    alice: { gold: 1.4, hidden_override: 2.4 },
+    zhangzhou: { gold: 1.5 },
+  };
+  fixture.channels = [
+    { id: 1, name: "渠道甲", status: 1, group: "gold,hidden_active" },
+  ];
+  fixture.usable = {
+    gold: "主力黄金渠道",
+    standby: "备用渠道，暂未开通道",
+    zhangzhou: "",
+  };
+  const view = await getGroupPricing(fixture.rt);
+  const names = view.channelGroups.map(g => g.name);
+  assert.deepEqual(names, ["gold", "hidden_active", "hidden_override", "standby"]);
+  assert.equal(view.channelGroups.find(g => g.name === "gold").description, "主力黄金渠道");
+  assert.equal(view.channelGroups.find(g => g.name === "standby").description, "备用渠道，暂未开通道");
+  assert.equal(view.channelGroups.find(g => g.name === "hidden_active").description, null);
+});

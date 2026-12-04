@@ -39,6 +39,7 @@ export type GroupOverrideItem = {
 
 export type ChannelGroupPricing = {
   name: string;
+  description?: string | null;
   inGroupRatio: boolean;
   publicRatio: number | null;
   publicPriceCny: number | null;

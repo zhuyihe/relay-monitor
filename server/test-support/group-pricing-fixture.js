@@ -37,6 +37,7 @@ export function groupPricingFixture(t, { sellRate = null } = {}) {
     if (fixture.read) return fixture.read();
     return ok([{ key: "GroupRatio", value: JSON.stringify(fixture.base) },
       { key: "GroupGroupRatio", value: JSON.stringify(fixture.overrides) },
+      ...(fixture.usable ? [{ key: "UserUsableGroups", value: JSON.stringify(fixture.usable) }] : []),
       { key: "group_ratio_setting.group_ratio", value: '{"default":1}' }, { key: "OtherPassword", value: "never-share" }]);
   });
   return fixture;

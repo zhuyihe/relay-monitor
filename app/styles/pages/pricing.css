@@ -196,6 +196,15 @@
   white-space: nowrap;
 }
 
+.jy-gp-group-desc {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--jy-ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .jy-gp-group-btn.is-active .jy-gp-group-name {
   color: var(--jy-cobalt);
   font-weight: 600;
@@ -236,12 +245,27 @@
   border-bottom: 1px solid var(--jy-rule);
 }
 
+.jy-gp-head-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .jy-gp-head-main {
   display: flex;
   align-items: baseline;
   gap: 12px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.jy-gp-head-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--jy-ink-2);
+  word-break: break-word;
 }
 
 .jy-gp-editor-head h2 {

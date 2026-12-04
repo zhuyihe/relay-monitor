@@ -3,16 +3,13 @@
 export const PRICING_COPY = Object.freeze({
   tabLabel: "渠道分组定价",
   sellRateConfigured: (rate: string) => `1 美元额度 = ${rate}`,
-  sellRateAction: "设置售价",
-  sellRateNoticeTitle: "尚未设置自营站点售价",
-  sellRateNoticeDesc: "当前按 1 元对应 1 美元额度直接展示和修改价格；如果客户充值不是按 1 比 1 结算，请先到自营站点设置里填写售价。",
   pendingNoticeTitle: "上一笔改价尚未完全确认",
   pendingNoticeDesc: "请先打开改价记录查看主站实际状态，再决定继续调整或恢复。",
   historyBtn: "改价记录",
   viewUsageLink: "查看分组消费",
 
   // 左侧分组栏
-  searchPlaceholder: "搜索渠道分组",
+  searchPlaceholder: "搜索渠道分组或描述",
   filterAll: "全部",
   filterOverrides: "有专属价",
   filterBelowCost: "低于成本",

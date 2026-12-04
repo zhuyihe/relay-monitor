@@ -96,7 +96,7 @@ async function readPageInputs(rt, station, own) {
 }
 
 function pricingPage(own, { options, asOf, baseHash }, { channels, users, sources }) {
-  const { groupRatio, groupGroupRatio, aliasKeysPresent } = options;
+  const { groupRatio, groupGroupRatio, userUsableGroups = {}, aliasKeysPresent } = options;
   const emptyCounts = { activeUsers: 0, totalUsers: 0, sampleUsers: [] };
   const counts = new Map(Object.keys(groupGroupRatio).map(name => [name, { ...emptyCounts, sampleUsers: [] }]));
   for (const user of users) {
@@ -123,7 +123,12 @@ function pricingPage(own, { options, asOf, baseHash }, { channels, users, source
       groups.get(name).overrides.push({ userGroup, ratio, ...counts.get(userGroup) });
     }
   }
-  const channelGroups = [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([name, group]) => {
+  const hasUsableList = Object.keys(userUsableGroups).length > 0;
+  // 过滤纯客户用户组占位（无启用渠道、无客户专属价指向它，且本身是客户用户组或不在用户可用分组里），避免把几十个客户名混进渠道分组栏。
+  const isCustomerPlaceholder = (name, group) =>
+    group.sources.length === 0 && group.overrides.length === 0 && name !== "default" &&
+    (counts.has(name) || (hasUsableList && !Object.hasOwn(userUsableGroups, name)));
+  const channelGroups = [...groups].filter(([name, group]) => !isCustomerPlaceholder(name, group)).sort(([a], [b]) => a.localeCompare(b)).map(([name, group]) => {
     const inGroupRatio = Object.hasOwn(groupRatio, name), publicRatio = ratioIn(groupRatio, name) ?? 1;
     const publicPriceCny = publicRatio * own.sellRate;
     const knownCosts = group.sources.filter(source => source.kind === "usage").map(source => source.costCny);
@@ -136,7 +141,8 @@ function pricingPage(own, { options, asOf, baseHash }, { channels, users, source
       return { ...override, priceCny, diffFromPublicCny: priceCny - publicPriceCny, belowCost: cost.maxCny != null && priceCny + 1e-9 < cost.maxCny };
     });
     const belowCostCount = overrides.filter(override => override.belowCost).length + Number(cost.maxCny != null && publicPriceCny + 1e-9 < cost.maxCny);
-    return { name, inGroupRatio, publicRatio, publicPriceCny, overrideCount: overrides.length, belowCostCount, channelCount: totalChannels, cost, overrides };
+    const description = userUsableGroups[name] || null;
+    return { name, description, inGroupRatio, publicRatio, publicPriceCny, overrideCount: overrides.length, belowCostCount, channelCount: totalChannels, cost, overrides };
   });
   return { own, asOf, tz: businessTimeZone(), baseHash, aliasKeysPresent, pendingRevision: null,
     summary: { channelGroupCount: channelGroups.length, overrideUserGroupCount: Object.keys(groupGroupRatio).length,
