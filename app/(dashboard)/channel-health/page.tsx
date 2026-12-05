@@ -360,6 +360,7 @@ export default function ChannelHealthPage() {
   useShellPage({
     asOf: data?.asOf ?? null,
     tz,
+    layout: "viewport",
     autoRefreshMs: POLL_MS,
     subtitle: COPY.pageSubtitle(settings.channelHealthEnabled, settings.channelHealthIntervalMinutes),
     headingExtra,

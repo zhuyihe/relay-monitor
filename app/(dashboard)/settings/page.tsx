@@ -7,7 +7,7 @@ import "../../styles/pages/settings.css";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import Link from "next/link";
-import { App, Button, Input, InputNumber, Select, Switch } from "antd";
+import { App, Button, Input, InputNumber, Modal, Select, Switch } from "antd";
 import { BRAND, NAV_LABELS, VERSION_LABEL } from "../../../lib/brand";
 import { api } from "../../../lib/client";
 import { DEFAULT_BUSINESS_TIME_ZONE } from "../../../lib/business-time";
@@ -83,6 +83,9 @@ export default function SettingsPage() {
   const uid = useId();
   const ids = {
     interval: `${uid}-interval`,
+    pricingUserAssign: `${uid}-pricing-user-assign`,
+    pricingUserAssignPw: `${uid}-pricing-user-assign-pw`,
+    channelHealth: `${uid}-channel-health`,
     expectedCost: `${uid}-expected-cost`,
     userOps: `${uid}-user-ops`,
     errorLog: `${uid}-error-log`,
@@ -157,6 +160,18 @@ export default function SettingsPage() {
     label: COPY.errorLog,
     save: async (v) => (await putSettings({ ownErrorLog: v })).ownErrorLog !== false,
   });
+  // 「渠道自动测活」开关：一改就存，与渠道健康页保持同一配置源
+  const channelHealth = useAutoSave<boolean>(false, {
+    queue,
+    label: COPY.channelHealth,
+    save: async (v) => (await putSettings({ channelHealthEnabled: v })).channelHealthEnabled === true,
+  });
+  // 「允许定价页切换用户分组」高危开关：关闭一键直关，开启弹窗要求二次输入控制台登录密码
+  const [pricingAssignEnabled, setPricingAssignEnabled] = useState(false);
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [assignPw, setAssignPw] = useState("");
+  const [assignPwErr, setAssignPwErr] = useState<string | null>(null);
+  const [assignSaving, setAssignSaving] = useState(false);
   const [errorLogQuiet, setErrorLogQuiet] = useState(false);
   const [ownLogCoveredTo, setOwnLogCoveredTo] = useState<number | null>(null);
   // 保留天数：缩短时先预览会删多少，再由确认框明确同意不可恢复的删除；取消就回到原来的天数
@@ -182,6 +197,8 @@ export default function SettingsPage() {
       expectedCost.sync(result.settings.expectedCost !== false);
       userOps.sync(result.settings.userOpsEnabled !== false);
       errorLog.sync(result.settings.ownErrorLog !== false);
+      channelHealth.sync(result.settings.channelHealthEnabled === true);
+      setPricingAssignEnabled(result.settings.groupPricingUserAssignEnabled === true);
       setErrorLogQuiet(result.errorLogQuiet === true);
       setOwnLogCoveredTo(Number.isFinite(Number(result.ownLog?.coveredToMs)) ? Number(result.ownLog.coveredToMs) : null);
       retention.sync(days);
@@ -288,6 +305,55 @@ export default function SettingsPage() {
         onCancel: () => resolve(false),
       });
     });
+  };
+
+  // 高危开关「允许定价页切换用户分组」：关闭一键直关，开启弹窗验证当前登录密码。
+  const onTogglePricingAssign = async (checked: boolean) => {
+    if (assignSaving) return;
+    if (checked) {
+      setAssignPw("");
+      setAssignPwErr(null);
+      setAssignModalOpen(true);
+      return;
+    }
+    setAssignSaving(true);
+    try {
+      const next = await putSettings({ groupPricingUserAssignEnabled: false });
+      setPricingAssignEnabled(next.groupPricingUserAssignEnabled === true);
+      message.success(COPY.pricingUserAssignDisabledToast);
+    } catch (err) {
+      message.error(consoleFailureText(COPY.pricingUserAssign, err));
+    } finally {
+      setAssignSaving(false);
+    }
+  };
+
+  const onConfirmEnablePricingAssign = async () => {
+    if (assignSaving) return;
+    if (!assignPw) {
+      setAssignPwErr(COPY.pricingUserAssignPasswordRequired);
+      focusById(ids.pricingUserAssignPw);
+      return;
+    }
+    setAssignSaving(true);
+    setAssignPwErr(null);
+    try {
+      const next = await putSettings({ groupPricingUserAssignEnabled: true, confirmPassword: assignPw });
+      setPricingAssignEnabled(next.groupPricingUserAssignEnabled === true);
+      setAssignModalOpen(false);
+      setAssignPw("");
+      message.success(COPY.pricingUserAssignEnabledToast);
+    } catch (err) {
+      const { code } = describeError(err);
+      if (code === "WRONG_PASSWORD") {
+        setAssignPwErr(COPY.pricingUserAssignPasswordWrong);
+        focusById(ids.pricingUserAssignPw);
+      } else {
+        setAssignPwErr(consoleFailureText(COPY.pricingUserAssign, err));
+      }
+    } finally {
+      setAssignSaving(false);
+    }
   };
 
   // 修改用户名/密码：先在本地校验必填、长度和两次输入一致，服务端仍会再校验原密码与长度。
@@ -491,7 +557,7 @@ export default function SettingsPage() {
                 </>
               ) : (
                 <>
-                  <Panel title={COPY.refresh} badge={<SaveState saving={interval.saving || expectedCost.saving || userOps.saving || errorLog.saving} dirty={interval.dirty || expectedCost.dirty || userOps.dirty || errorLog.dirty} at={Math.max(interval.savedAt, expectedCost.savedAt, userOps.savedAt, errorLog.savedAt)} tz={tz} failures={[interval.failure, expectedCost.failure, userOps.failure, errorLog.failure]} />}>
+                  <Panel title={COPY.refresh} badge={<SaveState saving={interval.saving} dirty={interval.dirty} at={interval.savedAt} tz={tz} failures={[interval.failure]} />}>
                     <div className="jy-field jy-settings-field">
                       <label htmlFor={ids.interval}>{COPY.interval}</label>
                       <InputNumber
@@ -511,8 +577,72 @@ export default function SettingsPage() {
                       <span className="jy-caption" id={`${ids.interval}-desc`}>{COPY.intervalHint}</span>
                       <FieldError id={`${ids.interval}-err`} text={interval.invalid || undefined} />
                     </div>
+                    <p className="jy-caption">
+                      {COPY.lowLineMovedBefore}
+                      <Link className="jy-link" href="/notifications">{NAV_LABELS.notifications}</Link>
+                      {COPY.lowLineMovedAfter}
+                    </p>
+                  </Panel>
+
+                  <Panel
+                    title={COPY.featureSwitches}
+                    badge={
+                      <SaveState
+                        saving={expectedCost.saving || userOps.saving || errorLog.saving || channelHealth.saving || assignSaving}
+                        dirty={expectedCost.dirty || userOps.dirty || errorLog.dirty || channelHealth.dirty}
+                        at={Math.max(expectedCost.savedAt, userOps.savedAt, errorLog.savedAt, channelHealth.savedAt)}
+                        tz={tz}
+                        failures={[expectedCost.failure, userOps.failure, errorLog.failure, channelHealth.failure]}
+                      />
+                    }
+                  >
                     <div className="jy-field jy-settings-field">
-                      {/* 名字和开关同一行（设计验收 10-26）：系统设置里只有这一个开关，开关不拉满、一眼看得出是开关 */}
+                      <div className="jy-settings-switch">
+                        <div className="jy-settings-switch-label">
+                          <label htmlFor={ids.pricingUserAssign}>{COPY.pricingUserAssign}</label>
+                          <span className="jy-settings-lock-tag">{COPY.pricingUserAssignBadge}</span>
+                        </div>
+                        <Switch
+                          id={ids.pricingUserAssign}
+                          checked={pricingAssignEnabled}
+                          loading={assignSaving}
+                          onChange={(checked) => void onTogglePricingAssign(checked)}
+                          aria-describedby={`${ids.pricingUserAssign}-desc`}
+                        />
+                      </div>
+                      <span className="jy-caption" id={`${ids.pricingUserAssign}-desc`}>{COPY.pricingUserAssignHint}</span>
+                    </div>
+                    <div className="jy-field jy-settings-field">
+                      <div className="jy-settings-switch">
+                        <label htmlFor={ids.channelHealth}>{COPY.channelHealth}</label>
+                        <Switch
+                          id={ids.channelHealth}
+                          checked={channelHealth.value}
+                          onChange={(checked) => {
+                            channelHealth.setValue(checked);
+                            void channelHealth.commit(checked);
+                          }}
+                          aria-describedby={`${ids.channelHealth}-desc`}
+                        />
+                      </div>
+                      <span className="jy-caption" id={`${ids.channelHealth}-desc`}>{COPY.channelHealthHint}</span>
+                    </div>
+                    <div className="jy-field jy-settings-field">
+                      <div className="jy-settings-switch">
+                        <label htmlFor={ids.userOps}>{COPY.userOps}</label>
+                        <Switch
+                          id={ids.userOps}
+                          checked={userOps.value}
+                          onChange={(checked) => {
+                            userOps.setValue(checked);
+                            void userOps.commit(checked);
+                          }}
+                          aria-describedby={`${ids.userOps}-desc`}
+                        />
+                      </div>
+                      <span className="jy-caption" id={`${ids.userOps}-desc`}>{COPY.userOpsHint}</span>
+                    </div>
+                    <div className="jy-field jy-settings-field">
                       <div className="jy-settings-switch">
                         <label htmlFor={ids.expectedCost}>{COPY.expectedCost}</label>
                         <Switch
@@ -532,21 +662,6 @@ export default function SettingsPage() {
                         </span>
                       ) : null}
                     </div>
-                    <div className="jy-field jy-settings-field">
-                      <div className="jy-settings-switch">
-                        <label htmlFor={ids.userOps}>{COPY.userOps}</label>
-                        <Switch
-                          id={ids.userOps}
-                          checked={userOps.value}
-                          onChange={(checked) => {
-                            userOps.setValue(checked);
-                            void userOps.commit(checked);
-                          }}
-                          aria-describedby={`${ids.userOps}-desc`}
-                        />
-                      </div>
-                      <span className="jy-caption" id={`${ids.userOps}-desc`}>{COPY.userOpsHint}</span>
-                    </div>
                     {modelsModuleEnabled() && (<div className="jy-field jy-settings-field">
                       <div className="jy-settings-switch">
                         <label htmlFor={ids.errorLog}>{COPY.errorLog}</label>
@@ -563,11 +678,6 @@ export default function SettingsPage() {
                       <span className="jy-caption" id={`${ids.errorLog}-desc`}>{COPY.errorLogHint}</span>
                       {errorLog.value && errorLogQuiet ? <span className="jy-caption">{COPY.errorLogQuiet}</span> : null}
                     </div>)}
-                    <p className="jy-caption">
-                      {COPY.lowLineMovedBefore}
-                      <Link className="jy-link" href="/notifications">{NAV_LABELS.notifications}</Link>
-                      {COPY.lowLineMovedAfter}
-                    </p>
                   </Panel>
 
                   <Panel title={COPY.retention} badge={<SaveState saving={retention.saving || previewingCleanup} dirty={retention.dirty} at={retention.savedAt} tz={tz} failures={[retention.failure]} />}>
@@ -704,6 +814,40 @@ export default function SettingsPage() {
           </div>
         </div>
       )}
+
+      <Modal
+        open={assignModalOpen}
+        onCancel={() => { if (!assignSaving) { setAssignModalOpen(false); setAssignPw(""); setAssignPwErr(null); } }}
+        title={COPY.pricingUserAssignConfirmTitle}
+        width={480}
+        destroyOnHidden
+        mask={{ closable: !assignSaving }}
+        okText={COPY.pricingUserAssignConfirmOk}
+        cancelText={COPY.cancel}
+        confirmLoading={assignSaving}
+        onOk={() => void onConfirmEnablePricingAssign()}
+      >
+        <div className="jy-settings-pw-modal">
+          <p className="jy-settings-pw-body">{COPY.pricingUserAssignConfirmBody}</p>
+          <div className="jy-field">
+            <label htmlFor={ids.pricingUserAssignPw}>{COPY.pricingUserAssignPasswordLabel}</label>
+            <Input.Password
+              id={ids.pricingUserAssignPw}
+              value={assignPw}
+              autoComplete="current-password"
+              placeholder={COPY.pricingUserAssignPasswordPlaceholder}
+              status={assignPwErr ? "error" : undefined}
+              disabled={assignSaving}
+              onChange={(e) => {
+                setAssignPw(e.target.value);
+                if (assignPwErr) setAssignPwErr(null);
+              }}
+              onPressEnter={() => void onConfirmEnablePricingAssign()}
+            />
+            <FieldError id={`${ids.pricingUserAssignPw}-err`} text={assignPwErr || undefined} />
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

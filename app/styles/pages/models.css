@@ -114,10 +114,10 @@ table.jy-models-headroom { min-width: 850px; }
 
 /* 电脑：整页正好一屏——页高 = 视口 − 顶栏 − 内容区上下边距；左 9 列右 3 列，两块各自在框里滚、表头固定。
    视口太矮时（块不到 220px）退回整页滚。手机照旧整页滚（下面 max-width: 767px 不设高度） */
-@media (min-width: 768px) {
+@media (min-width: 961px) {
   /* 「数据截至」电脑上顶栏已经有，三个数下面这一行只在手机上写 */
   .jy-models-note { display: none; }
-  .jy-models-page { height: calc(100vh - var(--jy-topbar-h) - 48px); min-height: 520px; gap: 12px; }
+  .jy-models-page { flex: 1; min-height: 0; gap: 12px; }
   .jy-models-grid { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 9fr) minmax(0, 3fr); gap: 16px; }
   .jy-models-grid > .jy-panel { min-height: 220px; height: 100%; overflow: hidden; }
   .jy-models-panel > .jy-headroom-scroll { flex: 1 1 0; min-height: 0; }

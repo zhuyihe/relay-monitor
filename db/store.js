@@ -80,6 +80,8 @@ const DEFAULT_SETTINGS = {
   // 「读取错误日志」总开关（模型供需，默认开，只有明确关才关）和「上一次看到开关是关着的」内部标记（关→开时进度挪到昨天 0 点，同「算应付成本」）
   ownErrorLog: true,
   ownErrorLogWasOff: false,
+  // 「定价管理切换用户分组」高危总开关（默认关，系统设置里开启需二次输密码）
+  groupPricingUserAssignEnabled: false,
 };
 
 function uid(prefix = "st") {
@@ -495,6 +497,7 @@ export class Store {
       if ("userOpsEnabled" in patch) patch = { ...patch, userOpsEnabled: patch.userOpsEnabled !== false }; // 只有明确关（false）才关，别的值当开
       if ("ownErrorLog" in patch) patch = { ...patch, ownErrorLog: patch.ownErrorLog !== false }; // 同上
       if ("expectedCost" in patch) patch = { ...patch, expectedCost: patch.expectedCost === true }; // 只认真正的 true / false，别的值一律当关（审核 #123 第三轮 低-1）
+      if ("groupPricingUserAssignEnabled" in patch) patch = { ...patch, groupPricingUserAssignEnabled: patch.groupPricingUserAssignEnabled === true }; // 默认关，只认明确 true 才开
       if ("historyRetentionDays" in patch) {
         patch = {
           ...patch,

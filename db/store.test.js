@@ -790,6 +790,13 @@ test("「读取错误日志」总开关 settings.ownErrorLog（模型供需）�
   assert.equal(store.settings.ownErrorLog, true, "只认真正的 false 才关，别的值当开");
   await store.updateSettings({ ownErrorLogWasOff: true });
   assert.equal(store.settings.ownErrorLogWasOff, true);
+  assert.equal(store.settings.groupPricingUserAssignEnabled, false);
+  await store.updateSettings({ groupPricingUserAssignEnabled: "yes" });
+  assert.equal(store.settings.groupPricingUserAssignEnabled, false, "切组开关只认真正的 true");
+  await store.updateSettings({ groupPricingUserAssignEnabled: true });
+  assert.equal(store.settings.groupPricingUserAssignEnabled, true);
+  await store.updateSettings({ groupPricingUserAssignEnabled: false });
+  assert.equal(store.settings.groupPricingUserAssignEnabled, false);
 });
 
 test("「用户运营数据采集」总开关 settings.userOpsEnabled：默认开；只有明确关（false）才关；规则「重点用户余额用完」「重点用户快用完」默认开，通知方式只接受存在的 id，删通知方式时一起清掉", async () => {

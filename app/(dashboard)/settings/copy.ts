@@ -5,6 +5,7 @@ import { MIN_PASSWORD_LENGTH } from "../../../lib/error-copy.js";
 export const COPY = Object.freeze({
   // 区块名（§11：告警阈值 → 余额提醒线，历史数据留存 → 历史数据保留）
   refresh: "刷新与数据",
+  featureSwitches: "功能开关",
   retention: "历史数据保留",
   account: "账号安全",
   about: "关于",
@@ -25,6 +26,20 @@ export const COPY = Object.freeze({
   expectedCostHint: "开着时，系统定时读自营站点的收费记录（只读，不改自营站点的任何东西），按上游的价格和倍率算每天的应付成本，和上游实付的对一对。关了就不再读，每日利润里的应付成本和差额写「—」，收入、上游成本、毛利照常；关着那几天固定的，以后打开也不补算。",
   readTo: (at: string) => `收费记录读到 ${at}`,
   readBehind: (at: string) => `收费记录只读到 ${at}，自营站点的记录多，系统在接着读`,
+  pricingUserAssign: "允许定价页切换用户分组",
+  pricingUserAssignBadge: "开启需输密码",
+  pricingUserAssignHint: "开着时，可在定价管理里直接将普通客户切换到目标分组（仅放行已通过检验的主站软件版本，且访问令牌须带有修改用户的权限）。关闭时仍可新建客户组与改价，切组改为手动清单。",
+  pricingUserAssignConfirmTitle: "确认开启「允许定价页切换用户分组」",
+  pricingUserAssignConfirmBody: "开启后允许从控制台直接修改 New API 普通用户的所属分组，并会使被切换用户的主站登录会话失效。请确认访问令牌已具备修改用户的权限，且分组倍率仅由本控制台维护。",
+  pricingUserAssignPasswordLabel: "请输入当前控制台登录密码",
+  pricingUserAssignPasswordPlaceholder: "输入当前登录密码",
+  pricingUserAssignPasswordRequired: "请先输入当前登录密码",
+  pricingUserAssignPasswordWrong: "密码不对，请重新输入",
+  pricingUserAssignConfirmOk: "验证密码并开启",
+  pricingUserAssignEnabledToast: "已开启定价页切换用户分组",
+  pricingUserAssignDisabledToast: "已关闭定价页切换用户分组",
+  channelHealth: "渠道自动测活",
+  channelHealthHint: "开着时，系统按渠道健康页的定时计划自动探测启用渠道；关了则暂停后台定时测活，仍可在渠道健康页手动单条探测。",
   // 余额提醒线挪到告警中心（ui-copy-spec §8.3；有通知方式时在「余额偏低」那一行，没有时在空状态下面那一小块），这里一句链过去（中间是链接）
   lowLineMovedBefore: "余额提醒线在",
   lowLineMovedAfter: "里设。",

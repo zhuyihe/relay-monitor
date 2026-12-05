@@ -122,6 +122,11 @@ test("换组关闭时零上游请求，开启后只接受实时报出的精确�
   const wrongVersion = (result) => assert.deepEqual([result.code, result.reason], ["USER_ASSIGN_DISABLED", "unsupported_version"]);
   const disabled = await preview(403);
   assert.deepEqual([disabled.code, disabled.reason, fixture.calls.length], ["USER_ASSIGN_DISABLED", "disabled", 0]);
+  // 系统设置里开启后同样即时放行（无需重启容器）
+  fixture.rt.store.data.settings.groupPricingUserAssignEnabled = true;
+  assert.equal((await preview()).ok, true);
+  fixture.rt.store.data.settings.groupPricingUserAssignEnabled = false;
+  fixture.calls.length = 0;
   const execute = { ...body, expectedGroup: "default", userPreviewHash: "a".repeat(64), previewExpiresAtMs: Date.now() + 60000,
     acknowledgeRoutingRisk: true };
   assert.equal((await read(assign(request("/assign-user", { body: execute })), 403)).reason, "disabled");

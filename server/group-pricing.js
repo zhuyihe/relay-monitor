@@ -396,8 +396,10 @@ function pendingAssignment(row, error) {
 }
 const auditUnavailable = (row) => pricingError("USER_ASSIGN_AUDIT_UNAVAILABLE", "暂时无法保存切组记录", row && { assignment: publicAssignment(row) });
 
-function requireUserAssignmentEnabled() {
-  if (process.env.GROUP_PRICING_USER_ASSIGN_ENABLED !== "1") {
+function requireUserAssignmentEnabled(rt) {
+  const enabled = rt?.store?.settings?.groupPricingUserAssignEnabled === true
+    || process.env.GROUP_PRICING_USER_ASSIGN_ENABLED === "1";
+  if (!enabled) {
     throw pricingError("USER_ASSIGN_DISABLED", "控制台未开通换组", { reason: "disabled" });
   }
 }
@@ -491,7 +493,7 @@ async function settleUserAssignment(rt, station, row, observedGroup, putError, r
 }
 
 export function previewGroupPricingUserAssignment(rt, input, { actor }) {
-  requireUserAssignmentEnabled();
+  requireUserAssignmentEnabled(rt);
   if (!assignmentInputIsValid(input)) throw pricingInputError("请选择用户和目标分组");
   const { userId, toGroup } = input;
   return withOwn(rt, false, async (station, own, version) => {
@@ -518,7 +520,7 @@ export function previewGroupPricingUserAssignment(rt, input, { actor }) {
 }
 
 export function assignGroupPricingUser(rt, input, { actor }) {
-  requireUserAssignmentEnabled();
+  requireUserAssignmentEnabled(rt);
   if (!assignmentInputIsValid(input) || typeof input.expectedGroup !== "string" || [...input.expectedGroup].length > 64 ||
     input.expectedGroup === input.toGroup || input.acknowledgeRoutingRisk !== true || !validHash(input.userPreviewHash) ||
     !Number.isSafeInteger(input.previewExpiresAtMs) || !validNote(input.note)) throw pricingInputError("请检查换组请求并确认可能的影响");
@@ -552,7 +554,7 @@ export function assignGroupPricingUser(rt, input, { actor }) {
 }
 
 export function listGroupPricingAssignments(rt, input) {
-  requireUserAssignmentEnabled();
+  requireUserAssignmentEnabled(rt);
   const limit = input.limit == null || input.limit === "" ? 20 : Number(input.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || input.beforeId && !validId(input.beforeId)) {
     throw pricingInputError("切组记录的筛选条件不正确");

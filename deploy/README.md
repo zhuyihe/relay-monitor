@@ -39,7 +39,7 @@
 
 此功能默认关闭。上线前在非生产 New API `v1.0.0-rc.51` 的管理入口实际建组、写入专属价，重载配置后确认两张倍率表仍保留改动，且 `GroupRatio`、`GroupGroupRatio` 与各自存在的 `group_ratio_setting.*` 别名读回一致。别名冲突会阻止定价操作，须先处理主站配置再启用。使用控制台定价期间，倍率表只由一个 `relay-monitor` 实例写入，暂停在 New API 后台及其他工具直接改倍率，避免并发写整表时覆盖彼此的改动。入口后的 New API 节点应使用相同版本；在主站升级、回退或更换管理入口前先关闭换组，重新验证后再开启。
 
-使用 Compose 时，在 `relay-monitor` 服务的 `environment` 下加入 `GROUP_PRICING_USER_ASSIGN_ENABLED=${GROUP_PRICING_USER_ASSIGN_ENABLED:-0}`，在同目录 `.env` 中设为 `GROUP_PRICING_USER_ASSIGN_ENABLED=1` 并重建应用容器。直接运行时将同名变量传给控制台进程。访问令牌还需 `user:write`，开启前用测试用户确认换组后余额保持、登录会话按预期失效。关闭换组仍可新建客户组和设置专属价。
+在控制台的「系统设置 → 功能开关」中可直接开启「允许定价页切换用户分组」（开启时需二次输入控制台登录密码，关闭一键直关，无需重启容器）；也保留环境变量 `GROUP_PRICING_USER_ASSIGN_ENABLED=1` 作为可选部署覆盖。访问令牌还需 `user:write`，开启前用测试用户确认换组后余额保持、登录会话按预期失效。关闭换组仍可新建客户组和设置专属价。
 
 ## 登录信息加密
 

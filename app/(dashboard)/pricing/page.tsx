@@ -66,7 +66,7 @@ export default function PricingPage() {
     [setUrlParams],
   );
 
-  useShellPage({ onRefresh, asOf: meta.asOf, tz: meta.tz });
+  useShellPage({ onRefresh, asOf: meta.asOf, tz: meta.tz, layout: unconfigured ? "scroll" : "viewport" });
 
   if (unconfigured) {
     return (

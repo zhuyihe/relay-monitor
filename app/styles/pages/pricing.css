@@ -34,44 +34,8 @@
   gap: 8px;
 }
 
-/* 桌面端：整页锁死在 100dvh 内，消灭外层页面滚动条 */
+/* 桌面端：由统一外壳 .jy-shell.is-viewport 锁死一屏，内部两栏仅各自滚动 */
 @media (min-width: 961px) {
-  .jy-shell:has(.jy-gp) {
-    height: 100dvh;
-    overflow: hidden;
-  }
-
-  .jy-shell:has(.jy-gp) .jy-main {
-    min-height: 0;
-    height: 100%;
-    overflow: hidden;
-  }
-
-  .jy-shell:has(.jy-gp) .jy-content {
-    min-height: 0;
-    overflow: hidden;
-    padding: 14px 22px 14px;
-    gap: 10px;
-  }
-
-  .jy-shell:has(.jy-gp) .jy-page-head h1 {
-    font-size: 20px;
-    line-height: 28px;
-  }
-
-  .jy-shell:has(.jy-gp) .jy-page {
-    flex: 1;
-    min-height: 0;
-    gap: 10px;
-  }
-
-  .jy-shell:has(.jy-gp) #my-panel-pricing {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
-
   .jy-gp {
     flex: 1;
     min-height: 0;

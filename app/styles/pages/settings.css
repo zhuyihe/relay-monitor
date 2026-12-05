@@ -4,7 +4,16 @@
 /* 字段按任务分隔；名字和开关同一行，开关不拉满。 */
 .jy-settings-field + .jy-settings-field { margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--jy-rule); }
 .jy-settings-switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.jy-settings-switch-label { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.jy-settings-switch-label > label { font-size: 13px; font-weight: 500; line-height: 20px; }
+.jy-settings-lock-tag {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
+  border-radius: 999px; background: var(--jy-warn-tint); color: var(--jy-warn-ink);
+  font-size: 11px; font-weight: 500; white-space: nowrap;
+}
 .jy-settings-switch .ant-switch { flex: none; }
+.jy-settings-pw-modal { display: flex; flex-direction: column; gap: 14px; }
+.jy-settings-pw-body { margin: 0; font-size: 13px; line-height: 20px; color: var(--jy-ink-2); }
 .jy-settings-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .jy-settings-inline .ant-select { width: 180px; }
 .jy-settings-inline .ant-input-number { width: 128px; }

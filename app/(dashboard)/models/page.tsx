@@ -52,7 +52,7 @@ export default function ModelsPageRoute() {
 
   const onRefresh = useCallback(() => load(true, true), [load]);
   // 「数据截至」写这份数读的时刻（服务端 10 分钟内不重读，页面上写的和服务端一致）
-  useShellPage({ onRefresh, asOf: unset ? null : page?.asOf ?? null, autoRefreshMs: 10 * 60_000, tz: page?.tz });
+  useShellPage({ onRefresh, asOf: unset ? null : page?.asOf ?? null, layout: unset ? "scroll" : "viewport", autoRefreshMs: 10 * 60_000, tz: page?.tz });
 
   const open = (name: string) => setParams({ model: name });
   const close = () => setParams({ model: null });

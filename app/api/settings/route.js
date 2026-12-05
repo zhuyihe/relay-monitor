@@ -3,7 +3,9 @@
 // secretsEncrypted：登录信息是否加密保存（没配 RELAY_SECRET_KEY 时为 false，页顶提示一条，§8.1）
 import { CHANNEL_HEALTH_LIMITS } from "../../../lib/channel-health.js";
 import { withAuth, json } from "../../../lib/api.js";
+import { ScryptOverloadedError, verifyPassword } from "../../../lib/auth.js";
 import { businessTimeZone } from "../../../lib/business-time.js";
+import { errorText } from "../../../lib/error-copy.js";
 import { modelsModuleEnabled } from "../../../lib/features.js";
 import { restartPolling, refreshAll } from "../../../server/refresh.js";
 import { ERROR_SPEC, OwnLogStore } from "../../../server/own-log-store.js";
@@ -81,6 +83,27 @@ export const PUT = withAuth(async (request, rt) => {
   if (body && "expectedCost" in body) patch.expectedCost = body.expectedCost === true; // 「算应付成本」开关（应付成本 V1，用语规范 §8.3）：只认真正的 true / false
   if (body && "userOpsEnabled" in body) patch.userOpsEnabled = body.userOpsEnabled !== false; // 「用户运营数据采集」总开关：只有明确关（false）才关
   if (body && "ownErrorLog" in body) patch.ownErrorLog = body.ownErrorLog !== false; // 「读取错误日志」总开关（模型供需）：同上
+  if ("groupPricingUserAssignEnabled" in body) {
+    if (typeof body.groupPricingUserAssignEnabled !== "boolean") {
+      return json({ error: "功能开关参数无效", code: "INVALID_REQUEST" }, 400);
+    }
+    if (body.groupPricingUserAssignEnabled === true && rt.store.settings?.groupPricingUserAssignEnabled !== true) {
+      const auth = rt.store.auth;
+      let verified = false;
+      try {
+        verified = Boolean(auth?.salt && auth?.hash) && await verifyPassword(body.confirmPassword || "", auth.salt, auth.hash);
+      } catch (err) {
+        if (err instanceof ScryptOverloadedError) {
+          return json({ error: errorText({ code: "LOGIN_RATE_LIMITED" }), code: "LOGIN_RATE_LIMITED" }, 429);
+        }
+        verified = false;
+      }
+      if (!verified) {
+        return json({ error: errorText({ code: "WRONG_PASSWORD" }), code: "WRONG_PASSWORD" }, 400);
+      }
+    }
+    patch.groupPricingUserAssignEnabled = body.groupPricingUserAssignEnabled;
+  }
   if (body?.dailyReport && typeof body.dailyReport === "object")
     patch.dailyReport = body.dailyReport; // store 内部做字段校验合并
 

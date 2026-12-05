@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { hashPassword } from "../../../lib/auth.js";
 import { FEATURES } from "../../../lib/features.js";
 
 // 系统设置接口：GET 多给 ownLog（自营站点的收费记录读到哪儿了、落后多少、哪几天没读全；应付成本 V1-a）；PUT 收 expectedCost（只有明确 false 才关）
@@ -108,4 +109,25 @@ test("渠道健康设置校验和探测令牌写入只返回是否已配置", as
   assert.equal(JSON.parse(snapshot).channelHealthHasProbeToken, true);
   assert.doesNotMatch(snapshot, /private-probe-value|channelHealthProbeToken"/);
   assert.equal((await (await put({ channelHealthProbeToken: null })).json()).channelHealthHasProbeToken, false);
+});
+
+test("PUT /api/settings 开启高危用户切组开关要求二次验证控制台密码，关闭一键放行", async () => {
+  const { PUT } = await settingsRoute();
+  const rt = runtime();
+  rt.store.auth = { username: "admin", ...(await hashPassword("secret-pass")) };
+  const put = (body) => PUT(new Request("http://x/api/settings", { method: "PUT", body: JSON.stringify(body) }), rt);
+  assert.equal((await put({ groupPricingUserAssignEnabled: "yes" })).status, 400);
+  const missingPw = await put({ groupPricingUserAssignEnabled: true });
+  assert.equal(missingPw.status, 400);
+  assert.equal((await missingPw.json()).code, "WRONG_PASSWORD");
+  assert.notEqual(rt.store.settings.groupPricingUserAssignEnabled, true);
+  const wrongPw = await put({ groupPricingUserAssignEnabled: true, confirmPassword: "wrong" });
+  assert.equal(wrongPw.status, 400);
+  assert.equal((await wrongPw.json()).code, "WRONG_PASSWORD");
+  const opened = await put({ groupPricingUserAssignEnabled: true, confirmPassword: "secret-pass" });
+  assert.equal(opened.status, 200);
+  assert.equal((await opened.json()).settings.groupPricingUserAssignEnabled, true);
+  const closed = await put({ groupPricingUserAssignEnabled: false });
+  assert.equal(closed.status, 200);
+  assert.equal((await closed.json()).settings.groupPricingUserAssignEnabled, false);
 });

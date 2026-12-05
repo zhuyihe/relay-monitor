@@ -11,7 +11,7 @@ import { formatAsOf, formatAsOfTime } from "../../lib/format";
 import { consoleFailureText, failureText } from "../../lib/error-copy";
 import { workflowActionMeta } from "../../lib/workflow-actions";
 import { BRAND, formatPageTitle, NAV_LABELS } from "../../lib/brand";
-import { NAV_GROUPS, NAV_ITEMS, navItemFor } from "../../lib/nav";
+import { NAV_GROUPS, NAV_ITEMS, navGroupFor, navItemFor } from "../../lib/nav";
 import { buildOverviewActions } from "../../lib/overview-actions";
 import BrandMark from "../components/brand-mark";
 import { Icon } from "../components/icons";
@@ -22,6 +22,7 @@ import { useThemeMode } from "../providers";
 import { useWorkflowActions } from "../components/use-workflow-actions";
 
 const SIDER_KEY = "jy-sider";
+const SIDER_GROUPS_KEY = "jy-sider-groups";
 const COUNT_POLL_MS = 60_000;
 const STALE_MS = 10 * 60_000;
 
@@ -83,6 +84,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [username, setUsername] = useState("");
   const [passwordChangeRequired, setPasswordChangeRequired] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [closedGroups, setClosedGroups] = useState<Record<string, boolean>>({});
   const [navOpen, setNavOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [page, setPageState] = useState<ShellPage>({});
@@ -91,6 +93,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const siderRef = useRef<HTMLElement>(null);
 
   const current = navItemFor(pathname);
+  const currentGroup = navGroupFor(pathname);
   const title = passwordChangeRequired ? NAV_LABELS.settings : current?.label || BRAND.productName;
   const { count: attentionCount, own: ownStation } = useAttentionCount(!passwordChangeRequired);
 
@@ -101,8 +104,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     try {
       setCollapsed(localStorage.getItem(SIDER_KEY) === "collapsed");
+      const raw = localStorage.getItem(SIDER_GROUPS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) setClosedGroups(parsed);
+      }
     } catch {}
   }, []);
+
+  // 切换到某个被折叠分组内的页面时，自动展开该分组，确保当前定位始终可见
+  useEffect(() => {
+    if (!currentGroup?.collapsible || !closedGroups[currentGroup.key]) return;
+    setClosedGroups((prev) => {
+      if (!prev[currentGroup.key]) return prev;
+      const next = { ...prev };
+      delete next[currentGroup.key];
+      try { localStorage.setItem(SIDER_GROUPS_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }, [currentGroup, closedGroups]);
 
   // "数据截至"的新鲜度判断需要时钟走动
   useEffect(() => {
@@ -146,6 +166,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       return !c;
     });
 
+  const toggleGroup = (key: string) =>
+    setClosedGroups((prev) => {
+      const next = { ...prev };
+      if (next[key]) delete next[key];
+      else next[key] = true;
+      try {
+        localStorage.setItem(SIDER_GROUPS_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+
   const setPage = useCallback((p: ShellPage) => setPageState(p), []);
   const clearPage = useCallback(() => setPageState({}), []);
   const shellApi = useMemo(() => ({ setPage, clearPage, refreshing }), [setPage, clearPage, refreshing]);
@@ -175,20 +206,52 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   };
 
   const groups = passwordChangeRequired
-    ? [{ label: "系统", items: NAV_ITEMS.filter((it) => it.key === "settings") }]
+    ? [{ key: "manage", label: "管理", collapsible: false, pinBottom: true, items: NAV_ITEMS.filter((it) => it.key === "settings") }]
     : NAV_GROUPS;
+  const mainGroups = groups.filter((g) => !g.pinBottom);
+  const bottomGroups = groups.filter((g) => g.pinBottom);
   const asOf = page.asOf ?? null;
   const stale = asOf != null && now - asOf > STALE_MS;
   const initial = (username || "管").slice(0, 1).toUpperCase();
   const range = passwordChangeRequired ? null : page.range;
+  const isViewport = !passwordChangeRequired && page.layout === "viewport";
+  const crumbGroupLabel = passwordChangeRequired
+    ? "管理"
+    : currentGroup && !currentGroup.hideLabel
+      ? currentGroup.label
+      : null;
+  const hasPageControls = Boolean(range || page.headingExtra);
+
+  const renderNavLink = (it: (typeof NAV_ITEMS)[number]) => {
+    const active = current?.key === it.key || (passwordChangeRequired && it.key === "settings");
+    const count = it.key === "home" ? attentionCount : 0;
+    return (
+      <Link
+        key={it.key}
+        href={it.path}
+        aria-current={active ? "page" : undefined}
+        aria-label={count > 0 ? `${it.label}，需处理 ${count} 项` : it.label}
+        title={it.label}
+      >
+        <Icon name={it.icon as IconName} />
+        <span className="label">{it.label}</span>
+        {count > 0 && (
+          <>
+            <span className="jy-nav-count" aria-hidden="true">{count}</span>
+            <span className="sr-only">，需处理 {count} 项</span>
+          </>
+        )}
+      </Link>
+    );
+  };
 
   return (
     <ShellContext.Provider value={shellApi}>
-      <div className={`jy-shell${collapsed ? " is-collapsed" : ""}${navOpen ? " is-nav-open" : ""}`}>
+      <div className={`jy-shell${collapsed ? " is-collapsed" : ""}${navOpen ? " is-nav-open" : ""}${isViewport ? " is-viewport" : ""}`}>
         <aside className="jy-sider" id="jy-sider" ref={siderRef} aria-label="主导航">
           <div className="jy-brand-row">
             <Link href="/" className="jy-brand" aria-label={`${BRAND.productName}，回到${NAV_LABELS.home}`}>
-              <BrandMark size={34} />
+              <BrandMark size={30} />
               <div>
                 <strong>{BRAND.name}</strong>
                 <small>运营控制台</small>
@@ -204,40 +267,58 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               <Icon name={collapsed ? "expand" : "collapse"} />
             </button>
           </div>
-          {!passwordChangeRequired && ownStation?.baseUrl && <a className="jy-workspace" href={`${ownStation.baseUrl.replace(/\/+$/, "")}/dashboard`} target="_blank" rel="noopener noreferrer" aria-label={`${ownStation.name}主站，打开主站控制台`} title="打开主站控制台">
-            <span className="jy-workspace-dot" aria-hidden="true" />
-            <span className="jy-workspace-name">{ownStation.name}主站</span>
-            <Icon name="external" />
-          </a>}
+
           <nav className="jy-nav">
-            {groups.map((g) => (
-              <Fragment key={g.label}>
-                <div className="jy-nav-group">{g.label}</div>
-                {g.items.map((it) => {
-                  const active = current?.key === it.key || (passwordChangeRequired && it.key === "settings");
-                  const count = it.key === "home" ? attentionCount : 0;
-                  return (
-                    <Link
-                      key={it.key}
-                      href={it.path}
-                      aria-current={active ? "page" : undefined}
-                      aria-label={count > 0 ? `${it.label}，需处理 ${count} 项` : it.label}
-                      title={it.label}
-                    >
-                      <Icon name={it.icon as IconName} />
-                      <span className="label">{it.label}</span>
-                      {count > 0 && (
-                        <>
-                          <span className="jy-nav-count" aria-hidden="true">{count}</span>
-                          <span className="sr-only">，需处理 {count} 项</span>
-                        </>
-                      )}
-                    </Link>
-                  );
-                })}
+            {mainGroups.map((g) => {
+              const groupClosed = Boolean(g.collapsible && closedGroups[g.key]);
+              return (
+                <div key={g.key} className="jy-nav-sec">
+                  {!g.hideLabel && (
+                    g.collapsible ? (
+                      <button
+                        type="button"
+                        className={`jy-nav-group-btn${groupClosed ? " is-closed" : ""}`}
+                        aria-expanded={!groupClosed}
+                        onClick={() => toggleGroup(g.key)}
+                      >
+                        <span>{g.label}</span>
+                        <Icon name="expand" className="jy-nav-chevron" />
+                      </button>
+                    ) : (
+                      <div className="jy-nav-group">{g.label}</div>
+                    )
+                  )}
+                  <div className={`jy-nav-items${groupClosed ? " is-closed" : ""}`}>
+                    {g.items.map(renderNavLink)}
+                  </div>
+                </div>
+              );
+            })}
+          </nav>
+
+          {/* 侧栏底部常驻管理区与主站直达：固定不随业务菜单滚动 */}
+          <div className="jy-sider-foot">
+            {bottomGroups.map((g) => (
+              <Fragment key={g.key}>
+                {g.items.map(renderNavLink)}
               </Fragment>
             ))}
-          </nav>
+            {!passwordChangeRequired && ownStation?.baseUrl && (
+              <a
+                className="jy-workspace"
+                href={`${ownStation.baseUrl.replace(/\/+$/, "")}/dashboard`}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`${ownStation.name}主站，打开主站控制台`}
+                title={`打开 ${ownStation.name} 主站控制台`}
+              >
+                <span className="jy-workspace-dot" aria-hidden="true" />
+                <span className="jy-workspace-name">{ownStation.name}主站</span>
+                <Icon name="external" />
+              </a>
+            )}
+          </div>
+
           {/* 窄屏顶栏放不下账户菜单，账户与退出登录放在导航抽屉底部 */}
           <div className="jy-sider-account">
             <span className="jy-avatar" aria-hidden="true">{initial}</span>
@@ -251,77 +332,116 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <div className="jy-scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />
 
         <div className="jy-main">
+          {/* 统一单行顶栏：合并面包屑、页面主标题、页面控件与系统工具，释放整站垂直内容区 */}
           <header className="jy-topbar">
-            <button
-              ref={menuBtnRef}
-              type="button"
-              className="jy-icon-btn jy-menu-btn"
-              aria-label={navOpen ? "关闭导航" : "打开导航"}
-              aria-controls="jy-sider"
-              aria-expanded={navOpen}
-              onClick={() => setNavOpen((o) => !o)}
-            >
-              <Icon name="menu" />
-            </button>
-            <div className="jy-breadcrumb"><span>{current?.key === "settings" || current?.key === "notifications" ? "管理" : ["stations", "channelHealth", "usage", "models", "analytics"].includes(current?.key || "") ? "资源与分析" : "工作空间"}</span><span aria-hidden="true">/</span><span>{title}</span></div>
-            <div className="jy-topbar-spacer" />
-            {asOf != null && (
-              <span
-                className={`jy-freshness${stale ? " is-stale" : ""}`}
-                title={stale ? staleText(asOf, now, page.tz || localTz()) : autoRefreshHint(page.autoRefreshMs)}
-              >
-                <i className="dot" aria-hidden="true" />
-                <span className="txt">数据截至</span>
-                <span className="jy-num">{formatAsOfTime(asOf, page.tz || localTz(), now)}</span>
-              </span>
-            )}
-            {!passwordChangeRequired && page.onRefresh && (
+            <div className="jy-topbar-left">
               <button
+                ref={menuBtnRef}
                 type="button"
-                className={`jy-icon-btn${refreshing ? " jy-spinning" : ""}`}
-                onClick={onRefresh}
-                disabled={refreshing}
-                aria-label="刷新当前页面数据"
-                title="刷新当前页面数据"
+                className="jy-icon-btn jy-menu-btn"
+                aria-label={navOpen ? "关闭导航" : "打开导航"}
+                aria-controls="jy-sider"
+                aria-expanded={navOpen}
+                onClick={() => setNavOpen((o) => !o)}
               >
-                <Icon name="refresh" />
+                <Icon name="menu" />
               </button>
-            )}
-            <button
-              type="button"
-              className="jy-icon-btn"
-              onClick={toggle}
-              aria-label={dark ? "切换到浅色模式" : "切换到深色模式"}
-              title={dark ? "切换到浅色模式" : "切换到深色模式"}
-            >
-              <Icon name="theme" />
-            </button>
-            <Dropdown
-              trigger={["click"]}
-              placement="bottomRight"
-              menu={{
-                items: [
-                  { key: "user", label: username ? `当前账号：${username}` : "当前账号", disabled: true },
-                  { type: "divider" },
-                  ...(passwordChangeRequired
-                    ? []
-                    : [{ key: "settings", icon: <Icon name="gear" />, label: NAV_LABELS.settings }]),
-                  { key: "logout", icon: <Icon name="logout" />, label: "退出登录" },
-                ],
-                onClick: ({ key }) => {
-                  if (key === "settings") router.push("/settings");
-                  if (key === "logout") onLogout();
-                },
-              }}
-            >
-              <button type="button" className="jy-avatar" aria-label={username ? `账号菜单，当前账号 ${username}` : "账号菜单"}>
-                {initial}
-              </button>
-            </Dropdown>
+              <div className="jy-breadcrumb">
+                {crumbGroupLabel && (
+                  <>
+                    <span className="jy-crumb-group">{crumbGroupLabel}</span>
+                    <span className="jy-crumb-sep" aria-hidden="true">/</span>
+                  </>
+                )}
+                <h1 className="jy-topbar-title">{title}</h1>
+              </div>
+              {page.subtitle && (
+                <span
+                  className="jy-topbar-sub"
+                  title={typeof page.subtitle === "string" ? page.subtitle : undefined}
+                >
+                  {page.subtitle}
+                </span>
+              )}
+            </div>
+
+            <div className="jy-topbar-right">
+              {hasPageControls && (
+                <div className="jy-topbar-controls">
+                  {range ? <div className="jy-page-range">{range}</div> : null}
+                  {page.headingExtra}
+                </div>
+              )}
+              <div className="jy-topbar-utils">
+                {asOf != null && (
+                  <span
+                    className={`jy-freshness${stale ? " is-stale" : ""}`}
+                    title={stale ? staleText(asOf, now, page.tz || localTz()) : autoRefreshHint(page.autoRefreshMs)}
+                  >
+                    <i className="dot" aria-hidden="true" />
+                    <span className="txt">数据截至</span>
+                    <span className="jy-num">{formatAsOfTime(asOf, page.tz || localTz(), now)}</span>
+                  </span>
+                )}
+                {!passwordChangeRequired && page.onRefresh && (
+                  <button
+                    type="button"
+                    className={`jy-icon-btn${refreshing ? " jy-spinning" : ""}`}
+                    onClick={onRefresh}
+                    disabled={refreshing}
+                    aria-label="刷新当前页面数据"
+                    title="刷新当前页面数据"
+                  >
+                    <Icon name="refresh" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="jy-icon-btn"
+                  onClick={toggle}
+                  aria-label={dark ? "切换到浅色模式" : "切换到深色模式"}
+                  title={dark ? "切换到浅色模式" : "切换到深色模式"}
+                >
+                  <Icon name="theme" />
+                </button>
+                <Dropdown
+                  trigger={["click"]}
+                  placement="bottomRight"
+                  menu={{
+                    items: [
+                      { key: "user", label: username ? `当前账号：${username}` : "当前账号", disabled: true },
+                      { type: "divider" },
+                      ...(passwordChangeRequired
+                        ? []
+                        : [{ key: "settings", icon: <Icon name="gear" />, label: NAV_LABELS.settings }]),
+                      { key: "logout", icon: <Icon name="logout" />, label: "退出登录" },
+                    ],
+                    onClick: ({ key }) => {
+                      if (key === "settings") router.push("/settings");
+                      if (key === "logout") onLogout();
+                    },
+                  }}
+                >
+                  <button type="button" className="jy-avatar" aria-label={username ? `账号菜单，当前账号 ${username}` : "账号菜单"}>
+                    {initial}
+                  </button>
+                </Dropdown>
+              </div>
+            </div>
           </header>
 
           <main className={`jy-content${refreshing ? " is-refreshing" : ""}`} aria-busy={refreshing || undefined}>
-            <div className="jy-page-head"><div className="jy-page-title"><h1>{title}</h1>{page.subtitle ? <p>{page.subtitle}</p> : null}</div>{range || page.headingExtra ? <div className="jy-page-actions">{range ? <div className="jy-page-range">{range}</div> : null}{page.headingExtra}</div> : null}</div>
+            {(hasPageControls || page.subtitle) && (
+              <div className="jy-page-subbar">
+                {page.subtitle ? <p className="jy-page-subbar-text">{page.subtitle}</p> : null}
+                {hasPageControls ? (
+                  <div className="jy-page-actions">
+                    {range ? <div className="jy-page-range">{range}</div> : null}
+                    {page.headingExtra}
+                  </div>
+                ) : null}
+              </div>
+            )}
             {/* 页面用 useSearchParams 保存筛选状态，需要 Suspense 边界 */}
             <Suspense fallback={null}>{children}</Suspense>
           </main>

@@ -107,8 +107,8 @@
 .jy-ch-m-model-row { display: flex; flex-direction: column; gap: 4px; }
 .jy-ch-m-model-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
-@media (min-width: 768px) {
-  .jy-ch-page { height: calc(100dvh - var(--jy-topbar-h) - 134px); min-height: 440px; overflow: hidden; }
+@media (min-width: 961px) {
+  .jy-ch-page { flex: 1; min-height: 0; overflow: hidden; }
 }
 
 /* 48 格心跳竖条 */
