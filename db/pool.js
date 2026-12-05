@@ -332,6 +332,25 @@ export async function ensureSchema(pool) {
     await pool.query(`ALTER TABLE group_pricing_revisions
       MODIFY COLUMN channel_group VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin DEFAULT NULL`);
   }
+  await pool.query(`CREATE TABLE IF NOT EXISTS group_pricing_channel_groups (
+    station_id VARCHAR(64) NOT NULL,
+    own_namespace_key VARCHAR(255) NOT NULL,
+    group_name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+    saved_description TEXT NULL,
+    created_by_console TINYINT NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (station_id, own_namespace_key, group_name),
+    KEY idx_gpcg_station (station_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  const [[savedDescription]] = await pool.query(
+    `SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    ["group_pricing_channel_groups", "saved_description"],
+  );
+  if (savedDescription?.COLUMN_TYPE === "varchar(255)") {
+    await pool.query("ALTER TABLE group_pricing_channel_groups MODIFY COLUMN saved_description TEXT NULL");
+  }
   await pool.query(`CREATE TABLE IF NOT EXISTS group_pricing_user_assignments (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     station_id VARCHAR(64) NOT NULL,

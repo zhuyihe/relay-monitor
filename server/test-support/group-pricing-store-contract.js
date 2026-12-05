@@ -2,6 +2,34 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 export function defineGroupPricingStoreContract(name, createStore) {
+  test(`${name} 渠道组说明隔离站点、账号和大小写，编辑保留创建标志，删站清理`, async () => {
+    const store = await createStore();
+    const stationId = "pricing-channel-meta", namespaceKey = "original", otherStation = `${stationId}-other`;
+    const input = { stationId, namespaceKey, groupName: "Gold", savedDescription: "初始说明", createdByConsole: true, updatedAtMs: 1234 };
+    try {
+      assert.equal(await store.getChannelGroupMeta(stationId, namespaceKey, "Gold"), null);
+      const first = await store.upsertChannelGroupMeta(input);
+      assert.deepEqual(first, { ...input, createdAtMs: 1234 });
+      const otherCase = await store.upsertChannelGroupMeta({ ...input, groupName: "gold", createdByConsole: false, savedDescription: "" });
+      const swapped = await store.upsertChannelGroupMeta({ ...input, namespaceKey: "swapped" });
+      const separate = await store.upsertChannelGroupMeta({ ...input, stationId: otherStation });
+      const changed = await store.upsertChannelGroupMeta({ ...input, savedDescription: "编辑说明", createdByConsole: false, updatedAtMs: 1235 });
+      assert.deepEqual(changed, { ...first, savedDescription: "编辑说明", updatedAtMs: 1235 });
+      assert.deepEqual(await store.getChannelGroupMeta(stationId, namespaceKey, "Gold"), changed);
+      assert.deepEqual(await store.getChannelGroupMeta(stationId, namespaceKey, "gold"), otherCase);
+      const rows = await store.listChannelGroupMeta(stationId, namespaceKey);
+      assert.deepEqual(new Map(rows.map(row => [row.groupName, row])), new Map([["Gold", changed], ["gold", otherCase]]));
+      assert.deepEqual(await store.listChannelGroupMeta(stationId, "swapped"), [swapped]);
+      await store.deleteStation(stationId);
+      assert.deepEqual(await store.listChannelGroupMeta(stationId, namespaceKey), []);
+      assert.deepEqual(await store.listChannelGroupMeta(stationId, "swapped"), []);
+      assert.deepEqual(await store.listChannelGroupMeta(otherStation, namespaceKey), [separate]);
+    } finally {
+      await store.deleteStation(stationId);
+      await store.deleteStation(otherStation);
+    }
+  });
+
   test(`${name} 分组定价记录的来源隔离、分页、读回及彻底删除`, async () => {
     const store = await createStore();
     const input = { stationId: "pricing-contract", namespaceKey: "original", channelGroup: "Gold", actor: "tester", kind: "apply",

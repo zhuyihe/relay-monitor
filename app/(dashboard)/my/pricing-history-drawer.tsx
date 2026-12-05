@@ -46,7 +46,12 @@ export function PricingHistoryDrawer({
   tz: string;
   refreshKey?: number;
   onClose: () => void;
-  onRolledBack: (nextData: GroupPricingData, revision: GroupPricingRevision, retainedUserGroups?: string[]) => void;
+  onRolledBack: (
+    nextData: GroupPricingData,
+    revision: GroupPricingRevision | null,
+    retainedUserGroups?: string[],
+    retainedChannelGroups?: string[],
+  ) => void;
   onRevertAssignment?: (record: UserAssignmentRecord) => void;
   onNeedRefresh: () => void;
 }) {
@@ -168,6 +173,11 @@ export function PricingHistoryDrawer({
               : Array.isArray(pv.retainedUserGroups)
                 ? pv.retainedUserGroups
                 : [],
+            retainedChannelGroups: Array.isArray(res?.retainedChannelGroups)
+              ? res.retainedChannelGroups
+              : Array.isArray(pv.retainedChannelGroups)
+                ? pv.retainedChannelGroups
+                : [],
           }
           : null,
       );
@@ -198,11 +208,12 @@ export function PricingHistoryDrawer({
       });
       setPreviewTarget(null);
       setPreviewData(null);
-      if (res?.data && res?.revision) {
+      if (res?.data) {
         onRolledBack(
           res.data,
-          res.revision,
+          res.revision ?? null,
           Array.isArray(res.retainedUserGroups) ? res.retainedUserGroups : undefined,
+          Array.isArray(res.retainedChannelGroups) ? res.retainedChannelGroups : undefined,
         );
       } else {
         onNeedRefresh();
@@ -326,7 +337,13 @@ export function PricingHistoryDrawer({
                                   : "跨分组改价")}
                           </strong>
                           <span className="jy-caption">
-                            {rev.kind === "rollback" ? C.historyKindRollback : C.historyKindApply} · {rev.actor} · {formatZonedTime(rev.createdAtMs, tz)}
+                            {rev.kind === "rollback"
+                              ? C.historyKindRollback
+                              : rev.kind === "create_channel_group"
+                                ? C.historyKindCreateChannel
+                                : rev.kind === "channel_visibility"
+                                  ? C.historyKindChannelVisibility
+                                  : C.historyKindApply} · {rev.actor} · {formatZonedTime(rev.createdAtMs, tz)}
                           </span>
                         </div>
                         <StatusText level={STATUS_LEVEL[rev.status] || "muted"}>
@@ -360,38 +377,67 @@ export function PricingHistoryDrawer({
                           <thead>
                             <tr>
                               <th>对象</th>
-                              <th className="r">改价前</th>
-                              <th className="r">改价后</th>
-                              <th className="r">写入倍率</th>
+                              <th className="r">修改前</th>
+                              <th className="r">修改后</th>
+                              <th className="r">写入主站</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {rev.changes.map((ch, idx) => (
-                              <tr key={`${rev.id}:${idx}`}>
-                                <td>
-                                  {ch.target === "user_group_register"
-                                    ? C.historyRegisterItemLabel(ch.userGroup || "")
-                                    : ch.target === "public"
-                                      ? "公开价"
-                                      : rev.channelGroup == null
-                                        ? `${ch.channelGroup} · ${ch.userGroup}`
-                                        : ch.userGroup}
-                                </td>
-                                <td className="r">
-                                  {ch.target === "user_group_register" ? EMPTY : formatPriceCny(ch.beforePriceCny)}
-                                </td>
-                                <td className="r">
-                                  {ch.target === "user_group_register"
-                                    ? EMPTY
-                                    : ch.action === "remove"
-                                      ? `恢复公开（${formatPriceCny(ch.effectiveAfterPriceCny)}）`
-                                      : formatPriceCny(ch.afterPriceCny)}
-                                </td>
-                                <td className="r">
-                                  {ch.action === "remove" ? "移除专属项" : formatRatioText(ch.afterRatio)}
-                                </td>
-                              </tr>
-                            ))}
+                            {rev.changes.map((ch, idx) => {
+                              const visibilityActionText =
+                                ch.beforeDefaultUsable && ch.afterDefaultUsable
+                                  ? C.historyVisibilityEditOnly
+                                  : ch.afterDefaultUsable
+                                    ? C.historyVisibilityAdd
+                                    : C.historyVisibilityRemove;
+                              const actionText = ch.target === "channel_group_visibility"
+                                ? visibilityActionText
+                                : ch.action === "remove"
+                                  ? "移除专属项"
+                                  : formatRatioText(ch.afterRatio);
+                              return (
+                                <tr key={`${rev.id}:${idx}`}>
+                                  <td>
+                                    {ch.target === "user_group_register"
+                                      ? C.historyRegisterItemLabel(ch.userGroup || "")
+                                      : ch.target === "channel_group_create"
+                                        ? C.historyCreateChannelItemLabel
+                                        : ch.target === "channel_group_visibility"
+                                          ? C.historyVisibilityItemLabel
+                                          : ch.target === "public"
+                                            ? "公开价"
+                                            : rev.channelGroup == null
+                                              ? `${ch.channelGroup} · ${ch.userGroup}`
+                                              : ch.userGroup}
+                                  </td>
+                                  <td className="r">
+                                    {ch.target === "user_group_register" || ch.target === "channel_group_create"
+                                      ? EMPTY
+                                      : ch.target === "channel_group_visibility"
+                                        ? (ch.beforeDefaultUsable ? C.channelVisibilityOnText(ch.beforeDescription) : C.channelVisibilityOffText)
+                                        : formatPriceCny(ch.beforePriceCny)}
+                                  </td>
+                                  <td className="r">
+                                    {ch.target === "user_group_register"
+                                      ? EMPTY
+                                      : ch.target === "channel_group_visibility"
+                                        ? (ch.afterDefaultUsable ? C.channelVisibilityOnText(ch.afterDescription) : C.channelVisibilityOffText)
+                                        : ch.action === "remove"
+                                          ? `恢复公开（${formatPriceCny(ch.effectiveAfterPriceCny)}）`
+                                          : formatPriceCny(ch.afterPriceCny)}
+                                  </td>
+                                  <td className="r">
+                                    {ch.applied === false ? (
+                                      <StatusText level="crit">{actionText}（未写入）</StatusText>
+                                    ) : ch.applied === null ? (
+                                      <StatusText level="warn">{actionText}（待确认）</StatusText>
+                                    ) : (
+                                      actionText
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       )}
@@ -537,6 +583,15 @@ export function PricingHistoryDrawer({
             />
           )}
 
+          {previewData && previewData.retainedChannelGroups && previewData.retainedChannelGroups.length > 0 && (
+            <Alert
+              type="info"
+              showIcon
+              title={C.rollbackRetainedTitle}
+              description={C.rollbackRetainedChannelDesc(previewData.retainedChannelGroups)}
+            />
+          )}
+
           {previewData && previewData.conflicts.length > 0 && (
             <>
               <Alert type="warning" showIcon title={C.rollbackConflictTitle} description={C.rollbackConflictDesc} />
@@ -545,22 +600,44 @@ export function PricingHistoryDrawer({
                   <thead>
                     <tr>
                       <th>冲突对象</th>
-                      <th className="r">当时改完的倍率</th>
-                      <th className="r">主站当前倍率</th>
+                      <th className="r">当时改完的值</th>
+                      <th className="r">主站当前值</th>
                     </tr>
                   </thead>
                   <tbody>
                     {previewData.conflicts.map((cf, i) => (
                       <tr key={i}>
                         <td>
-                          {cf.target === "public"
-                            ? (previewData.channelGroup ? "公开价" : `${cf.channelGroup} · 公开价`)
-                            : previewData.channelGroup == null
-                              ? `${cf.channelGroup} · ${cf.userGroup}`
-                              : cf.userGroup}
+                          {cf.target === "channel_group_visibility"
+                            ? (previewData.channelGroup ? C.historyVisibilityItemLabel : `${cf.channelGroup} · ${C.historyVisibilityItemLabel}`)
+                            : cf.target === "public"
+                              ? (previewData.channelGroup ? "公开价" : `${cf.channelGroup} · 公开价`)
+                              : previewData.channelGroup == null
+                                ? `${cf.channelGroup} · ${cf.userGroup}`
+                                : cf.userGroup}
                         </td>
-                        <td className="r">{cf.expectedRatio == null ? "无专属价" : formatRatioText(cf.expectedRatio)}</td>
-                        <td className="r">{cf.currentRatio == null ? "无专属价" : formatRatioText(cf.currentRatio)}</td>
+                        <td className="r">
+                          {cf.target === "channel_group_visibility"
+                            ? (cf.expectedDefaultUsable
+                              ? C.channelVisibilityOnText(cf.expectedDescription)
+                              : cf.expectedDescription
+                                ? `${C.channelVisibilityOffText}（${cf.expectedDescription}）`
+                                : C.channelVisibilityOffText)
+                            : cf.expectedRatio == null
+                              ? "无专属价"
+                              : formatRatioText(cf.expectedRatio)}
+                        </td>
+                        <td className="r">
+                          {cf.target === "channel_group_visibility"
+                            ? (cf.currentDefaultUsable
+                              ? C.channelVisibilityOnText(cf.currentDescription)
+                              : cf.currentDescription
+                                ? `${C.channelVisibilityOffText}（${cf.currentDescription}）`
+                                : C.channelVisibilityOffText)
+                            : cf.currentRatio == null
+                              ? "无专属价"
+                              : formatRatioText(cf.currentRatio)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -577,27 +654,43 @@ export function PricingHistoryDrawer({
                     <th>恢复对象</th>
                     <th className="r">主站当前</th>
                     <th className="r">恢复为</th>
-                    <th className="r">写入主站倍率</th>
+                    <th className="r">写入主站</th>
                   </tr>
                 </thead>
                 <tbody>
                   {previewData.changes.map((ch, idx) => (
                     <tr key={idx}>
                       <td>
-                        {ch.target === "public"
-                          ? (previewData.channelGroup ? "公开价" : `${ch.channelGroup} · 公开价`)
-                          : previewData.channelGroup == null
-                            ? `${ch.channelGroup} · ${ch.userGroup}`
-                            : ch.userGroup}
-                      </td>
-                      <td className="r">{formatPriceCny(ch.beforePriceCny)}</td>
-                      <td className="r">
-                        {ch.action === "remove"
-                          ? `恢复公开（${formatPriceCny(ch.effectiveAfterPriceCny)}）`
-                          : formatPriceCny(ch.afterPriceCny)}
+                        {ch.target === "channel_group_visibility"
+                          ? (previewData.channelGroup ? C.historyVisibilityItemLabel : `${ch.channelGroup} · ${C.historyVisibilityItemLabel}`)
+                          : ch.target === "public"
+                            ? (previewData.channelGroup ? "公开价" : `${ch.channelGroup} · 公开价`)
+                            : previewData.channelGroup == null
+                              ? `${ch.channelGroup} · ${ch.userGroup}`
+                              : ch.userGroup}
                       </td>
                       <td className="r">
-                        {ch.action === "remove" ? "移除专属项" : formatRatioText(ch.afterRatio)}
+                        {ch.target === "channel_group_visibility"
+                          ? (ch.beforeDefaultUsable ? C.channelVisibilityOnText(ch.beforeDescription) : C.channelVisibilityOffText)
+                          : formatPriceCny(ch.beforePriceCny)}
+                      </td>
+                      <td className="r">
+                        {ch.target === "channel_group_visibility"
+                          ? (ch.afterDefaultUsable ? C.channelVisibilityOnText(ch.afterDescription) : C.channelVisibilityOffText)
+                          : ch.action === "remove"
+                            ? `恢复公开（${formatPriceCny(ch.effectiveAfterPriceCny)}）`
+                            : formatPriceCny(ch.afterPriceCny)}
+                      </td>
+                      <td className="r">
+                        {ch.target === "channel_group_visibility"
+                          ? (ch.beforeDefaultUsable && ch.afterDefaultUsable
+                            ? C.historyVisibilityEditOnly
+                            : ch.afterDefaultUsable
+                              ? C.historyVisibilityAdd
+                              : C.historyVisibilityRemove)
+                          : ch.action === "remove"
+                            ? "移除专属项"
+                            : formatRatioText(ch.afterRatio)}
                       </td>
                     </tr>
                   ))}

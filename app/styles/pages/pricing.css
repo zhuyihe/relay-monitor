@@ -314,6 +314,64 @@
   min-width: 0;
 }
 
+.jy-gp-head-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.jy-gp-head-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.jy-gp-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.jy-gp-pill--good {
+  background: var(--jy-good-tint, var(--jy-cobalt-tint));
+  color: var(--jy-good-ink, var(--jy-cobalt));
+}
+
+.jy-gp-pill--muted {
+  background: var(--jy-sunken);
+  color: var(--jy-ink-3);
+}
+
+.jy-gp-rail-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: var(--jy-r1);
+  background: var(--jy-sunken);
+  color: var(--jy-ink-3);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.jy-gp-meta-toggle-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--jy-rule);
+  border-radius: var(--jy-r1);
+  background: var(--jy-plane);
+}
+
 .jy-gp-head-desc {
   margin: 0;
   font-size: 12px;

@@ -1,11 +1,13 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { ACCESS_TOKEN_LEGACY_RETIRED, ACCESS_TOKEN_SCOPE_DENIED, validAccessTokenScope } from "../lib/access-token-scopes.js";
 import { businessTimeZone } from "../lib/business-time.js";
-import { planGroupPricingApply, planGroupPricingCustomerApply, planGroupPricingRollback, pricingBaseHash, pricingGroupNameIsValid as nameIsValid, pricingInputError, reconcileActualState } from "../lib/group-pricing.js";
+import { planChannelGroupCreate, planChannelGroupVisibility, planGroupPricingApply, planGroupPricingCustomerApply, planGroupPricingRollback,
+  pricingBaseHash, pricingGroupNameIsValid as nameIsValid, pricingInputError, reconcileActualState, roundRatio } from "../lib/group-pricing.js";
 import { accountIdentityNamespaceKey, invalidateOwnOptionShare, queryAccountIdentity, queryOwnUserAssignmentVersion, readOwnGroupRatiosStrict,
   readOwnUserForAssignment, updateOwnOption, updateOwnUserGroup } from "../lib/providers.js";
 import { groupPricingStoreOf } from "./group-pricing-store.js";
-import { ownChannelList, sharedOwnChannelList, sharedOwnUsers } from "./own-helpers.js";
+import { ownChannelList, refreshVerifiedOwnUsers, sharedOwnChannelList, sharedOwnUsers } from "./own-helpers.js";
 import { ownStationOf } from "./user-ops.js";
 import { UserOpsStore } from "./user-ops-store.js";
 
@@ -19,7 +21,20 @@ const validHash = (hash) => typeof hash === "string" && /^[a-f0-9]{64}$/.test(ha
 const validId = (id) => (typeof id === "number" || typeof id === "string" && /^\d+$/.test(id)) && Number.isSafeInteger(Number(id)) && Number(id) > 0;
 const validNote = (note) => note == null || typeof note === "string" && [...note].length <= 128;
 const ratioIn = (record, key) => Object.hasOwn(record, key) ? record[key] : null;
-const tablesOf = ({ groupRatio, groupGroupRatio }) => ({ groupRatio, groupGroupRatio });
+const optionFields = { GroupRatio: "groupRatio", GroupGroupRatio: "groupGroupRatio", UserUsableGroups: "userUsableGroupsRaw" };
+const ratioAliases = { GroupRatio: "group_ratio_setting.group_ratio", GroupGroupRatio: "group_ratio_setting.group_group_ratio" };
+function assertWritablePricingOptions({ customizedAliasKeys }, steps) {
+  if (steps.some(key => customizedAliasKeys.includes(ratioAliases[key]))) {
+    throw pricingError("GROUP_RATIO_MALFORMED", "主站有两份分组倍率设置，请先在主站整理后再修改");
+  }
+}
+const tablesOf = ({ groupRatio, groupGroupRatio, userUsableGroupsRaw }, withVisibility) => ({ groupRatio, groupGroupRatio,
+  ...(withVisibility ? { userUsableGroupsRaw } : {}) });
+const managesVisibility = revision => revision.changes.some(change => change.target === "channel_group_visibility");
+const specialGroupReferences = groups => Object.values(groups).flatMap(rules =>
+  (Array.isArray(rules) ? rules : Object.keys(rules)).map(name => name.replace(/^[+-]:/, "")));
+const pricingStateHash = (own, authVersion, options, channelMeta) => pricingBaseHash({ ...own, authVersion, ...options,
+  channelMeta: Object.fromEntries([...channelMeta].map(([name, row]) => [name, [row.savedDescription, row.createdByConsole]])) });
 const USER_ASSIGN_VERSIONS = ["1.0.0-rc.51"];
 const USER_PREVIEW_TTL_MS = 10 * 60000;
 
@@ -92,10 +107,26 @@ async function readOptions(station, { requireUsableGroups = false, forAssignment
   return settings;
 }
 
+async function saveRevisionChannelMeta(store, revision, actual, changes, updatedAtMs) {
+  const { savedDescription } = revision.target;
+  const creating = revision.kind === "create_channel_group";
+  if (savedDescription === undefined) return null;
+  const confirmed = creating ? actual && Object.hasOwn(actual.groupRatio, revision.channelGroup)
+    : changes.some(change => change.target === "channel_group_visibility" && change.applied === true);
+  if (!confirmed) return null;
+  return store.upsertChannelGroupMeta({ stationId: revision.stationId, namespaceKey: revision.namespaceKey,
+    groupName: revision.channelGroup, savedDescription, createdByConsole: creating, updatedAtMs });
+}
+
 async function reconcilePending(store, pending, options) {
-  const actual = tablesOf(options);
+  const withVisibility = managesVisibility(pending);
+  if (withVisibility && options.userUsableGroupsRaw == null) return false;
+  const actual = tablesOf(options, Object.hasOwn(pending.target, "userUsableGroupsRaw"));
   const observed = reconcileActualState({ ...pending, actual });
-  await store.updateRevision(pending.id, { ...observed, after: actual, errorMessage: WRITE_RESULTS[observed.status] ?? null, updatedAtMs: Date.now() });
+  const updatedAtMs = Date.now();
+  await saveRevisionChannelMeta(store, pending, actual, observed.changes, updatedAtMs);
+  await store.updateRevision(pending.id, { ...observed, after: actual, errorMessage: WRITE_RESULTS[observed.status] ?? null, updatedAtMs });
+  return true;
 }
 
 async function readCurrent(rt, station, own, writing, { requireUsableGroups = false } = {}) {
@@ -109,8 +140,12 @@ async function readCurrent(rt, station, own, writing, { requireUsableGroups = fa
     }
     throw error;
   });
-  if (pending) await reconcilePending(store, pending, options);
-  return { options, asOf: Date.now(), baseHash: pricingBaseHash({ ...own, authVersion: station.authVersion || 1, ...options }) };
+  const pendingRevision = pending && !await reconcilePending(store, pending, options) ? publicRevision(pending) : null;
+  if (writing && pendingRevision) throw pricingError("PRICING_UNRESOLVED_PENDING", "上次修改的结果还不能确认", { pendingRevision });
+  const metadata = await store.listChannelGroupMeta(own.id, own.namespaceKey);
+  const channelMeta = new Map(metadata.map(row => [row.groupName, row]));
+  const authVersion = station.authVersion || 1;
+  return { options, asOf: Date.now(), authVersion, channelMeta, baseHash: pricingStateHash(own, authVersion, options, channelMeta), pendingRevision };
 }
 
 const localDirectory = (rt, stationId) => rt._userOpsDirectory?.stationId === stationId
@@ -118,16 +153,17 @@ const localDirectory = (rt, stationId) => rt._userOpsDirectory?.stationId === st
   : (rt._userOpsStore || (typeof rt.pool?.query === "function" ? (rt._userOpsStore = new UserOpsStore(rt.pool)) : null))?.getDirectory(stationId);
 
 async function readPageInputs(rt, station, own, { refreshChannels = false } = {}) {
-  const [users, channels, sources] = await Promise.all([
+  const [users, allChannels, sources] = await Promise.all([
     localDirectory(rt, own.id),
     ownChannelList(rt, station, { refresh: refreshChannels }).catch(() => { throw unavailable(); }),
     rt.reconciliation?.cachedGroupPricingSources?.(own, own.namespaceKey),
   ]);
-  return { users: users?.users ?? [], channels: channels.filter(channel => channel.status === 1), sources: sources ?? new Map() };
+  return { users: users?.users ?? [], allChannels, channels: allChannels.filter(channel => channel.status === 1),
+    sources: sources ?? new Map() };
 }
 
-function pricingPage(own, { options, asOf, baseHash }, { channels, users, sources }) {
-  const { groupRatio, groupGroupRatio, userUsableGroups = {}, aliasKeysPresent } = options;
+function pricingPage(own, { options, asOf, baseHash, channelMeta, pendingRevision = null }, { allChannels, users, sources }) {
+  const { groupRatio, groupGroupRatio, userUsableGroups, specialUsableGroups, autoGroups, aliasKeysPresent } = options;
   const emptyCounts = { activeUsers: 0, totalUsers: 0, sampleUsers: [] };
   const counts = new Map(Object.keys(groupGroupRatio).map(name => [name, { ...emptyCounts, sampleUsers: [] }]));
   for (const user of users) {
@@ -138,11 +174,20 @@ function pricingPage(own, { options, asOf, baseHash }, { channels, users, source
     if (user.status === 1) row.activeUsers++;
     if (row.sampleUsers.length < 5) row.sampleUsers.push(user.username);
   }
-  const groups = new Map(Object.keys(groupRatio).map(name => [name, { sources: [], overrides: [] }]));
-  for (const channel of channels) {
+  const groups = new Map();
+  const channelGroup = name => {
+    if (!groups.has(name)) groups.set(name, { sources: [], overrides: [], disabledChannelCount: 0 });
+    return groups.get(name);
+  };
+  for (const name of Object.keys(groupRatio)) channelGroup(name);
+  for (const channel of allChannels) {
     for (const name of channel.groups) {
-      if (!groups.has(name)) groups.set(name, { sources: [], overrides: [] });
-      groups.get(name).sources.push({ channelId: channel.id, channelName: channel.name, ...(sources.get(channel.id) ?? {
+      const group = channelGroup(name);
+      if (channel.status !== 1) {
+        group.disabledChannelCount++;
+        continue;
+      }
+      group.sources.push({ channelId: channel.id, channelName: channel.name, ...(sources.get(channel.id) ?? {
         upstreamStationId: null, upstreamName: null, kind: "unknown", costCny: null, upstreamRatio: null,
         buyRate: null, observedAtMs: null, reason: "这个渠道未关联上游",
       }) });
@@ -150,14 +195,16 @@ function pricingPage(own, { options, asOf, baseHash }, { channels, users, source
   }
   for (const [userGroup, overrides] of Object.entries(groupGroupRatio)) {
     for (const [name, ratio] of Object.entries(overrides)) {
-      if (!groups.has(name)) groups.set(name, { sources: [], overrides: [] });
-      groups.get(name).overrides.push({ userGroup, ratio, ...counts.get(userGroup) });
+      channelGroup(name).overrides.push({ userGroup, ratio, ...counts.get(userGroup) });
     }
   }
   const hasUsableList = Object.keys(userUsableGroups).length > 0;
+  const specialRuleCounts = new Map();
+  for (const name of specialGroupReferences(specialUsableGroups)) specialRuleCounts.set(name, (specialRuleCounts.get(name) ?? 0) + 1);
   // 过滤纯客户用户组占位（无启用渠道、无客户专属价指向它，且本身是客户用户组或不在用户可用分组里），避免把几十个客户名混进渠道分组栏。
   const isCustomerPlaceholder = (name, group) =>
-    group.sources.length === 0 && group.overrides.length === 0 && name !== "default" &&
+    group.sources.length === 0 && group.disabledChannelCount === 0 && group.overrides.length === 0 && name !== "default" &&
+    !channelMeta.has(name) &&
     (counts.has(name) || (hasUsableList && !Object.hasOwn(userUsableGroups, name)));
   const channelGroups = [...groups].filter(([name, group]) => !isCustomerPlaceholder(name, group)).sort(([a], [b]) => a.localeCompare(b)).map(([name, group]) => {
     const inGroupRatio = Object.hasOwn(groupRatio, name), publicRatio = ratioIn(groupRatio, name) ?? 1;
@@ -172,10 +219,16 @@ function pricingPage(own, { options, asOf, baseHash }, { channels, users, source
       return { ...override, priceCny, diffFromPublicCny: priceCny - publicPriceCny, belowCost: cost.maxCny != null && priceCny + 1e-9 < cost.maxCny };
     });
     const belowCostCount = overrides.filter(override => override.belowCost).length + Number(cost.maxCny != null && publicPriceCny + 1e-9 < cost.maxCny);
-    const description = userUsableGroups[name] || null;
-    return { name, description, inGroupRatio, publicRatio, publicPriceCny, overrideCount: overrides.length, belowCostCount, channelCount: totalChannels, cost, overrides };
+    const metadata = channelMeta.get(name);
+    const defaultUsable = Object.hasOwn(userUsableGroups, name);
+    const upstreamDescription = defaultUsable ? userUsableGroups[name] || null : null;
+    const savedDescription = metadata?.savedDescription || null;
+    return { name, description: defaultUsable ? upstreamDescription : savedDescription, defaultUsable, upstreamDescription, savedDescription,
+      disabledChannelCount: group.disabledChannelCount, managedByConsole: metadata?.createdByConsole === true,
+      inAutoGroups: autoGroups.includes(name), specialUsableRuleCount: specialRuleCounts.get(name) ?? 0,
+      inGroupRatio, publicRatio, publicPriceCny, overrideCount: overrides.length, belowCostCount, channelCount: totalChannels, cost, overrides };
   });
-  return { own, asOf, tz: businessTimeZone(), baseHash, aliasKeysPresent, pendingRevision: null,
+  return { own, asOf, tz: businessTimeZone(), baseHash, aliasKeysPresent, pendingRevision,
     assignableUserGroups: Object.keys(groupRatio).filter(name => name !== "auto").sort((a, b) => a.localeCompare(b)),
     summary: { channelGroupCount: channelGroups.length, overrideUserGroupCount: Object.keys(groupGroupRatio).length,
       overrideEntryCount: channelGroups.reduce((sum, group) => sum + group.overrideCount, 0),
@@ -229,49 +282,78 @@ export function listGroupPricingRevisions(rt, input) {
   });
 }
 
-async function publish(rt, station, own, { options }, inputs, plan, { channelGroup, actor, floorCny = null, sourceRevisionId = null, note = "" }) {
+async function publish(rt, station, own, { options, channelMeta, authVersion }, inputs, plan, { channelGroup, actor, floorCny = null, sourceRevisionId = null,
+  kind = sourceRevisionId == null ? "apply" : "rollback", note = "", savedDescription }) {
   if (ownStationOf(rt)?.id !== own.id) throw stalePricing();
   if (own.sellRate < 0.000001 || own.sellRate > 999999.999999) throw pricingInputError("自营站点售价超出可记录的范围");
-  const store = groupPricingStoreOf(rt), before = tablesOf(options);
+  if (savedDescription !== undefined && Buffer.byteLength(savedDescription, "utf8") > 60000) {
+    throw pricingInputError("分组说明过长，请填写较短的说明后再试");
+  }
+  const creatingChannelGroup = kind === "create_channel_group";
+  if (!creatingChannelGroup) assertWritablePricingOptions(options, plan.steps);
+  const withVisibility = managesVisibility(plan);
+  const store = groupPricingStoreOf(rt), before = tablesOf(options, Object.hasOwn(plan.target, "userUsableGroupsRaw"));
+  const target = savedDescription === undefined ? plan.target : { ...plan.target, savedDescription };
+  if (savedDescription !== undefined) before.savedDescription = channelMeta.get(channelGroup)?.savedDescription ?? null;
   const summary = [...(note ? `${plan.summary}。${note}` : plan.summary)].slice(0, 255).join("");
-  const revision = await store.createRevision({ stationId: own.id, namespaceKey: own.namespaceKey, channelGroup, actor,
-    kind: sourceRevisionId == null ? "apply" : "rollback", sourceRevisionId, sellRate: own.sellRate,
-    sellRateConfigured: own.sellRateConfigured, floorCny, summary, before, target: plan.target, changes: plan.changes, createdAtMs: Date.now() });
-  let writeError = null, acknowledged = 0, intermediateMismatch = false, intermediateReadback = null;
+  const revision = await store.createRevision({ stationId: own.id, namespaceKey: own.namespaceKey, channelGroup, actor, kind,
+    sourceRevisionId, sellRate: own.sellRate, sellRateConfigured: own.sellRateConfigured, floorCny, summary,
+    before, target, changes: plan.changes, createdAtMs: Date.now() });
+  const registeringUser = plan.changes.some(change => change.target === "user_group_register");
+  let writeError = null, acknowledged = 0, intermediateMismatch = false, intermediate = null;
   try {
     for (const key of plan.steps) {
-      await updateOwnOption(station, key, plan.target[key === "GroupRatio" ? "groupRatio" : "groupGroupRatio"]);
+      await updateOwnOption(station, key, target[optionFields[key]]);
       acknowledged++;
-      if (key === "GroupGroupRatio" && plan.changes.some(change => change.target === "user_group_register")) {
-        const intermediate = await readOptions(station);
-        const expected = { groupRatio: before.groupRatio, groupGroupRatio: plan.target.groupGroupRatio };
-        if (pricingBaseHash(intermediate) !== pricingBaseHash(expected)) {
-          intermediateMismatch = true;
-          intermediateReadback = intermediate;
-          break;
-        }
+      if (key === "GroupGroupRatio" && registeringUser) {
+        intermediate = await readOptions(station);
+        const expected = { ...options, groupGroupRatio: target.groupGroupRatio };
+        intermediateMismatch = pricingBaseHash(intermediate) !== pricingBaseHash(expected);
       }
+      if (key === "GroupRatio" && creatingChannelGroup && withVisibility) {
+        intermediate = await readOptions(station, { requireUsableGroups: true }).catch(error => {
+          if (error.code === "GROUP_RATIO_MALFORMED") intermediateMismatch = true;
+          throw error;
+        });
+        intermediateMismatch = !isDeepStrictEqual(intermediate.groupRatio, target.groupRatio) ||
+          !isDeepStrictEqual(intermediate.userUsableGroupsRaw, before.userUsableGroupsRaw) ||
+          !isDeepStrictEqual(intermediate.groupGroupRatio, before.groupGroupRatio) ||
+          !isDeepStrictEqual(intermediate.specialUsableGroups, options.specialUsableGroups) ||
+          !isDeepStrictEqual(intermediate.autoGroups, options.autoGroups);
+      }
+      if (intermediateMismatch) break;
     }
   } catch (error) { writeError = error; }
   invalidateOwnOptionShare(station);
   if (rt._userGroups) delete rt._userGroups.ratios;
-  const readback = await readOptions(station).catch(() => intermediateReadback);
+  const readback = await readOptions(station).catch(() => intermediateMismatch ? intermediate : null);
   const writeDenied = writeError?.code === ACCESS_TOKEN_SCOPE_DENIED || writeError?.code === "OWN_OPTION_WRITE_DENIED";
   const tokenInvalid = writeError?.code === ACCESS_TOKEN_LEGACY_RETIRED || writeError?.code === "OWN_OPTION_TOKEN_INVALID";
   const rejected = acknowledged === 0 && (writeDenied || tokenInvalid);
-  const actual = readback && tablesOf(readback);
-  const observed = actual ? reconcileActualState({ ...revision, actual }) : { status: rejected ? "failed" : "unverified", changes: revision.changes };
-  if (intermediateMismatch && actual) observed.status = "partial";
+  const actual = readback && tablesOf(readback, Object.hasOwn(target, "userUsableGroupsRaw"));
+  const observed = actual ? reconcileActualState({ ...revision, actual })
+    : { status: rejected ? "failed" : "unverified", changes: revision.changes };
+  if (withVisibility && actual && actual.userUsableGroupsRaw == null) observed.status = rejected ? "failed" : "unverified";
+  if (intermediateMismatch && actual) {
+    observed.status = "partial";
+    if (creatingChannelGroup) observed.changes[1] = { ...observed.changes[1], applied: false };
+  }
   const errorMessage = observed.status === "applied" ? null : tokenInvalid ? "主站的访问令牌无效或已过期" :
-    writeDenied ? "没有权限修改主站价格" : WRITE_RESULTS[observed.status];
-  const saved = publicRevision(await store.updateRevision(revision.id, { ...observed, after: actual, errorMessage, updatedAtMs: Date.now() }));
+    writeDenied ? "没有权限修改主站价格" : observed.status === "partial" && (creatingChannelGroup || withVisibility)
+      ? "主站只改了部分分组设置" : WRITE_RESULTS[observed.status];
+  const updatedAtMs = Date.now();
+  const metadata = await saveRevisionChannelMeta(store, revision, readback ?? intermediate, observed.changes, updatedAtMs);
+  if (metadata) channelMeta.set(channelGroup, metadata);
+  const saved = publicRevision(await store.updateRevision(revision.id, { ...observed, after: actual, errorMessage, updatedAtMs }));
   if (observed.status === "applied") {
-    const baseHash = pricingBaseHash({ ...own, authVersion: station.authVersion || 1, ...readback });
-    return { ok: true, status: "applied", revision: saved, data: pricingPage(own, { options: readback, asOf: Date.now(), baseHash }, inputs) };
+    const baseHash = pricingStateHash(own, authVersion, readback, channelMeta);
+    return { ok: true, status: "applied", revision: saved,
+      data: pricingPage(own, { options: readback, asOf: Date.now(), baseHash, channelMeta }, inputs) };
   }
   if (rejected && writeDenied && ["unchanged", "failed"].includes(observed.status)) {
     throw pricingError("OWN_OPTION_WRITE_DENIED", errorMessage, {
       reason: writeError.reason ?? "scope", scope: writeError.code === ACCESS_TOKEN_SCOPE_DENIED ? writeError.scope || "option:write" : null,
+      ...(creatingChannelGroup || withVisibility ? { revision: saved } : {}),
     });
   }
   const code = observed.status === "partial" ? "OWN_OPTION_PARTIAL_WRITE" : observed.status === "unverified" ? "OWN_OPTION_UNVERIFIED" : "OWN_OPTION_WRITE_FAILED";
@@ -304,7 +386,7 @@ export function applyGroupPricing(rt, input, { actor }) {
     }
     const plan = planGroupPricingApply({ ...current.options, channelGroup, sellRate: own.sellRate, floorCny, publicChange, overrideChanges });
     const inputs = await readPageInputs(rt, station, own);
-    const existingGroup = Object.hasOwn(tables.groupRatio, channelGroup) || inputs.channels.some(channel => channel.groups.includes(channelGroup)) ||
+    const existingGroup = Object.hasOwn(tables.groupRatio, channelGroup) || inputs.allChannels.some(channel => channel.groups.includes(channelGroup)) ||
       Object.values(tables.groupGroupRatio).some(overrides => Object.hasOwn(overrides, channelGroup));
     if (!existingGroup) throw pricingInputError("找不到要修改的渠道分组");
     const userGroups = new Set(inputs.users.map(user => user.group));
@@ -318,6 +400,75 @@ export function applyGroupPricing(rt, input, { actor }) {
 }
 
 const assignableGroupName = (group) => typeof group === "string" && group.trim() !== "" && [...group].length <= 64 && group !== "auto";
+
+function channelGroupEdit(input) {
+  const name = typeof input?.name === "string" ? input.name.trim() : "";
+  const { description = "", defaultUsable, baseHash, confirmed, note } = input ?? {};
+  if (!assignableGroupName(name) || /[,\p{Cc}]/u.test(name) ||
+    typeof description !== "string" || /\p{Cc}/u.test(description) || [...description.trim()].length > 200 ||
+    typeof defaultUsable !== "boolean" || confirmed !== true || !validHash(baseHash) || !validNote(note)) {
+    throw pricingInputError("请检查渠道分组名称、说明和默认可用性");
+  }
+  return { name, description: description.trim(), defaultUsable };
+}
+
+export function createGroupPricingChannelGroup(rt, input, { actor }) {
+  const edit = channelGroupEdit(input);
+  const { name, description } = edit;
+  const lowerName = name.toLowerCase();
+  if (lowerName === "default" || lowerName === "auto") throw pricingInputError("这个分组名已保留，请换一个名字");
+  const { baseHash, note } = input;
+  const publicRatio = roundRatio(input.publicRatio);
+  return withOwn(rt, true, async (station, own) => {
+    const allUsers = await refreshVerifiedOwnUsers(rt, station, own.namespaceKey).catch(() => null);
+    if (!allUsers) throw pricingError("PRICING_CATALOGUE_UNAVAILABLE", "暂时读不到当前用户目录，请等主站资料同步后再试");
+    const allChannels = await ownChannelList(rt, station, { refresh: true }).catch(() => { throw unavailable(); });
+    const current = await readCurrent(rt, station, own, true, { requireUsableGroups: true });
+    if (current.baseHash !== baseHash) throw stalePricing();
+    assertWritablePricingOptions(current.options, ["GroupRatio"]);
+    const { groupRatio, groupGroupRatio, userUsableGroupsRaw, specialUsableGroups, autoGroups } = current.options;
+    if (Object.hasOwn(groupRatio, name) || Object.hasOwn(userUsableGroupsRaw, name) || Object.hasOwn(groupGroupRatio, name) ||
+      Object.values(groupGroupRatio).some(overrides => Object.hasOwn(overrides, name)) || Object.hasOwn(specialUsableGroups, name) ||
+      specialGroupReferences(specialUsableGroups).includes(name) || autoGroups.includes(name) ||
+      allUsers.some(user => user.group === name) || allChannels.some(channel => channel.groups.some(group => group.toLowerCase() === lowerName))) {
+      throw pricingError("PRICING_GROUP_EXISTS", "主站已经有这个分组名，请换一个名字");
+    }
+    const plan = planChannelGroupCreate({ ...current.options, ...edit, publicRatio, sellRate: own.sellRate });
+    const inputs = await readPageInputs(rt, station, own);
+    return publish(rt, station, own, current, inputs, plan, { channelGroup: name, actor, kind: "create_channel_group",
+      note: note?.trim(), savedDescription: description });
+  });
+}
+
+export function updateGroupPricingChannelGroupVisibility(rt, input, { actor }) {
+  const edit = channelGroupEdit(input);
+  const { name, description, defaultUsable } = edit;
+  return withOwn(rt, true, async (station, own) => {
+    const current = await readCurrent(rt, station, own, true, { requireUsableGroups: true });
+    if (current.baseHash !== input.baseHash) throw stalePricing();
+    const inputs = await readPageInputs(rt, station, own);
+    const group = pricingPage(own, current, inputs).channelGroups.find(group => group.name === name);
+    if (!group) throw pricingInputError("找不到可修改的渠道分组");
+    if (defaultUsable && !Object.hasOwn(current.options.groupRatio, name)) {
+      throw pricingInputError("请先为该渠道分组保存公开价，再加入默认可用组");
+    }
+    if (!group.defaultUsable && !defaultUsable) {
+      const { channelMeta, authVersion, options } = current;
+      const prior = channelMeta.get(name)?.savedDescription ?? "";
+      if (description === prior) throw pricingInputError("没有需要修改的说明");
+      const metadata = await groupPricingStoreOf(rt).upsertChannelGroupMeta({ stationId: own.id, namespaceKey: own.namespaceKey,
+        groupName: name, savedDescription: description, updatedAtMs: Date.now() });
+      channelMeta.set(name, metadata);
+      const baseHash = pricingStateHash(own, authVersion, options, channelMeta);
+      return { ok: true, status: "applied", localOnly: true, revision: null, data: pricingPage(own, { ...current, baseHash }, inputs) };
+    }
+    const plan = planChannelGroupVisibility({ ...current.options, ...edit });
+    if (!plan.changes.length) throw pricingInputError("没有需要修改的分组设置");
+    const savedDescription = defaultUsable ? description : description || plan.changes[0].beforeDescription;
+    return publish(rt, station, own, current, inputs, plan, { channelGroup: name, actor, kind: "channel_visibility",
+      note: input.note?.trim(), savedDescription });
+  });
+}
 
 export function createGroupPricingCustomerGroup(rt, input, { actor }) {
   const userGroup = typeof input?.userGroup === "string" ? input.userGroup.trim() : "";
@@ -350,22 +501,42 @@ export function rollbackGroupPricing(rt, input, { actor }) {
     throw pricingInputError("请先选择要恢复的改价记录");
   }
   return withOwn(rt, true, async (station, own) => {
-    const current = await readCurrent(rt, station, own, true);
+    const store = groupPricingStoreOf(rt), revisionId = Number(input.revisionId);
+    let revision = await store.getRevision(revisionId);
+    const hasVisibility = revision?.stationId === own.id && revision.namespaceKey === own.namespaceKey && managesVisibility(revision);
+    const current = await readCurrent(rt, station, own, true, { requireUsableGroups: hasVisibility });
     if (current.baseHash !== input.baseHash) throw stalePricing();
-    const revision = await groupPricingStoreOf(rt).getRevision(Number(input.revisionId));
+    if (revision && ["pending", "unverified"].includes(revision.status)) revision = await store.getRevision(revisionId);
     if (!revision || revision.stationId !== own.id || revision.namespaceKey !== own.namespaceKey || !["applied", "partial"].includes(revision.status)) {
       throw pricingInputError("找不到可恢复的改价记录");
     }
     const channelGroup = revision.channelGroup ?? null;
+    const protectedChannelGroups = new Set([...current.channelMeta.values()].filter(row => row.createdByConsole).map(row => row.groupName));
     const plan = planGroupPricingRollback({ currentGroupRatio: current.options.groupRatio,
-      currentGroupGroupRatio: current.options.groupGroupRatio, revision, sellRate: own.sellRate });
-    const { changes, conflicts, retainedUserGroups } = plan;
-    if (input.dryRun) return { ok: true, preview: { revisionId: revision.id, channelGroup, changes, conflicts, retainedUserGroups } };
-    if (plan.conflicts.length) throw pricingError("PRICING_ROLLBACK_CONFLICT", "这些价格后来改过，请重新查看", { conflicts: plan.conflicts });
-    if (!changes.length) throw pricingInputError("这次改价没有可恢复的价格");
+      currentGroupGroupRatio: current.options.groupGroupRatio, currentUserUsableGroupsRaw: current.options.userUsableGroupsRaw,
+      revision, sellRate: own.sellRate, protectedChannelGroups });
+    const { changes, conflicts, retainedUserGroups, retainedChannelGroups } = plan;
+    const retained = { retainedUserGroups, ...(retainedChannelGroups ? { retainedChannelGroups } : {}) };
+    const visibility = changes.find(change => change.target === "channel_group_visibility");
+    const savedDescription = visibility && (visibility.afterDefaultUsable ? visibility.afterDescription
+      : revision.before.savedDescription ?? visibility.beforeDescription);
+    if (visibility) {
+      const currentDescription = current.channelMeta.get(channelGroup)?.savedDescription ?? "";
+      const expectedDescription = revision.target.savedDescription;
+      if (currentDescription !== savedDescription && currentDescription !== expectedDescription) {
+        const currentDefaultUsable = Object.hasOwn(current.options.userUsableGroupsRaw, channelGroup);
+        conflicts.push({ target: "channel_group_visibility", channelGroup, userGroup: null, expectedDescription, currentDescription,
+          expectedDefaultUsable: visibility.beforeDefaultUsable, currentDefaultUsable });
+      }
+    }
+    if (input.dryRun) return { ok: true, preview: { revisionId: revision.id, channelGroup,
+      changes: conflicts.length ? [] : changes, conflicts, ...retained } };
+    if (conflicts.length) throw pricingError("PRICING_ROLLBACK_CONFLICT", hasVisibility ? "这些分组设置后来改过，请重新查看" : "这些价格后来改过，请重新查看", { conflicts });
+    if (!changes.length && !retainedChannelGroups) throw pricingInputError("这次改价没有可恢复的价格");
     const inputs = await readPageInputs(rt, station, own);
-    const result = await publish(rt, station, own, current, inputs, plan, { channelGroup, actor, sourceRevisionId: revision.id });
-    return { ...result, retainedUserGroups };
+    if (!changes.length) return { ok: true, status: "applied", revision: null, data: pricingPage(own, current, inputs), ...retained };
+    const result = await publish(rt, station, own, current, inputs, plan, { channelGroup, actor, sourceRevisionId: revision.id, savedDescription });
+    return { ...result, ...retained };
   });
 }
 

@@ -26,6 +26,12 @@ const assignmentFromRow = (row) => row ? {
 const initialAssignment = (data) => ({ pricingRevisionId: null, previewHash: null, note: null, ...data, observedGroup: null,
   status: "pending", resultCode: null, updatedAtMs: data.createdAtMs });
 
+const channelGroupMetaFromRow = (row) => row ? {
+  stationId: row.station_id, namespaceKey: row.own_namespace_key, groupName: row.group_name,
+  savedDescription: row.saved_description ?? "", createdByConsole: !!row.created_by_console,
+  createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
+} : null;
+
 export class GroupPricingStore {
   constructor(pool) { this.pool = pool; }
 
@@ -65,6 +71,28 @@ export class GroupPricingStore {
     const [[row]] = await this.pool.query(`SELECT * FROM group_pricing_revisions WHERE station_id = ? AND own_namespace_key = ?
       AND status IN (?) ORDER BY id DESC LIMIT 1`, [stationId, namespaceKey, unresolved]);
     return revisionFromRow(row);
+  }
+
+  async upsertChannelGroupMeta({ stationId, namespaceKey, groupName, savedDescription, createdByConsole = false, updatedAtMs }) {
+    const created = Number(createdByConsole);
+    await this.pool.query(`INSERT INTO group_pricing_channel_groups (
+      station_id, own_namespace_key, group_name, saved_description, created_by_console, created_at_ms, updated_at_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE saved_description = ?, created_by_console = GREATEST(created_by_console, ?), updated_at_ms = ?`,
+    [stationId, namespaceKey, groupName, savedDescription, created, updatedAtMs, updatedAtMs, savedDescription, created, updatedAtMs]);
+    return this.getChannelGroupMeta(stationId, namespaceKey, groupName);
+  }
+
+  async listChannelGroupMeta(stationId, namespaceKey) {
+    const [rows] = await this.pool.query(`SELECT * FROM group_pricing_channel_groups
+      WHERE station_id = ? AND own_namespace_key = ?`, [stationId, namespaceKey]);
+    return rows.map(channelGroupMetaFromRow);
+  }
+
+  async getChannelGroupMeta(stationId, namespaceKey, groupName) {
+    const [[row]] = await this.pool.query(`SELECT * FROM group_pricing_channel_groups
+      WHERE station_id = ? AND own_namespace_key = ? AND group_name = ?`, [stationId, namespaceKey, groupName]);
+    return channelGroupMetaFromRow(row);
   }
 
   async createAssignment(data) {
@@ -109,6 +137,7 @@ export class GroupPricingStore {
   async deleteStation(stationId) {
     await this.pool.query("DELETE FROM group_pricing_revisions WHERE station_id = ?", [stationId]);
     await this.pool.query("DELETE FROM group_pricing_user_assignments WHERE station_id = ?", [stationId]);
+    await this.pool.query("DELETE FROM group_pricing_channel_groups WHERE station_id = ?", [stationId]);
   }
 }
 
@@ -117,6 +146,7 @@ export class MemoryGroupPricingStore {
   #nextId = 1;
   #assignments = new Map();
   #nextAssignmentId = 1;
+  #channelGroupMeta = new Map();
 
   async createRevision(data) {
     const revision = { ...initialRevision(data), id: this.#nextId++ };
@@ -141,6 +171,23 @@ export class MemoryGroupPricingStore {
   async latestPendingRevision(stationId, namespaceKey) {
     return structuredClone([...this.#rows.values()].reverse().find(row => row.stationId === stationId && row.namespaceKey === namespaceKey &&
       unresolved.includes(row.status)) ?? null);
+  }
+
+  async upsertChannelGroupMeta({ stationId, namespaceKey, groupName, savedDescription, createdByConsole = false, updatedAtMs }) {
+    const key = JSON.stringify([stationId, namespaceKey, groupName]);
+    const previous = this.#channelGroupMeta.get(key);
+    const row = { stationId, namespaceKey, groupName, savedDescription, createdByConsole: previous?.createdByConsole === true || createdByConsole,
+      createdAtMs: previous?.createdAtMs ?? updatedAtMs, updatedAtMs };
+    this.#channelGroupMeta.set(key, row);
+    return { ...row };
+  }
+
+  async listChannelGroupMeta(stationId, namespaceKey) {
+    return structuredClone([...this.#channelGroupMeta.values()].filter(row => row.stationId === stationId && row.namespaceKey === namespaceKey));
+  }
+
+  async getChannelGroupMeta(stationId, namespaceKey, groupName) {
+    return structuredClone(this.#channelGroupMeta.get(JSON.stringify([stationId, namespaceKey, groupName])) ?? null);
   }
 
   async createAssignment(data) {
@@ -174,6 +221,7 @@ export class MemoryGroupPricingStore {
   async deleteStation(stationId) {
     for (const [id, row] of this.#rows) if (row.stationId === stationId) this.#rows.delete(id);
     for (const [id, row] of this.#assignments) if (row.stationId === stationId) this.#assignments.delete(id);
+    for (const [id, row] of this.#channelGroupMeta) if (row.stationId === stationId) this.#channelGroupMeta.delete(id);
   }
 }
 

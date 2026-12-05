@@ -120,6 +120,12 @@ export async function getOwnUsers(rt, own, { since = 0, beforePage } = {}) {
   return (await readOwnUsers(rt, own, since, beforePage, Boolean(rt.store?.list))).list;
 }
 
+export async function refreshVerifiedOwnUsers(rt, own, namespaceKey) {
+  // 同一毫秒发出的旧请求也不能作为新建分组的目录。
+  const entry = await readOwnUsers(rt, own, Date.now() + 1, undefined, true);
+  return entry.namespaceKey === namespaceKey ? entry.list : null;
+}
+
 export function normalizeCostUrl(url) {
   return String(url || "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
 }

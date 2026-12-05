@@ -11,7 +11,7 @@ const hook = registerHooks({
     return next(url, context);
   },
 });
-let get, apply, revisions, rollback, customers, createCustomerGroup, previewAssignment, assign, assignments;
+let get, apply, revisions, rollback, customers, createCustomerGroup, previewAssignment, assign, assignments, createChannelGroup, visibility;
 try {
   ({ GET: get } = await import("./route.js"));
   ({ POST: apply } = await import("./apply/route.js"));
@@ -22,10 +22,12 @@ try {
   ({ POST: previewAssignment } = await import("./assign-user/preview/route.js"));
   ({ POST: assign } = await import("./assign-user/route.js"));
   ({ GET: assignments } = await import("./assignments/route.js"));
+  ({ POST: createChannelGroup } = await import("./channel-groups/route.js"));
+  ({ PATCH: visibility } = await import("./channel-groups/visibility/route.js"));
 } finally { hook.deregister(); }
 
-const request = (path = "", { body, login = true, raw } = {}) => new Request(`https://console.test/api/group-pricing${path}`, {
-  method: body || raw ? "POST" : "GET", body: raw ?? (body ? JSON.stringify(body) : undefined),
+const request = (path = "", { body, login = true, raw, method = body || raw ? "POST" : "GET" } = {}) => new Request(`https://console.test/api/group-pricing${path}`, {
+  method, body: raw ?? (body ? JSON.stringify(body) : undefined),
   headers: { ...(login ? { cookie: `${COOKIE_NAME}=valid` } : {}), ...(body || raw ? { "Content-Type": "application/json" } : {}) },
 });
 const read = async (promise, status = 200) => {
@@ -37,9 +39,10 @@ const read = async (promise, status = 200) => {
 test("定价路由都要求会话，无主站、坏结构及主站读权限返回冻结业务码", async (t) => {
   const fixture = groupPricingFixture(t);
   globalThis.__pricingRuntime = fixture.rt;
-  for (const [route, path, body] of [[get, ""], [revisions, "/revisions"], [apply, "/apply", {}], [rollback, "/rollback", {}], [customers, "/customers"],
-    [createCustomerGroup, "/customer-group", {}], [previewAssignment, "/assign-user/preview", {}], [assign, "/assign-user", {}], [assignments, "/assignments"]]) {
-    assert.equal((await read(route(request(path, { body, login: false })), 401)).code, "UNAUTHORIZED");
+  for (const [route, path, body, method] of [[get, ""], [revisions, "/revisions"], [apply, "/apply", {}], [rollback, "/rollback", {}], [customers, "/customers"],
+    [createCustomerGroup, "/customer-group", {}], [previewAssignment, "/assign-user/preview", {}], [assign, "/assign-user", {}], [assignments, "/assignments"],
+    [createChannelGroup, "/channel-groups", {}], [visibility, "/channel-groups/visibility", {}, "PATCH"]]) {
+    assert.equal((await read(route(request(path, { body, login: false, method })), 401)).code, "UNAUTHORIZED");
   }
   fixture.station.isOwn = false;
   assert.equal((await read(get(request()), 404)).code, "OWN_STATION_UNSET");
@@ -52,6 +55,193 @@ test("定价路由都要求会话，无主站、坏结构及主站读权限返�
   fixture.read = () => Response.json({ success: false }, { status: 401 });
   assert.equal((await read(get(request()), 502)).code, "UPSTREAM_UNAVAILABLE");
   assert.equal((await read(apply(request("/apply", { raw: "{" })), 400)).code, "PRICING_INVALID_INPUT");
+});
+
+const createChannel = (body, status = 200) => read(createChannelGroup(request("/channel-groups", { body })), status);
+const editVisibility = (body, status = 200) => read(visibility(request("/channel-groups/visibility", { method: "PATCH", body })), status);
+const revertPricing = (body, status = 200) => read(rollback(request("/rollback", { body })), status);
+
+test("渠道组路由返回冻结字段，说明能开关、修改和在隐藏时本地保存", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  fixture.usable = { gold: "  主力组  " };
+  const { baseHash } = await read(get(request()));
+  const input = { name: "Reserve", baseHash, description: "首版说明", confirmed: true, publicRatio: 2, defaultUsable: false };
+  const created = await createChannel(input);
+  assert.deepEqual(Object.keys(created).sort(), ["data", "ok", "revision", "status"]);
+  assert.equal(created.revision.kind, "create_channel_group");
+  const group = created.data.channelGroups.find(group => group.name === "Reserve");
+  assert.deepEqual(Object.keys(group).sort(), ["name", "description", "defaultUsable", "upstreamDescription", "savedDescription",
+    "disabledChannelCount", "managedByConsole", "inAutoGroups", "specialUsableRuleCount", "inGroupRatio", "publicRatio", "publicPriceCny",
+    "overrideCount", "belowCostCount", "channelCount", "cost", "overrides"].sort());
+  const visibilityInput = { name: "Reserve", baseHash: created.data.baseHash, description: "仅后台说明", defaultUsable: false, confirmed: true };
+  const local = await editVisibility(visibilityInput);
+  assert.deepEqual(Object.keys(local).sort(), ["data", "localOnly", "ok", "revision", "status"]);
+  assert.equal(local.revision, null);
+  assert.equal(local.localOnly, true);
+  assert.equal(local.data.channelGroups.find(group => group.name === "Reserve").description, "仅后台说明");
+  assert.equal(fixture.optionWrites.length, 1);
+  assert.notEqual(local.data.baseHash, visibilityInput.baseHash);
+  assert.equal((await read(get(request()))).baseHash, local.data.baseHash);
+  assert.equal((await editVisibility({ ...visibilityInput, description: "旧页面的另一份说明" }, 409)).code, "PRICING_STALE");
+  const latestInput = { ...visibilityInput, baseHash: local.data.baseHash };
+  assert.equal((await editVisibility(latestInput, 400)).code, "PRICING_INVALID_INPUT");
+  const open = await editVisibility({ ...latestInput, defaultUsable: true, description: "打开说明" });
+  assert.equal(open.revision.kind, "channel_visibility");
+  assert.equal(open.data.channelGroups.find(group => group.name === "Reserve").upstreamDescription, "打开说明");
+  assert.equal((await editVisibility(visibilityInput, 409)).code, "PRICING_STALE");
+  const edit = await editVisibility({ ...visibilityInput, baseHash: open.data.baseHash, defaultUsable: true, description: "更新说明" });
+  const close = await editVisibility({ ...visibilityInput, baseHash: edit.data.baseHash, description: "" });
+  const hidden = close.data.channelGroups.find(group => group.name === "Reserve");
+  assert.deepEqual([hidden.defaultUsable, hidden.upstreamDescription, hidden.savedDescription, hidden.description, hidden.managedByConsole],
+    [false, null, "更新说明", "更新说明", true]);
+  assert.deepEqual(fixture.usable, { gold: "  主力组  " });
+  const history = await read(revisions(request("/revisions?channelGroup=Reserve")));
+  assert.deepEqual(history.revisions.map(row => row.kind), ["channel_visibility", "channel_visibility", "channel_visibility", "create_channel_group"]);
+});
+
+test("回滚旧的首次公开价记录会保留后来由控制台同名创建的倍率键", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  const { baseHash } = await read(get(request()));
+  const old = await read(apply(request("/apply", { body: { baseHash, channelGroup: "silver",
+    publicChange: { action: "set", ratio: 2 } } })));
+  assert.equal(old.revision.changes[0].beforeRatio, null);
+  const original = await fixture.rt._groupPricingStore.getRevision(old.revision.id);
+  assert.equal(Object.hasOwn(original.target, "userUsableGroupsRaw"), false);
+
+  delete fixture.base.silver;
+  fixture.channels[0].group = "gold";
+  const current = await read(get(request()));
+  const created = await createChannel({ name: "silver", baseHash: current.baseHash, publicRatio: 2, defaultUsable: false, confirmed: true });
+  const undo = { revisionId: old.revision.id, baseHash: created.data.baseHash };
+  const { preview } = await revertPricing({ ...undo, dryRun: true });
+  assert.deepEqual([preview.retainedChannelGroups, preview.changes, preview.conflicts], [["silver"], [], []]);
+  const writes = fixture.optionWrites.length;
+  const result = await revertPricing(undo);
+  assert.deepEqual([result.retainedChannelGroups, result.revision, fixture.base.silver], [["silver"], null, 2]);
+  assert.equal(fixture.optionWrites.length, writes);
+});
+
+test("历史可用性回滚与之后本地保存的说明冲突，预览和执行都保留后来编辑", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  fixture.usable.gold = "原主站说明";
+  const { baseHash } = await read(get(request()));
+  const input = { name: "gold", baseHash, defaultUsable: false, confirmed: true, description: "历史说明" };
+  const hidden = await editVisibility(input);
+  const local = await editVisibility({ ...input, baseHash: hidden.data.baseHash, description: "后来保存的说明" });
+  const undo = { revisionId: hidden.revision.id, baseHash: local.data.baseHash };
+  const { preview } = await revertPricing({ ...undo, dryRun: true });
+  assert.deepEqual(preview.changes, []);
+  assert.deepEqual(preview.conflicts, [{ target: "channel_group_visibility", channelGroup: "gold", userGroup: null,
+    expectedDescription: "历史说明", currentDescription: "后来保存的说明", expectedDefaultUsable: false, currentDefaultUsable: false }]);
+  const error = await revertPricing(undo, 409);
+  assert.equal(error.code, "PRICING_ROLLBACK_CONFLICT");
+  assert.deepEqual(error.conflicts, preview.conflicts);
+  const group = (await read(get(request()))).channelGroups.find(group => group.name === "gold");
+  assert.deepEqual([group.defaultUsable, group.savedDescription, fixture.optionWrites.length], [false, "后来保存的说明", 1]);
+});
+
+test("已有空组可隐藏并保留长说明，超出存储上限则在写主站之前拒绝", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  fixture.base.Standalone = 2;
+  const supported = "字".repeat(20000);
+  fixture.usable = { Standalone: supported, gold: "要保留" };
+  const { baseHash } = await read(get(request()));
+  const input = { name: "Standalone", baseHash, defaultUsable: false, confirmed: true };
+  const hidden = await editVisibility(input);
+  assert.equal(hidden.revision.status, "applied");
+  const page = await read(get(request()));
+  const group = page.channelGroups.find(group => group.name === "Standalone");
+  assert.deepEqual([group.defaultUsable, group.managedByConsole, group.savedDescription, group.channelCount], [false, false, supported, 0]);
+  const local = await editVisibility({ ...input, baseHash: page.baseHash, description: "改过的说明" });
+  assert.equal(local.data.channelGroups.find(group => group.name === "Standalone").savedDescription, "改过的说明");
+  fixture.usable.Standalone = `${supported}字`;
+  const latest = await read(get(request()));
+  const rejected = await editVisibility({ ...input, baseHash: latest.baseHash }, 400);
+  assert.equal(rejected.code, "PRICING_INVALID_INPUT");
+  assert.equal(fixture.usable.Standalone, `${supported}字`);
+  assert.equal(fixture.optionWrites.length, 1);
+  assert.deepEqual((await read(revisions(request("/revisions?channelGroup=Standalone")))).revisions.map(row => row.status), ["applied"]);
+});
+
+test("没有公开价的渠道组先保存倍率，之后才可加入默认可用组", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  const { baseHash, channelGroups } = await read(get(request()));
+  assert.equal(channelGroups.find(group => group.name === "silver").inGroupRatio, false);
+  const input = { name: "silver", baseHash, defaultUsable: true, confirmed: true };
+  const rejected = await editVisibility(input, 400);
+  assert.deepEqual([rejected.code, rejected.error], ["PRICING_INVALID_INPUT", "请先为该渠道分组保存公开价，再加入默认可用组"]);
+  assert.deepEqual(fixture.optionWrites, []);
+  const saved = await read(apply(request("/apply", { body: { baseHash, channelGroup: "silver",
+    publicChange: { action: "set", ratio: 2 } } })));
+  const opened = await editVisibility({ ...input, baseHash: saved.data.baseHash });
+  assert.equal(opened.data.channelGroups.find(group => group.name === "silver").defaultUsable, true);
+});
+
+test("渠道可用性回滚使用最新的其他说明，冲突时不写入，恢复建组不会删除公开价", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  const initial = await read(get(request()));
+  const created = await createChannel({ name: "Reserve", baseHash: initial.baseHash, publicRatio: 2,
+    description: "上游说明", defaultUsable: true, confirmed: true });
+  const close = await editVisibility({ name: "Reserve", baseHash: created.data.baseHash,
+    description: "后台说明", defaultUsable: false, confirmed: true });
+  fixture.usable.gold = " 别处改的内容 ";
+  const latest = await read(get(request()));
+  const reopened = await revertPricing({ revisionId: close.revision.id, baseHash: latest.baseHash });
+  assert.equal(reopened.revision.kind, "rollback");
+  assert.deepEqual(fixture.usable, { gold: " 别处改的内容 ", Reserve: "上游说明" });
+  assert.equal(reopened.data.channelGroups.find(group => group.name === "Reserve").savedDescription, "上游说明");
+  fixture.usable.Reserve = " 上游另改 ";
+  const changed = await read(get(request()));
+  const undo = { revisionId: created.revision.id, baseHash: changed.baseHash };
+  const writes = fixture.optionWrites.length;
+  const conflict = await revertPricing(undo, 409);
+  assert.equal(conflict.code, "PRICING_ROLLBACK_CONFLICT");
+  assert.deepEqual(conflict.conflicts, [{ target: "channel_group_visibility", channelGroup: "Reserve", userGroup: null,
+    expectedDefaultUsable: true, currentDefaultUsable: true, expectedDescription: "上游说明", currentDescription: " 上游另改 " }]);
+  assert.equal(fixture.optionWrites.length, writes);
+  fixture.usable.Reserve = "上游说明";
+  const restored = { ...undo, baseHash: (await read(get(request()))).baseHash };
+  const { preview } = await revertPricing({ ...restored, dryRun: true });
+  assert.deepEqual(preview.retainedChannelGroups, ["Reserve"]);
+  assert.deepEqual(preview.changes.map(change => change.target), ["channel_group_visibility"]);
+  const result = await revertPricing(restored);
+  assert.deepEqual(result.retainedChannelGroups, ["Reserve"]);
+  assert.equal(fixture.base.Reserve, 2);
+  assert.deepEqual(fixture.usable, { gold: " 别处改的内容 " });
+});
+
+test("渠道组写入校验、纯客户占位保护及主站读写权限错误", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  fixture.base.customer = 3;
+  fixture.overrides.customer = { gold: 2 };
+  const initial = await read(get(request()));
+  const input = { name: "Reserve", baseHash: initial.baseHash, publicRatio: 2, description: "说明", defaultUsable: true, confirmed: true };
+  for (const edit of [{ name: " " }, { name: "auto" }, { name: "Auto" }, { name: "default" }, { name: "DEFAULT" }, { name: "a,b" }, { name: "a\tb" }, { name: "组".repeat(65) },
+    { publicRatio: 0 }, { publicRatio: "2" }, { publicRatio: 1001 }, { publicRatio: 1e-8 }, { description: 1 }, { description: "a\nb" },
+    { description: "字".repeat(201) }, { defaultUsable: 1 }, { confirmed: false }, { baseHash: "bad" }, { note: "字".repeat(129) }]) {
+    assert.equal((await createChannel({ ...input, ...edit }, 400)).code, "PRICING_INVALID_INPUT");
+  }
+  const editing = { ...input, name: "gold" };
+  for (const name of ["customer", "missing", "auto"]) {
+    assert.equal((await editVisibility({ ...editing, name }, 400)).code, "PRICING_INVALID_INPUT");
+  }
+  assert.equal(fixture.optionWrites.length, 0);
+  fixture.read = () => Response.json({ success: false, code: "ACCESS_TOKEN_SCOPE_DENIED", message: "Missing permission option:read" }, { status: 403 });
+  const deniedRead = await editVisibility(editing, 403);
+  assert.deepEqual([deniedRead.code, deniedRead.reason, deniedRead.scope], ["OWN_OPTION_WRITE_DENIED", "scope", "option:read"]);
+  fixture.read = null;
+  fixture.put = () => Response.json({ success: false, code: "ACCESS_TOKEN_SCOPE_DENIED", message: "Missing permission option:write" }, { status: 403 });
+  const deniedWrite = await editVisibility(editing, 403);
+  assert.deepEqual([deniedWrite.code, deniedWrite.reason, deniedWrite.scope, deniedWrite.revision.status],
+    ["OWN_OPTION_WRITE_DENIED", "scope", "option:write", "unchanged"]);
+  assert.doesNotMatch(deniedWrite.error, /生效|核对|核验|快照|覆盖|口径|不可用|归属|消耗|读取失败|查询失败|兜底|降级|凭据|凭证|版本号|待办|待处理/);
 });
 
 test("客户搜索只读记忆或数据库中的当前目录，筛选普通用户并限制返回字段", async (t) => {

@@ -3,6 +3,7 @@
 export const MAX_WRITABLE_RATIO = 1000;
 export const DEFAULT_REGISTER_RATIO = 10;
 export const MAX_USER_GROUP_NAME_LEN = 64;
+export const MAX_CHANNEL_GROUP_DESC_LEN = 200;
 const EPS = 1e-9;
 
 export type CostSource = {
@@ -42,6 +43,13 @@ export type GroupOverrideItem = {
 export type ChannelGroupPricing = {
   name: string;
   description?: string | null;
+  defaultUsable?: boolean;
+  upstreamDescription?: string | null;
+  savedDescription?: string | null;
+  disabledChannelCount?: number;
+  managedByConsole?: boolean;
+  inAutoGroups?: boolean;
+  specialUsableRuleCount?: number;
   inGroupRatio: boolean;
   publicRatio: number | null;
   publicPriceCny: number | null;
@@ -60,15 +68,19 @@ export type UserGroupMeta = {
 };
 
 export type GroupPricingChange = {
-  target: "public" | "override" | "user_group_register";
+  target: "public" | "override" | "user_group_register" | "channel_group_create" | "channel_group_visibility";
   channelGroup: string | null;
   userGroup: string | null;
   action: "set" | "remove";
-  beforeRatio: number | null;
-  afterRatio: number | null;
-  beforePriceCny: number | null;
-  afterPriceCny: number | null;
-  effectiveAfterPriceCny: number | null;
+  beforeRatio?: number | null;
+  afterRatio?: number | null;
+  beforePriceCny?: number | null;
+  afterPriceCny?: number | null;
+  effectiveAfterPriceCny?: number | null;
+  beforeDefaultUsable?: boolean;
+  afterDefaultUsable?: boolean;
+  beforeDescription?: string | null;
+  afterDescription?: string | null;
   applied: boolean | null;
 };
 
@@ -77,7 +89,7 @@ export type GroupPricingRevision = {
   stationId: string;
   channelGroup: string | null;
   actor: string;
-  kind: "apply" | "rollback";
+  kind: "apply" | "rollback" | "create_channel_group" | "channel_visibility";
   sourceRevisionId: number | null;
   sellRate: number;
   sellRateConfigured: boolean;
@@ -91,11 +103,15 @@ export type GroupPricingRevision = {
 };
 
 export type RollbackConflict = {
-  target: "public" | "override";
+  target: "public" | "override" | "channel_group_visibility";
   channelGroup: string;
   userGroup: string | null;
-  expectedRatio: number | null;
-  currentRatio: number | null;
+  expectedRatio?: number | null;
+  currentRatio?: number | null;
+  expectedDefaultUsable?: boolean;
+  currentDefaultUsable?: boolean;
+  expectedDescription?: string | null;
+  currentDescription?: string | null;
 };
 
 export type RollbackPreview = {
@@ -104,6 +120,16 @@ export type RollbackPreview = {
   changes: GroupPricingChange[];
   conflicts: RollbackConflict[];
   retainedUserGroups?: string[];
+  retainedChannelGroups?: string[];
+};
+
+export type CreateChannelGroupPlan = {
+  name: string;
+  publicRatio: number | null;
+  publicPriceCny: number | null;
+  description: string;
+  defaultUsable: boolean;
+  errors: string[];
 };
 
 export type AssignUserPreviewUser = {
@@ -995,8 +1021,84 @@ export function buildCreateCustomerGroupPlan(
   };
 }
 
-// 仅当存在已实际写入的非注册类价格变更时，才允许发起价格恢复。
+const INVALID_CONTROL_CHAR_RE = /\p{Cc}/u;
+
+export function validateNewChannelGroupName(
+  raw: string,
+  existingNames?: Set<string>,
+  existingChannelNames?: Iterable<string>,
+): string | null {
+  const name = String(raw ?? "").trim();
+  if (!name) return "请填写渠道分组名称";
+  if ([...name].length > MAX_USER_GROUP_NAME_LEN) return `渠道分组名称不能超过 ${MAX_USER_GROUP_NAME_LEN} 个字符`;
+  if (INVALID_GROUP_CHAR_RE.test(name)) return "渠道分组名称不能包含逗号或控制字符";
+  const lower = name.toLowerCase();
+  if (RESERVED_USER_GROUP_NAMES.has(lower)) return "该名称为系统保留分组名，请换一个名称";
+  if (existingNames?.has(name)) return "该名称已存在，请换一个未占用的分组名称";
+  if (existingChannelNames) {
+    for (const existing of existingChannelNames) {
+      if (existing.toLowerCase() === lower) return "主站已有仅大小写不同的同名渠道分组，请换一个名称";
+    }
+  }
+  return null;
+}
+
+export function validateChannelGroupDescription(raw: string): string | null {
+  if (INVALID_CONTROL_CHAR_RE.test(String(raw ?? ""))) return "分组说明不能包含控制字符";
+  if ([...String(raw ?? "").trim()].length > MAX_CHANNEL_GROUP_DESC_LEN) {
+    return `分组说明不能超过 ${MAX_CHANNEL_GROUP_DESC_LEN} 个字符`;
+  }
+  return null;
+}
+
+export function buildCreateChannelGroupPlan(
+  input: {
+    nameText: string;
+    priceText: string;
+    descriptionText: string;
+    defaultUsable: boolean;
+  },
+  sellRate: number,
+  existingNames?: Set<string>,
+  existingChannelNames?: Iterable<string>,
+): CreateChannelGroupPlan {
+  const errors: string[] = [];
+  const name = String(input.nameText ?? "").trim();
+  const nameErr = validateNewChannelGroupName(name, existingNames, existingChannelNames);
+  if (nameErr) errors.push(nameErr);
+
+  const description = String(input.descriptionText ?? "").trim();
+  const descErr = validateChannelGroupDescription(input.descriptionText);
+  if (descErr) errors.push(descErr);
+
+  const parsedPrice = parsePositiveNumber(input.priceText);
+  let publicRatio: number | null = null;
+  let publicPriceCny: number | null = null;
+  if (parsedPrice == null) {
+    errors.push("公开价须为大于 0 的数字");
+  } else {
+    publicRatio = ratioFromPriceCny(parsedPrice, sellRate);
+    if (publicRatio == null) {
+      errors.push(`公开价折算倍率超出允许范围（须大于 0 且不超过 ${MAX_WRITABLE_RATIO}）`);
+    } else {
+      publicPriceCny = priceFromRatio(publicRatio, sellRate);
+    }
+  }
+
+  return {
+    name,
+    publicRatio,
+    publicPriceCny,
+    description,
+    defaultUsable: Boolean(input.defaultUsable),
+    errors,
+  };
+}
+
+// 仅当存在已实际写入的非建组/非注册类变更时，才允许发起恢复。
 export function hasRevertibleChanges(rev: GroupPricingRevision): boolean {
   if (rev.status !== "applied" && rev.status !== "partial") return false;
-  return rev.changes.some((ch) => ch.target !== "user_group_register" && ch.applied === true);
+  return rev.changes.some(
+    (ch) => ch.target !== "user_group_register" && ch.target !== "channel_group_create" && ch.applied === true,
+  );
 }

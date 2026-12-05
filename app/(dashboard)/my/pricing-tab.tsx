@@ -15,6 +15,7 @@ import { Panel } from "../../components/panel";
 import { StatusSym, StatusText } from "../../components/status";
 import { PricingApplyModal } from "./pricing-apply-modal";
 import { PricingAssignUserModal } from "./pricing-assign-user-modal";
+import { PricingChannelMetaModal, PricingCreateChannelGroupModal } from "./pricing-channel-modals";
 import { PRICING_COPY as C } from "./pricing-copy";
 import { PricingCreateGroupModal } from "./pricing-create-group-modal";
 import { PricingCustomerPane } from "./pricing-customer-pane";
@@ -95,6 +96,8 @@ export function PricingTab({
   const [applyOpen, setApplyOpen] = useState(false);
   const [customerApplyState, setCustomerApplyState] = useState<{ view: UserGroupPricingView; plan: UserGroupDraftPlan } | null>(null);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [createChannelOpen, setCreateChannelOpen] = useState(false);
+  const [channelMetaModal, setChannelMetaModal] = useState<{ groupName: string; initialDefaultUsable?: boolean | null } | null>(null);
   const [assignModal, setAssignModal] = useState<
     | { mode: "standalone"; initialUser?: CustomerSearchHit | null }
     | { mode: "revert"; record: UserAssignmentRecord }
@@ -105,9 +108,9 @@ export function PricingTab({
   const reqSeq = useRef(0);
 
   const syncSelections = useCallback(
-    (res: GroupPricingData) => {
+    (res: GroupPricingData, preferredChannelGroup?: string) => {
       setSelectedName((prev) => {
-        const picked = pickInitialGroup(res.channelGroups, prev || initialGroup);
+        const picked = pickInitialGroup(res.channelGroups, preferredChannelGroup || prev || initialGroup);
         const found = res.channelGroups.find((g) => g.name === picked);
         setDraft(found ? initGroupDraft(found) : null);
         return picked;
@@ -123,25 +126,27 @@ export function PricingTab({
     [initialGroup, initialUserGroup],
   );
 
-  const load = useCallback(async (force = false, rethrow = false) => {
+  const load = useCallback(async (force = false, rethrow = false, preferredChannelGroup?: string): Promise<GroupPricingData | null> => {
     const mine = ++reqSeq.current;
     setLoading(true);
     try {
       const res: GroupPricingData = await api(force ? "/api/group-pricing?refresh=1" : "/api/group-pricing");
-      if (mine !== reqSeq.current) return;
+      if (mine !== reqSeq.current) return null;
       setData(res);
       setLoadErr(null);
       onFreshness?.(res.asOf, res.tz);
-      syncSelections(res);
+      syncSelections(res, preferredChannelGroup);
+      return res;
     } catch (err: any) {
-      if (mine !== reqSeq.current) return;
+      if (mine !== reqSeq.current) return null;
       const e = err as ApiError;
       if (e.code === "OWN_STATION_UNSET" || describeError(e).category === "unset") {
         onUnconfigured?.();
-        return;
+        return null;
       }
       setLoadErr({ code: e.code, error: e });
       if (rethrow) throw e;
+      return null;
     } finally {
       if (mine === reqSeq.current) setLoading(false);
     }
@@ -153,7 +158,7 @@ export function PricingTab({
 
   useEffect(() => {
     if (!registerRefresh) return;
-    registerRefresh(() => load(true, true));
+    registerRefresh(async () => { await load(true, true); });
     return () => registerRefresh(null);
   }, [registerRefresh, load]);
 
@@ -258,10 +263,11 @@ export function PricingTab({
       }));
   }, [data, draft]);
 
-  const applyNewSnapshot = (nextData: GroupPricingData, focusUserGroup?: string) => {
+  const applyNewSnapshot = (nextData: GroupPricingData, focusUserGroup?: string, focusChannelGroup?: string) => {
     setData(nextData);
     onFreshness?.(nextData.asOf, nextData.tz);
-    const refreshedGroup = nextData.channelGroups.find((g) => g.name === selectedName) || nextData.channelGroups[0] || null;
+    const preferredCg = focusChannelGroup || selectedName;
+    const refreshedGroup = nextData.channelGroups.find((g) => g.name === preferredCg) || nextData.channelGroups[0] || null;
     if (refreshedGroup) {
       setSelectedName(refreshedGroup.name);
       setDraft(initGroupDraft(refreshedGroup));
@@ -283,6 +289,35 @@ export function PricingTab({
     message.success(C.modalSuccess);
   };
 
+  const handleChannelGroupCreated = (nextData: GroupPricingData, _rev: GroupPricingRevision, channelGroup: string) => {
+    setCreateChannelOpen(false);
+    setView("group");
+    applyNewSnapshot(nextData, undefined, channelGroup);
+    onUrlPatch?.({ view: null, group: channelGroup });
+    setHistoryRefreshKey((k) => k + 1);
+    message.success(C.createChannelSuccess(channelGroup));
+  };
+
+  const handlePartialFixVisibility = async (channelGroup: string): Promise<boolean> => {
+    const refreshed = await load(true, false, channelGroup);
+    const found = refreshed?.channelGroups.find((g) => g.name === channelGroup);
+    if (!found) return false;
+    setCreateChannelOpen(false);
+    setView("group");
+    setSelectedName(found.name);
+    setDraft(initGroupDraft(found));
+    onUrlPatch?.({ view: null, group: found.name });
+    setChannelMetaModal({ groupName: found.name, initialDefaultUsable: true });
+    return true;
+  };
+
+  const handleChannelMetaSaved = (nextData: GroupPricingData, _rev: GroupPricingRevision | null, localOnly: boolean) => {
+    setChannelMetaModal(null);
+    applyNewSnapshot(nextData);
+    if (!localOnly) setHistoryRefreshKey((k) => k + 1);
+    message.success(localOnly ? C.editChannelMetaLocalSuccess : C.editChannelMetaSuccess);
+  };
+
   const handleGroupCreated = (nextData: GroupPricingData, _rev: GroupPricingRevision, userGroup: string) => {
     setView("customer");
     applyNewSnapshot(nextData, userGroup);
@@ -297,13 +332,15 @@ export function PricingTab({
 
   const handleRolledBack = (
     nextData: GroupPricingData,
-    _rev: GroupPricingRevision,
+    _rev: GroupPricingRevision | null,
     retainedUserGroups?: string[],
+    retainedChannelGroups?: string[],
   ) => {
     applyNewSnapshot(nextData);
     setHistoryRefreshKey((k) => k + 1);
-    if (retainedUserGroups && retainedUserGroups.length > 0) {
-      message.success(`${C.rollbackSuccess}（已保留组名键：${retainedUserGroups.join("、")}）`);
+    const retained = [...(retainedUserGroups || []), ...(retainedChannelGroups || [])];
+    if (retained.length > 0) {
+      message.success(`${C.rollbackSuccess}（已保留组名键：${retained.join("、")}）`);
     } else {
       message.success(C.rollbackSuccess);
     }
@@ -587,6 +624,15 @@ export function PricingTab({
           </button>
         </div>
         <div className="jy-gp-tabs-extra">
+          {view === "group" && (
+            <Button
+              size="small"
+              type="primary"
+              onClick={() => setCreateChannelOpen(true)}
+            >
+              + {C.createChannelGroupBtn}
+            </Button>
+          )}
           {view === "customer" && (
             <>
               <Button
@@ -649,7 +695,12 @@ export function PricingTab({
         )
       ) : data.channelGroups.length === 0 ? (
         <Panel label={C.tabLabel}>
-          <p className="jy-gp-empty">{C.noGroupsOnSite}</p>
+          <div className="jy-gp-empty-block">
+            <p className="jy-gp-empty">{C.noGroupsOnSite}</p>
+            <Button type="primary" size="small" onClick={() => setCreateChannelOpen(true)}>
+              + {C.createChannelGroupBtn}
+            </Button>
+          </div>
         </Panel>
       ) : (
         <div className="jy-gp-workspace">
@@ -730,10 +781,15 @@ export function PricingTab({
                             ? `参考 ${formatPriceCny(g.cost.maxCny)}`
                             : g.cost.fixedChannels > 0
                               ? "固定采购"
-                              : "暂无参考"}
+                              : g.channelCount === 0
+                                ? ((g.disabledChannelCount ?? 0) > 0 ? C.channelDisabledOnlyTag : C.channelEmptyTag)
+                                : "暂无参考"}
                         </span>
                         <span className="jy-gp-group-meta">
                           {g.belowCostCount > 0 && <StatusSym level="crit" />}
+                          {g.defaultUsable === false && (
+                            <span className="jy-gp-rail-pill">{C.channelHiddenTag}</span>
+                          )}
                           <span className="jy-caption">{C.overrideCountText(g.overrideCount)}</span>
                         </span>
                       </div>
@@ -750,9 +806,19 @@ export function PricingTab({
               <header className="jy-gp-editor-head">
                 <div className="jy-gp-head-stack">
                   <div className="jy-gp-head-main">
-                    <h2>{selectedGroup.name}</h2>
+                    <div className="jy-gp-head-title-row">
+                      <h2>{selectedGroup.name}</h2>
+                      {selectedGroup.defaultUsable != null && (
+                        <span className={`jy-gp-pill ${selectedGroup.defaultUsable ? "jy-gp-pill--good" : "jy-gp-pill--muted"}`}>
+                          {selectedGroup.defaultUsable ? C.channelUsableTag : C.channelHiddenTag}
+                        </span>
+                      )}
+                    </div>
                     <span className="jy-gp-head-meta jy-num">
-                      <span>{selectedGroup.channelCount} 条启用渠道</span>
+                      <span>
+                        {selectedGroup.channelCount} 条启用渠道
+                        {(selectedGroup.disabledChannelCount ?? 0) > 0 && `（${C.channelDisabledCountText(selectedGroup.disabledChannelCount!)}）`}
+                      </span>
                       <span className="jy-gp-dot">·</span>
                       <span>
                         {C.costTitle}{" "}
@@ -788,12 +854,17 @@ export function PricingTab({
                     <p className="jy-gp-head-desc">{selectedGroup.description}</p>
                   )}
                 </div>
-                <Link
-                  className="jy-link jy-gp-usage-link"
-                  href={`/users?tab=groups&channelGroup=${encodeURIComponent(selectedGroup.name)}`}
-                >
-                  {C.viewUsageLink} →
-                </Link>
+                <div className="jy-gp-head-actions">
+                  <Button size="small" onClick={() => setChannelMetaModal({ groupName: selectedGroup.name })}>
+                    {C.editChannelMetaBtn}
+                  </Button>
+                  <Link
+                    className="jy-link jy-gp-usage-link"
+                    href={`/users?tab=groups&channelGroup=${encodeURIComponent(selectedGroup.name)}`}
+                  >
+                    {C.viewUsageLink} →
+                  </Link>
+                </div>
               </header>
 
               {/* 紧凑两行快捷操作区：1 次点击完成涨价跟调或按成本拉齐 */}
@@ -1151,6 +1222,25 @@ export function PricingTab({
           setCustomerApplyState(null);
         }}
         onApplied={handleApplyDone}
+        onStaleRefresh={() => void load(true)}
+      />
+
+      <PricingCreateChannelGroupModal
+        open={createChannelOpen}
+        data={data}
+        onClose={() => setCreateChannelOpen(false)}
+        onCreated={handleChannelGroupCreated}
+        onPartialFixVisibility={handlePartialFixVisibility}
+        onStaleRefresh={() => void load(true)}
+      />
+
+      <PricingChannelMetaModal
+        open={channelMetaModal != null && data.channelGroups.some((g) => g.name === channelMetaModal.groupName)}
+        group={channelMetaModal ? data.channelGroups.find((g) => g.name === channelMetaModal.groupName) || null : null}
+        baseHash={data.baseHash}
+        initialDefaultUsable={channelMetaModal?.initialDefaultUsable}
+        onClose={() => setChannelMetaModal(null)}
+        onSaved={handleChannelMetaSaved}
         onStaleRefresh={() => void load(true)}
       />
 

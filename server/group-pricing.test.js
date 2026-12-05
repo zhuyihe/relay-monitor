@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyGroupPricing, assignGroupPricingUser, createGroupPricingCustomerGroup, getGroupPricing, groupPricingErrorResponse,
-  listGroupPricingAssignments, listGroupPricingRevisions, previewGroupPricingUserAssignment, rollbackGroupPricing } from "./group-pricing.js";
+import { applyGroupPricing, assignGroupPricingUser, createGroupPricingChannelGroup, createGroupPricingCustomerGroup, getGroupPricing,
+  groupPricingErrorResponse, listGroupPricingAssignments, listGroupPricingRevisions, previewGroupPricingUserAssignment,
+  rollbackGroupPricing, updateGroupPricingChannelGroupVisibility } from "./group-pricing.js";
 import { groupPricingFixture, userAssignmentEnv } from "./test-support/group-pricing-fixture.js";
 import { createReconciliationModule } from "./reconciliation.js";
 import { canonicalBillingKey } from "../lib/reconciliation-scope-policy.js";
@@ -187,6 +188,164 @@ test("过滤客户用户组占位并透出 UserUsableGroups 分组描述，不�
   assert.equal(view.channelGroups.find(g => g.name === "hidden_active").description, null);
 });
 
+const channelGroupInput = (baseHash, fields = {}) => ({ baseHash, name: " Reserve ", publicRatio: 1.75,
+  description: " 备用渠道 ", defaultUsable: true, confirmed: true, ...fields });
+
+test("渠道建组先确认公开价，原样保留其他说明，并登记隐藏空组", async (t) => {
+  const fixture = groupPricingFixture(t), { rt, calls, optionWrites } = fixture;
+  fixture.usable = { gold: "  两侧留空  " };
+  fixture.base.customer = 2;
+  rt._userOpsDirectory.users.push({ role: 1, group: "customer", status: 1, username: "customer" });
+  const initial = await getGroupPricing(rt);
+  calls.length = 0;
+  const visible = await createGroupPricingChannelGroup(rt, channelGroupInput(initial.baseHash, { publicRatio: 1.7500001 }), actor);
+  assert.deepEqual(calls.filter(([, path]) => path === "/api/option/").map(([method]) => method), ["GET", "PUT", "GET", "PUT", "GET"]);
+  assert.deepEqual(optionWrites.map(write => write.key), ["GroupRatio", "UserUsableGroups"]);
+  assert.deepEqual(fixture.usable, { gold: "  两侧留空  ", Reserve: "备用渠道" });
+  assert.equal(fixture.base.Reserve, 1.75);
+  assert.equal(visible.revision.kind, "create_channel_group");
+  assert.deepEqual(visible.revision.changes.map(change => [change.target, change.applied]),
+    [["channel_group_create", true], ["channel_group_visibility", true]]);
+  assert.equal(rt._userGroups.ratios, undefined);
+  const hidden = await createGroupPricingChannelGroup(rt, channelGroupInput(visible.data.baseHash,
+    { name: "Hidden", description: "自用说明", defaultUsable: false }), actor);
+  assert.deepEqual(optionWrites.map(write => write.key), ["GroupRatio", "UserUsableGroups", "GroupRatio"]);
+  assert.deepEqual(hidden.revision.changes.map(change => change.target), ["channel_group_create"]);
+  const page = await getGroupPricing(rt);
+  assert.equal(page.channelGroups.some(group => group.name === "customer"), false);
+  const { description, upstreamDescription, savedDescription, managedByConsole, defaultUsable, channelCount, disabledChannelCount } =
+    page.channelGroups.find(group => group.name === "Hidden");
+  assert.deepEqual([description, upstreamDescription, savedDescription, managedByConsole, defaultUsable, channelCount, disabledChannelCount],
+    ["自用说明", null, "自用说明", true, false, 0, 0]);
+});
+
+test("渠道组名称检查停用目录、全角色用户及分组配置，并单独展示停用数和可用规则数", async (t) => {
+  const fixture = groupPricingFixture(t), { rt, optionWrites } = fixture;
+  fixture.base.manual = 2;
+  fixture.usable.gold = "黄金";
+  fixture.usable.listed = "占用";
+  fixture.channels.at(-1).group = "gold,manual";
+  fixture.channels.push({ id: 5, name: "自动停用", status: 3, group: "gold,stopped" });
+  fixture.extraOptions = [{ key: "AutoGroups", value: '["gold","fallback"]' },
+    { key: "group_ratio_setting.group_special_usable_group", value: JSON.stringify({
+      vip: { "+:gold": "特价", "-:removed": "", plain: "可用" }, team: ["-:gold", "+:added"],
+    }) }];
+  rt.reconciliation = { cachedGroupPricingSources: () => new Map([
+    [1, { kind: "usage", costCny: 2 }], [4, { kind: "usage", costCny: 30 }], [5, { kind: "usage", costCny: 100 }],
+  ]) };
+  const page = await getGroupPricing(rt);
+  const gold = page.channelGroups.find(group => group.name === "gold");
+  assert.deepEqual([gold.channelCount, gold.disabledChannelCount, gold.cost.totalChannels, gold.cost.maxCny,
+    gold.inAutoGroups, gold.specialUsableRuleCount], [3, 2, 3, 2, true, 2]);
+  assert.deepEqual(["manual", "stopped"].map(name => {
+    const group = page.channelGroups.find(group => group.name === name);
+    return [group.inGroupRatio, group.channelCount, group.disabledChannelCount, group.cost.totalChannels];
+  }), [[true, 0, 1, 0], [false, 0, 1, 0]]);
+  for (const name of ["manual", "MANUAL", "stopped", "STOPPED", "vip", "team", "removed", "plain", "added", "fallback", "gold", "Gold",
+    "listed", "bob", "other", "admin-only"]) {
+    await assert.rejects(createGroupPricingChannelGroup(rt, channelGroupInput(page.baseHash, { name }), actor), { code: "PRICING_GROUP_EXISTS" });
+  }
+  assert.deepEqual(optionWrites, []);
+  fixture.readUsers = () => Response.json({ success: false }, { status: 502 });
+  await assert.rejects(createGroupPricingChannelGroup(rt, channelGroupInput(page.baseHash), actor), { code: "PRICING_CATALOGUE_UNAVAILABLE" });
+});
+
+test("渠道建组读取最新全角色目录，不用旧缓存，目录账号变化时停止写入", async (t) => {
+  const fixture = groupPricingFixture(t), { rt, calls, optionWrites } = fixture;
+  const { baseHash } = await getGroupPricing(rt);
+  fixture.users.push({ id: 25, username: "new-admin", role: 100, group: "Reserve" });
+  assert.equal(rt._ownUsersCache.list.some(user => user.group === "Reserve"), false);
+  const request = channelGroupInput(baseHash);
+  await assert.rejects(createGroupPricingChannelGroup(rt, request, actor), { code: "PRICING_GROUP_EXISTS" });
+  assert.deepEqual(calls.filter(([, path]) => path === "/api/user/"), [["GET", "/api/user/"]]);
+  assert.equal(rt._ownUsersCache.list.some(user => user.group === "Reserve"), true);
+
+  fixture.users.pop();
+  let selfReads = 0;
+  fixture.readSelf = () => Response.json({ success: true, data: { id: ++selfReads === 1 ? fixture.accountId : 20 } });
+  await assert.rejects(createGroupPricingChannelGroup(rt, request, actor), { code: "PRICING_CATALOGUE_UNAVAILABLE" });
+  assert.equal(selfReads, 2);
+  assert.deepEqual(optionWrites, []);
+});
+
+test("真实倍率别名即使与主键相等，也会阻止改写对应主键", async (t) => {
+  const fixture = groupPricingFixture(t), { rt, optionWrites } = fixture;
+  fixture.ratioAlias = { ...fixture.base };
+  const page = await getGroupPricing(rt);
+  await assert.rejects(createGroupPricingChannelGroup(rt, channelGroupInput(page.baseHash), actor), { code: "GROUP_RATIO_MALFORMED" });
+  await assert.rejects(applyGroupPricing(rt, applyInput(page.baseHash), actor), { code: "GROUP_RATIO_MALFORMED" });
+  await assert.rejects(createGroupPricingCustomerGroup(rt, createInput(page.baseHash), actor), { code: "GROUP_RATIO_MALFORMED" });
+  assert.deepEqual(optionWrites, []);
+  assert.deepEqual(await listGroupPricingRevisions(rt, {}), { revisions: [], hasMore: false });
+  await updateGroupPricingChannelGroupVisibility(rt, channelGroupInput(page.baseHash, { name: "gold" }), actor);
+  assert.deepEqual(optionWrites.map(write => write.key), ["UserUsableGroups"]);
+});
+
+for (const failure of ["second-write", "visibility-drift", "ratio-drift", "new-ratio-drift", "customer-price-drift",
+  "auto-drift", "special-rule-drift", "invalid-special-rule"]) {
+  test(`渠道组第一步确认后仍保存说明，第二步失败或前置条件变化记 partial (${failure})`, async (t) => {
+    const fixture = groupPricingFixture(t), { rt, optionWrites } = fixture;
+    fixture.usable = { gold: " 主力 " };
+    fixture.put = (key, replace) => {
+      if (key === "UserUsableGroups") return Response.json({ success: false }, { status: 502 });
+      replace();
+      if (failure === "visibility-drift") fixture.usable.gold = " 首段后改动 ";
+      if (failure === "ratio-drift") fixture.base.gold = 9;
+      if (failure === "new-ratio-drift") fixture.base.Reserve = 9;
+      if (failure === "customer-price-drift") fixture.overrides.alice.Reserve = 3;
+      if (failure === "auto-drift") fixture.extraOptions = [{ key: "AutoGroups", value: '["Reserve"]' }];
+      if (failure === "special-rule-drift" || failure === "invalid-special-rule") {
+        fixture.extraOptions = [{ key: "group_ratio_setting.group_special_usable_group", value: failure === "special-rule-drift"
+          ? '{"vip":{"+:Reserve":"说明"}}' : '{"vip":3}' }];
+      }
+      return Response.json({ success: true });
+    };
+    const initial = await getGroupPricing(rt);
+    await assert.rejects(createGroupPricingChannelGroup(rt, channelGroupInput(initial.baseHash), actor), error => {
+      assert.equal(error.code, "OWN_OPTION_PARTIAL_WRITE");
+      assert.equal(error.revision.status, "partial");
+      assert.deepEqual(error.revision.changes.map(change => change.applied), [failure !== "new-ratio-drift", false]);
+      return true;
+    });
+    assert.deepEqual(optionWrites.map(write => write.key), failure === "second-write" ? ["GroupRatio", "UserUsableGroups"] : ["GroupRatio"]);
+    if (failure === "invalid-special-rule") fixture.extraOptions = [];
+    const page = await getGroupPricing(rt);
+    const group = page.channelGroups.find(group => group.name === "Reserve");
+    assert.deepEqual([group.savedDescription, group.defaultUsable, group.managedByConsole], ["备用渠道", false, true]);
+    fixture.put = null;
+    const completed = await updateGroupPricingChannelGroupVisibility(rt, channelGroupInput(page.baseHash), actor);
+    assert.equal(completed.revision.kind, "channel_visibility");
+    assert.equal(fixture.usable.Reserve, "备用渠道");
+    assert.equal(fixture.usable.gold, failure === "visibility-drift" ? " 首段后改动 " : " 主力 ");
+  });
+}
+
+test("渠道组回读恢复审计时补存说明，隐藏建组恢复只返回保留组", async (t) => {
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const initial = await getGroupPricing(rt);
+  fixture.put = (_key, replace) => {
+    replace();
+    fixture.read = () => Response.json({ success: false }, { status: 503 });
+    return Response.json({ success: true });
+  };
+  let revisionId;
+  await assert.rejects(createGroupPricingChannelGroup(rt, channelGroupInput(initial.baseHash, { defaultUsable: false }), actor), error => {
+    assert.equal(error.code, "OWN_OPTION_UNVERIFIED");
+    revisionId = error.revision.id;
+    return true;
+  });
+  fixture.read = null;
+  const page = await getGroupPricing(rt);
+  assert.equal(page.pendingRevision, null);
+  assert.equal(page.channelGroups.find(group => group.name === "Reserve").savedDescription, "备用渠道");
+  assert.equal((await listGroupPricingRevisions(rt, {})).revisions[0].status, "applied");
+  const writes = fixture.optionWrites.length;
+  const undo = await rollbackGroupPricing(rt, { revisionId, baseHash: page.baseHash }, actor);
+  assert.deepEqual([undo.retainedChannelGroups, undo.revision], [["Reserve"], null]);
+  assert.equal(fixture.optionWrites.length, writes);
+  assert.equal(fixture.base.Reserve, 1.75);
+});
+
 test("客户批次只写一次，校验当前用户组与每个渠道，允许恢复仅该客户存在的专属价", async (t) => {
   const fixture = groupPricingFixture(t);
   const { rt } = fixture;
@@ -258,7 +417,7 @@ test("建组检查完整目录和可用分组，确认两段写入的顺序，�
   rt._ownUsersCache.startedAt = cachedAt;
   fixture.usable = null;
   await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), { code: "GROUP_RATIO_MALFORMED" });
-  fixture.usable = {};
+  fixture.usable = { usable: "可选" };
   for (const userGroup of ["auto", "default", "a,b", "a\tb", "新".repeat(65)]) {
     assert.throws(() => createGroupPricingCustomerGroup(rt, { ...input, userGroup }, actor), { code: "PRICING_INVALID_INPUT" });
   }

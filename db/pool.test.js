@@ -7,7 +7,7 @@ import { createHash, createHmac } from "node:crypto";
 const DAY = 86400000;
 const START = Date.UTC(2026, 9, 8, 16);
 
-function schemaPool({ columns = [], indexes = [], meta = [], snapshots = [] } = {}) {
+function schemaPool({ columns = [], indexes = [], meta = [], snapshots = [], channelGroupDescriptionType = "text" } = {}) {
   const calls = [];
   return {
     calls,
@@ -25,17 +25,35 @@ function schemaPool({ columns = [], indexes = [], meta = [], snapshots = [] } = 
         return [{ affectedRows: 1 }];
       }
       if (sql.includes("information_schema.COLUMNS")) {
+        if (params[0] === "group_pricing_channel_groups" && params[1] === "saved_description") {
+          return [[{ COLUMN_TYPE: channelGroupDescriptionType }]];
+        }
         return [columns.includes(params[1]) ? [{}] : []];
       }
       if (sql.includes("information_schema.STATISTICS")) {
         return [indexes.includes(params[1]) ? [{}] : []];
       }
       if (sql.startsWith("ALTER TABLE") && sql.includes(" ADD COLUMN ")) columns.push(sql.split(" ")[5]);
+      if (sql === "ALTER TABLE group_pricing_channel_groups MODIFY COLUMN saved_description TEXT NULL") channelGroupDescriptionType = "text";
       if (sql.startsWith("ALTER TABLE") && / ADD (?:UNIQUE )?INDEX /.test(sql)) indexes.push(sql.match(/INDEX (\w+)/)[1]);
       return [[]];
     },
   };
 }
+
+test("渠道组说明新建用 TEXT，旧 VARCHAR 只升级一次", async () => {
+  for (const type of ["text", "varchar(255)"]) {
+    const pool = schemaPool({ channelGroupDescriptionType: type });
+    await ensureSchema(pool);
+    await ensureSchema(pool);
+    const commands = pool.calls.filter(({ sql }) => sql.includes("group_pricing_channel_groups")).map(({ sql }) => sql);
+    const creates = commands.filter(sql => sql.startsWith("CREATE TABLE"));
+    assert.equal(creates.length, 2);
+    assert.match(creates[0], /saved_description TEXT NULL/);
+    assert.deepEqual(commands.filter(sql => sql.startsWith("ALTER TABLE")), type === "text" ? [] :
+      ["ALTER TABLE group_pricing_channel_groups MODIFY COLUMN saved_description TEXT NULL"]);
+  }
+});
 
 test("重点用户只建独立配置表，空库启动不写新的 meta 标记或名单", async () => {
   const meta = [];

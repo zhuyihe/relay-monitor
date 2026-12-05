@@ -7,6 +7,7 @@ import {
   applyUserGroupBatchDelta,
   applyUserGroupCostFloor,
   applyUserGroupFloor,
+  buildCreateChannelGroupPlan,
   buildCreateCustomerGroupPlan,
   buildDraftPlan,
   buildUserGroupDraftPlan,
@@ -19,6 +20,8 @@ import {
   pickInitialUserGroup,
   ratioFromPriceCny,
   suggestCustomerGroupName,
+  validateChannelGroupDescription,
+  validateNewChannelGroupName,
   validateNewUserGroupName,
 } from "./pricing-format.ts";
 
@@ -296,5 +299,89 @@ test("第二阶段：仅包含注册项或无已写入专属价的记录隐藏�
       status: "unchanged",
     }),
     false,
+  );
+});
+
+test("渠道分组 Phase A：新建校验、说明校验与建组记录回滚可见性", () => {
+  const existing = new Set(["claude-pro", "vip_a"]);
+  const existingChannels = ["claude-pro"];
+  assert.ok(validateNewChannelGroupName("", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("bad,name", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("default", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("Default", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("auto", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("AUTO", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("claude-pro", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("CLAUDE-PRO", existing, existingChannels));
+  assert.ok(validateNewChannelGroupName("a".repeat(65), existing, existingChannels));
+  assert.equal(validateNewChannelGroupName("𠮷".repeat(64), existing, existingChannels), null);
+  assert.ok(validateNewChannelGroupName("𠮷".repeat(65), existing, existingChannels));
+  assert.equal(validateNewChannelGroupName("claude-vip", existing, existingChannels), null);
+
+  assert.equal(validateChannelGroupDescription("正常渠道分组说明"), null);
+  assert.equal(validateChannelGroupDescription("𠮷".repeat(200)), null);
+  assert.ok(validateChannelGroupDescription("𠮷".repeat(201)));
+  assert.ok(validateChannelGroupDescription("含\n换行"));
+  assert.ok(validateChannelGroupDescription("字".repeat(201)));
+
+  const okPlan = buildCreateChannelGroupPlan(
+    { nameText: " claude-vip ", priceText: "2.4", descriptionText: " 直连 ", defaultUsable: true },
+    2,
+    existing,
+    existingChannels,
+  );
+  assert.deepEqual(okPlan.errors, []);
+  assert.equal(okPlan.name, "claude-vip");
+  assert.equal(okPlan.publicRatio, 1.2);
+  assert.equal(okPlan.publicPriceCny, 2.4);
+  assert.equal(okPlan.description, "直连");
+  assert.equal(okPlan.defaultUsable, true);
+
+  const badPlan = buildCreateChannelGroupPlan(
+    { nameText: "default", priceText: "0", descriptionText: "x".repeat(201), defaultUsable: false },
+    2,
+    existing,
+  );
+  assert.equal(badPlan.errors.length, 3);
+
+  const hiddenCreateRev = {
+    id: 9,
+    stationId: "own",
+    channelGroup: "claude-vip",
+    actor: "admin",
+    kind: "create_channel_group",
+    sourceRevisionId: null,
+    sellRate: 2,
+    sellRateConfigured: true,
+    floorCny: null,
+    summary: "新建渠道分组",
+    status: "applied",
+    changes: [
+      { target: "channel_group_create", channelGroup: "claude-vip", userGroup: null, action: "set", afterRatio: 1.2, applied: true },
+    ],
+    errorMessage: null,
+    createdAtMs: 1,
+    updatedAtMs: 1,
+  };
+  assert.equal(hasRevertibleChanges(hiddenCreateRev), false);
+  assert.equal(
+    hasRevertibleChanges({
+      ...hiddenCreateRev,
+      changes: [
+        ...hiddenCreateRev.changes,
+        {
+          target: "channel_group_visibility",
+          channelGroup: "claude-vip",
+          userGroup: null,
+          action: "set",
+          beforeDefaultUsable: false,
+          afterDefaultUsable: true,
+          beforeDescription: null,
+          afterDescription: "直连",
+          applied: true,
+        },
+      ],
+    }),
+    true,
   );
 });
