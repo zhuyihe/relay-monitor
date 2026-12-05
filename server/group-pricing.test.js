@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyGroupPricing, getGroupPricing, groupPricingErrorResponse, listGroupPricingRevisions, rollbackGroupPricing } from "./group-pricing.js";
-import { groupPricingFixture } from "./test-support/group-pricing-fixture.js";
+import { applyGroupPricing, assignGroupPricingUser, createGroupPricingCustomerGroup, getGroupPricing, groupPricingErrorResponse,
+  listGroupPricingAssignments, listGroupPricingRevisions, previewGroupPricingUserAssignment, rollbackGroupPricing } from "./group-pricing.js";
+import { groupPricingFixture, userAssignmentEnv } from "./test-support/group-pricing-fixture.js";
 import { createReconciliationModule } from "./reconciliation.js";
 import { canonicalBillingKey } from "../lib/reconciliation-scope-policy.js";
 
@@ -239,4 +240,333 @@ test("客户批次部分回读后只回滚已确认的一项，回退记录保�
   assert.equal(result.revision.channelGroup, null);
   assert.equal(result.revision.sourceRevisionId, revision.id);
   assert.deepEqual(fixture.overrides.alice, { gold: 1.42 });
+});
+
+const createInput = (baseHash) => ({ baseHash, userGroup: " Customer ", registerRatio: 0.5, confirmed: true, floorCny: 1,
+  changes: [{ channelGroup: "gold", action: "set", ratio: 1.3 }, { channelGroup: "silver", action: "set", ratio: 1.4 }] });
+
+test("建组检查完整目录和可用分组，确认两段写入的顺序，回滚保留注册键", async (t) => {
+  const fixture = groupPricingFixture(t), { rt, calls } = fixture;
+  fixture.usable = { usable: "可选" };
+  const input = createInput((await getGroupPricing(rt)).baseHash);
+  for (const userGroup of ["gold", "bob", "other", "usable", "silver", "admin-only"]) {
+    await assert.rejects(createGroupPricingCustomerGroup(rt, { ...input, userGroup }, actor), { code: "PRICING_GROUP_EXISTS" });
+  }
+  const cachedAt = rt._ownUsersCache.startedAt;
+  rt._ownUsersCache.startedAt -= 11 * 60000;
+  await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), { code: "PRICING_CATALOGUE_UNAVAILABLE" });
+  rt._ownUsersCache.startedAt = cachedAt;
+  fixture.usable = null;
+  await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), { code: "GROUP_RATIO_MALFORMED" });
+  fixture.usable = {};
+  for (const userGroup of ["auto", "default", "a,b", "a\tb", "新".repeat(65)]) {
+    assert.throws(() => createGroupPricingCustomerGroup(rt, { ...input, userGroup }, actor), { code: "PRICING_INVALID_INPUT" });
+  }
+  for (const changes of [[{ channelGroup: "legacy", action: "set", ratio: 2 }], [{ channelGroup: "gold", action: "remove" }],
+    [input.changes[0], input.changes[0]]]) {
+    await assert.rejects(createGroupPricingCustomerGroup(rt, { ...input, changes }, actor), { code: "PRICING_INVALID_INPUT" });
+  }
+  for (const extra of [{ createUserGroup: false }, { registerRatio: 10 }]) {
+    assert.throws(() => applyGroupPricing(rt, { ...applyInput(input.baseHash), ...extra }, actor), { code: "PRICING_INVALID_INPUT" });
+  }
+  assert.equal(calls.some(([method]) => method === "PUT"), false);
+  calls.length = 0;
+  const result = await createGroupPricingCustomerGroup(rt, input, actor);
+  assert.deepEqual(calls, [["GET", "/api/user/self"], ["GET", "/api/channel/"], ["GET", "/api/option/"], ["PUT", "/api/option/"], ["GET", "/api/option/"],
+    ["PUT", "/api/option/"], ["GET", "/api/option/"]]);
+  assert.equal(result.revision.channelGroup, null);
+  assert.deepEqual(fixture.overrides.Customer, { gold: 1.3, silver: 1.4 });
+  assert.equal(fixture.base.Customer, 0.5);
+  const undo = { revisionId: result.revision.id, baseHash: result.data.baseHash };
+  const { preview } = await rollbackGroupPricing(rt, { ...undo, dryRun: true }, actor);
+  assert.deepEqual(preview.retainedUserGroups, ["Customer"]);
+  assert.deepEqual(preview.changes.map(change => change.target), ["override", "override"]);
+  const rolledBack = await rollbackGroupPricing(rt, undo, actor);
+  assert.deepEqual(rolledBack.retainedUserGroups, ["Customer"]);
+  assert.equal(fixture.base.Customer, 0.5);
+  assert.equal(fixture.overrides.Customer, undefined);
+  const store = rt._groupPricingStore;
+  const row = await store.getRevision(result.revision.id);
+  await store.updateRevision(row.id, { ...row, changes: row.changes.map(change => ({ ...change, applied: change.target === "user_group_register" })) });
+  const emptyUndo = { revisionId: row.id, baseHash: rolledBack.data.baseHash };
+  assert.deepEqual((await rollbackGroupPricing(rt, { ...emptyUndo, dryRun: true }, actor)).preview,
+    { revisionId: row.id, channelGroup: null, changes: [], conflicts: [], retainedUserGroups: ["Customer"] });
+  await assert.rejects(rollbackGroupPricing(rt, emptyUndo, actor), { code: "PRICING_INVALID_INPUT" });
+});
+
+test("建组在首段回读发现公开价并发修改时停下，审计只认已写的专属价", async (t) => {
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const input = createInput((await getGroupPricing(rt)).baseHash);
+  const writes = [];
+  fixture.put = async (key, replace) => {
+    writes.push(key);
+    replace();
+    fixture.base.gold = 9;
+    return Response.json({ success: true });
+  };
+  await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), error => {
+    assert.equal(error.code, "OWN_OPTION_PARTIAL_WRITE");
+    assert.deepEqual(error.revision.changes.map(change => change.applied), [true, true, false]);
+    return true;
+  });
+  assert.deepEqual(writes, ["GroupGroupRatio"]);
+  assert.equal(fixture.base.Customer, undefined);
+});
+
+test("建组首段收到错误即停止注册，即使回读显示专属价已写入", async (t) => {
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const input = createInput((await getGroupPricing(rt)).baseHash);
+  const writes = [];
+  fixture.put = (key, replace) => {
+    writes.push(key);
+    replace();
+    return Response.json({ success: false }, { status: 502 });
+  };
+  await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), { code: "OWN_OPTION_PARTIAL_WRITE" });
+  assert.deepEqual(writes, ["GroupGroupRatio"]);
+  assert.equal(fixture.base.Customer, undefined);
+});
+
+test("建组拒绝旧来源用户目录，并在刷新渠道后重验倍率和新启用的同名渠道", async (t) => {
+  const fixture = groupPricingFixture(t), { rt, calls } = fixture;
+  const input = createInput((await getGroupPricing(rt)).baseHash);
+  fixture.accountId++;
+  const other = createInput((await getGroupPricing(rt)).baseHash);
+  await assert.rejects(createGroupPricingCustomerGroup(rt, other, actor), { code: "PRICING_CATALOGUE_UNAVAILABLE" });
+  fixture.accountId--;
+  const channelResponse = () => Response.json({ success: true, data: { items: fixture.channels, total: fixture.channels.length } });
+  fixture.readChannels = () => {
+    fixture.base.gold = 9;
+    return channelResponse();
+  };
+  await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), { code: "PRICING_STALE" });
+  fixture.base.gold = 1.6;
+  fixture.readChannels = null;
+  fixture.channels.push({ id: 5, name: "新启用渠道", status: 1, group: "Customer" });
+  await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), { code: "PRICING_GROUP_EXISTS" });
+  assert.ok(calls.every(([method]) => method === "GET"));
+});
+
+test("中间回读发现外部注册同名组，即便最终全部叶子命中也只记部分写入", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt, calls } = fixture;
+  const input = createInput((await getGroupPricing(rt)).baseHash);
+  const writes = [];
+  fixture.put = (key, replace) => {
+    writes.push(key);
+    replace();
+    fixture.base.Customer = input.registerRatio;
+    return Response.json({ success: true });
+  };
+  calls.length = 0;
+  let blocked;
+  await assert.rejects(createGroupPricingCustomerGroup(rt, input, actor), error => {
+    assert.deepEqual([error.code, error.revision.status, error.revision.changes.map(change => change.applied)],
+      ["OWN_OPTION_PARTIAL_WRITE", "partial", [true, true, true]]);
+    blocked = error.revision;
+    return true;
+  });
+  assert.deepEqual(writes, ["GroupGroupRatio"]);
+  assert.equal(calls.filter(([method, path]) => method === "GET" && path === "/api/option/").length, 3);
+  const { revisions } = await listGroupPricingRevisions(rt, {});
+  assert.equal(revisions[0].status, "partial");
+  await assert.rejects(previewGroupPricingUserAssignment(rt, { userId: 11, toGroup: "Customer", pricingRevisionId: blocked.id }, actor),
+    { code: "USER_ASSIGN_STALE" });
+});
+
+const assignInput = { userId: 11, toGroup: "gold" };
+const executeInput = (preview, input = assignInput) => ({ ...input, expectedGroup: preview.user.currentGroup,
+  userPreviewHash: preview.userPreviewHash, previewExpiresAtMs: preview.previewExpiresAtMs, acknowledgeRoutingRisk: true });
+
+test("换组预览签入权限版本、两组完整价格、原组和操作者，写成后只改同来源目录", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt, calls } = fixture;
+  await getGroupPricing(rt);
+  fixture.overrides.default = Object.fromEntries(Array.from({ length: 201 }, (_, index) => [`g${String(index).padStart(3, "0")}`, 1]));
+  const preview = await previewGroupPricingUserAssignment(rt, assignInput, actor);
+  assert.deepEqual(preview.user, { id: 11, username: "a", displayName: "客户甲", currentGroup: "default", status: 1 });
+  assert.deepEqual([preview.oldGroupOverrides.length, preview.oldGroupOverrideCount, preview.targetHasEnabledChannel], [200, 201, true]);
+  assert.deepEqual(preview.oldGroupOverrides[0], { channelGroup: "g000", ratio: 1 });
+  const input = executeInput(preview);
+  fixture.overrides.default.g200 = 2;
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "USER_ASSIGN_STALE" });
+  fixture.overrides.default.g200 = 1;
+  await assert.rejects(assignGroupPricingUser(rt, input, { actor: "other" }), { code: "USER_ASSIGN_STALE" });
+  await assert.rejects(assignGroupPricingUser(rt, { ...input, previewExpiresAtMs: Date.now() - 1 }, actor), { code: "USER_ASSIGN_STALE" });
+  fixture.station.authVersion = 2;
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "USER_ASSIGN_STALE" });
+  delete fixture.station.authVersion;
+  assert.equal(fixture.userWrites.length, 0);
+  calls.length = 0;
+  const result = await assignGroupPricingUser(rt, input, actor);
+  assert.deepEqual(calls, [["GET", "/api/status"], ["GET", "/api/user/self"], ["GET", "/api/option/"], ["GET", "/api/user/11"],
+    ["PUT", "/api/user/"], ["GET", "/api/user/11"]]);
+  assert.deepEqual(fixture.userWrites, [{ body: { id: 11, username: "a", display_name: "客户甲", remark: "", group: "gold" }, redirect: "manual" }]);
+  assert.deepEqual([result.status, result.assignment.observedGroup, result.assignment.resultCode], ["applied", "gold", null]);
+  assert.deepEqual([rt._userOpsDirectory.users[0].group, rt._ownUsersCache.list[0].group], ["gold", "gold"]);
+  const noChange = await previewGroupPricingUserAssignment(rt, assignInput, actor);
+  assert.deepEqual([noChange.alreadyInGroup, noChange.userPreviewHash, noChange.previewExpiresAtMs], [true, null, null]);
+});
+
+test("目标用户在读取倍率时被升为管理员，执行用随后读到的角色拒绝换组", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const input = executeInput(await previewGroupPricingUserAssignment(rt, assignInput, actor));
+  fixture.read = () => {
+    fixture.user.role = 10;
+    return Response.json({ success: true, data: [
+      { key: "GroupRatio", value: fixture.base }, { key: "GroupGroupRatio", value: fixture.overrides },
+    ] });
+  };
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "OWN_USER_ACCESS_DENIED", reason: "target_role" });
+  assert.deepEqual(fixture.userWrites, []);
+  assert.deepEqual((await listGroupPricingAssignments(rt, {})).assignments, []);
+});
+
+test("售价系数和专属价所用的公开倍率会使旧签名失效，备注仍参与签名", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t, { sellRate: 2 }), { rt } = fixture;
+  fixture.overrides.default = { silver: 3 };
+  fixture.base.silver = 4;
+  fixture.user.remark = "原备注";
+  const preview = await previewGroupPricingUserAssignment(rt, assignInput, actor);
+  assert.equal(preview.sellRate, 2);
+  assert.equal(Object.hasOwn(preview.user, "remark"), false);
+  const input = executeInput(preview);
+  fixture.station.cnyPerUsd = 3;
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "USER_ASSIGN_STALE" });
+  fixture.station.cnyPerUsd = 2;
+  fixture.base.silver = 5;
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "USER_ASSIGN_STALE" });
+  fixture.base.silver = 4;
+  fixture.user.remark = "新备注";
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "USER_ASSIGN_STALE" });
+  assert.deepEqual(fixture.userWrites, []);
+});
+
+test("从历史换回绑定记录、站点和现场分组，拒绝更换历史 ID 或切组后的漂移", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  fixture.base.default = 1;
+  fixture.user.group = "gold";
+  const store = rt._groupPricingStore, namespaceKey = rt._ownUsersCache.namespaceKey;
+  const seed = async (patch, status = "applied") => {
+    const row = await store.createAssignment({ stationId: fixture.station.id, namespaceKey, userId: 11, username: "a", actor: "tester",
+      fromGroup: "default", toGroup: "gold", createdAtMs: Date.now(), ...patch });
+    await store.updateAssignment(row.id, { observedGroup: "gold", status, resultCode: null, updatedAtMs: Date.now() });
+    return row.id;
+  };
+  const valid = await seed({}, "applied_post_error"), another = await seed({});
+  const invalid = [await seed({ stationId: "other" }), await seed({ namespaceKey: "b".repeat(64) }),
+    await seed({ userId: 12 }), await seed({ fromGroup: "other" }), await seed({}, "unchanged")];
+  const input = { userId: 11, toGroup: "default", revertAssignmentId: valid };
+  const preview = await previewGroupPricingUserAssignment(rt, input, actor);
+  const execution = executeInput(preview, input);
+  for (const revertAssignmentId of invalid) {
+    await assert.rejects(previewGroupPricingUserAssignment(rt, { ...input, revertAssignmentId }, actor),
+      { code: "USER_ASSIGN_STALE", reason: "revert_source_mismatch" });
+    await assert.rejects(assignGroupPricingUser(rt, { ...execution, revertAssignmentId }, actor),
+      { code: "USER_ASSIGN_STALE", reason: "revert_source_mismatch" });
+  }
+  await assert.rejects(assignGroupPricingUser(rt, { ...execution, revertAssignmentId: another }, actor), { code: "USER_ASSIGN_STALE" });
+  fixture.user.group = "third";
+  await assert.rejects(previewGroupPricingUserAssignment(rt, input, actor), { code: "USER_ASSIGN_STALE", reason: "revert_group_changed" });
+  await assert.rejects(assignGroupPricingUser(rt, execution, actor), { code: "USER_ASSIGN_STALE", reason: "revert_group_changed" });
+  assert.equal(fixture.userWrites.length, 0);
+  fixture.user.group = "gold";
+  assert.equal((await assignGroupPricingUser(rt, execution, actor)).assignment.observedGroup, "default");
+});
+
+test("关联建组审计要匹配目标组和现场价格，价格改动或回滚后要求重新预览", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const { baseHash } = await getGroupPricing(rt);
+  const created = await createGroupPricingCustomerGroup(rt, createInput(baseHash), actor);
+  const input = { ...assignInput, toGroup: "Customer", pricingRevisionId: created.revision.id };
+  const preview = await previewGroupPricingUserAssignment(rt, input, actor);
+  assert.deepEqual(preview.targetGroupOverrides, [{ channelGroup: "gold", ratio: 1.3 }, { channelGroup: "silver", ratio: 1.4 }]);
+  await assert.rejects(previewGroupPricingUserAssignment(rt, { ...input, toGroup: "gold" }, actor), { code: "USER_ASSIGN_STALE" });
+  fixture.overrides.Customer.silver = 1.7;
+  await assert.rejects(assignGroupPricingUser(rt, executeInput(preview, input), actor), { code: "USER_ASSIGN_STALE" });
+  fixture.overrides.Customer.silver = 1.4;
+  await rollbackGroupPricing(rt, { revisionId: created.revision.id, baseHash: created.data.baseHash }, actor);
+  await assert.rejects(previewGroupPricingUserAssignment(rt, input, actor), { code: "USER_ASSIGN_STALE" });
+});
+
+test("换组审计保留四种终态，未结只阻挡同来源同用户且由下一次预览回读收口", async (t) => {
+  userAssignmentEnv(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const response = (status, body = { success: false }) => Response.json(body, { status });
+  const change = async (putUser, code, expectedStatus, expectedGroup, expectedReason) => {
+    now++;
+    fixture.user.group = "default";
+    const preview = await previewGroupPricingUserAssignment(rt, assignInput, actor);
+    fixture.putUser = putUser;
+    await assert.rejects(assignGroupPricingUser(rt, executeInput(preview), actor), error => {
+      assert.deepEqual([error.code, error.assignment.status, error.assignment.observedGroup, error.reason], [code, expectedStatus, expectedGroup, expectedReason]);
+      assert.doesNotMatch(JSON.stringify(error.assignment), /never-return|fixture-secret|quota|namespaceKey/);
+      return true;
+    });
+  };
+  await change(replace => { replace(); return response(500); }, "USER_ASSIGN_APPLIED_POST_ERROR", "applied_post_error", "gold");
+  assert.equal(rt._userOpsDirectory.users[0].group, "gold");
+  await change(() => response(403, { success: false, code: "ACCESS_TOKEN_SCOPE_DENIED", message: "Missing permission: user:write" }),
+    "OWN_USER_ACCESS_DENIED", "unchanged", "default", "scope");
+  await change(() => response(401), "OWN_USER_TOKEN_INVALID", "unchanged", "default");
+  await change(replace => { replace("third"); return response(500); }, "USER_ASSIGN_UNVERIFIED", "unverified", "third");
+  await change(replace => {
+    replace();
+    fixture.readUser = () => response(401, { success: false, message: "never-return" });
+    return response(401);
+  }, "USER_ASSIGN_UNVERIFIED", "unverified", null, "token_invalid");
+  const unverified = (await listGroupPricingAssignments(rt, { limit: "1" })).assignments[0];
+  await assert.rejects(assignGroupPricingUser(rt, { ...assignInput, expectedGroup: "default", userPreviewHash: "f".repeat(64),
+    previewExpiresAtMs: Date.now() + 60000, acknowledgeRoutingRisk: true }, actor), error => {
+    assert.deepEqual([error.code, error.assignment.id], ["USER_ASSIGN_UNRESOLVED_PENDING", unverified.id]);
+    return true;
+  });
+  fixture.readUser = null;
+  const recovered = await previewGroupPricingUserAssignment(rt, assignInput, actor);
+  assert.equal(recovered.alreadyInGroup, true);
+  const history = await listGroupPricingAssignments(rt, { limit: "1" });
+  assert.deepEqual([history.assignments[0].id, history.assignments[0].status, history.assignments[0].observedGroup, history.hasMore],
+    [unverified.id, "applied_post_error", "gold", true]);
+  assert.equal(fixture.userWrites.length, 5);
+});
+
+test("换组必须先落审计，写后保存失败保留未结，重新预览确认实际归属", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const store = rt._groupPricingStore;
+  const input = executeInput(await previewGroupPricingUserAssignment(rt, assignInput, actor));
+  const create = t.mock.method(store, "createAssignment", async () => { throw new Error("local insert failed"); });
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "USER_ASSIGN_AUDIT_UNAVAILABLE" });
+  assert.deepEqual(fixture.userWrites, []);
+  create.mock.restore();
+  const update = t.mock.method(store, "updateAssignment", async () => { throw new Error("local update failed"); });
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), error => {
+    assert.deepEqual([error.code, error.assignment.status], ["USER_ASSIGN_AUDIT_UNAVAILABLE", "pending"]);
+    return true;
+  });
+  update.mock.restore();
+  fixture.user.group = "third";
+  assert.equal((await previewGroupPricingUserAssignment(rt, assignInput, actor)).user.currentGroup, "third");
+  const { assignments } = await listGroupPricingAssignments(rt, {});
+  assert.deepEqual([assignments[0].status, assignments[0].observedGroup, fixture.userWrites.length], ["unverified", "third", 1]);
+});
+
+test("换组执行遇到未结价格审计时不会尝试写用户", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  const { baseHash } = await getGroupPricing(rt);
+  const input = executeInput(await previewGroupPricingUserAssignment(rt, assignInput, actor));
+  fixture.put = () => {
+    fixture.read = () => Response.json({ success: false }, { status: 502 });
+    return Response.json({ success: false }, { status: 502 });
+  };
+  await assert.rejects(applyGroupPricing(rt, applyInput(baseHash), actor), { code: "OWN_OPTION_UNVERIFIED" });
+  await assert.rejects(assignGroupPricingUser(rt, input, actor), { code: "PRICING_UNRESOLVED_PENDING" });
+  assert.deepEqual(fixture.userWrites, []);
 });

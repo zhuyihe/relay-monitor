@@ -2,12 +2,13 @@
 // 供 /api/own/analytics、/api/own/admin-keys 与每日日报共用。
 // 约定：不在顶层 import lib/runtime.js；跨请求状态（缓存）一律挂在 rt 字段上。
 import {
-  queryOwnUsers, queryOwnChannels,
+  accountIdentityNamespaceKey, queryAccountIdentity, queryOwnUsers, queryOwnChannels,
 } from "../lib/providers.js";
 import { isAccessTokenError } from "../lib/access-token-scopes.js";
 import { businessTimeZone, resolveBusinessWindow } from "../lib/business-time.js";
 import { errorCodeOf, errorDetail, ownStationErrorCode } from "../lib/error-copy.js";
 import { readOwnRows } from "./own-raw-rows.js";
+import { ownStationOf } from "./user-ops.js";
 
 // 分析结果缓存（admin-keys PUT 改利润口径时要清掉，挂 rt 上跨路由共享）
 export function ownCache(rt) {
@@ -33,7 +34,18 @@ async function confirmUserNames(entry, namesOf, reread, since) {
 }
 
 // 缓存认的那份配置（测试也用它造缓存）
-export const ownUsersKey = (own) => JSON.stringify([own.id, own.type, own.baseUrl, own.userId, own.accessToken]);
+export const ownUsersKey = (own) => JSON.stringify([own.id, own.type, own.baseUrl, own.userId, own.accessToken, own.authVersion]);
+
+function cachedOwnUsers(entry, key, since = 0) {
+  return entry?.key === key && entry.startedAt >= since && Date.now() - entry.startedAt <= OWN_USERS_TTL_MS ? entry : null;
+}
+
+const verifiedOwnUsers = (entry) => entry?.namespaceKey ? entry : entry?.verified;
+
+export function sharedOwnUsers(rt, own, namespaceKey) {
+  const entry = cachedOwnUsers(verifiedOwnUsers(rt._ownUsersCache), ownUsersKey(own));
+  return entry && entry.namespaceKey === namespaceKey ? entry.list : null;
+}
 
 // 管理员（role ≥ 10）和转售的管理员 Key 怎么判，只在这里写一份：运营总览、自营业务和每日利润
 // （server/reconciliation.js 的每个渠道收入）都用它——管理员自己花的钱不算收入，标成转售的管理员 Key 照样算收入
@@ -52,46 +64,60 @@ export const activeResoldKeysOf = (own, adminSet) => resoldAdminKeysOf(own).filt
 
 // since：只要这个时刻以后发出的读取，缓存和进行中的读取发出得更早就再读一次。返回 { key, startedAt, list, unknown }，
 // unknown 是重读过还对不上的名字和那次读取发出的时间
-async function readOwnUsers(rt, own, since = 0, beforePage) {
+async function readOwnUsers(rt, own, since = 0, beforePage, verifySource = false) {
   const key = ownUsersKey(own);
   const c = rt._ownUsersCache;
-  if (c?.key === key && c.startedAt >= since && Date.now() - c.startedAt <= OWN_USERS_TTL_MS) return c;
+  const cached = cachedOwnUsers(verifySource ? verifiedOwnUsers(c) : c, key, since);
+  if (cached) return cached;
   // 完整读取可供两类调用共用；预算中断只能影响限预算的调用。
   const reads = (rt._ownUsersReads ||= {});
   const lane = beforePage ? "limited" : "full";
   const full = reads.full?.key === key ? reads.full : null;
   const limited = beforePage && reads.limited?.key === key ? reads.limited : null;
-  const current = [full, limited].find((read) => read && read.startedAt >= since);
+  const current = [full, limited].find((read) => read && read.startedAt >= since && (!verifySource || read.verifySource));
   if (current) return current.promise;
   const inflight = full ?? limited;
   if (inflight) {
     // 进行中的那次发得太早：等它读完再发一次（那时发出的一定不早于这里要的），这期间来的请求都跟这一次
     const queued = (inflight.queued ||= {});
-    const next = (queued[lane] ||= { since, promise: inflight.promise.catch(() => {}).then(() =>
-      readOwnUsers(rt, own, queued[lane].since, beforePage)) });
+    const next = (queued[lane] ||= { since, verifySource, promise: inflight.promise.catch(() => {}).then(() =>
+      readOwnUsers(rt, own, queued[lane].since, beforePage, queued[lane].verifySource)) });
     next.since = Math.max(next.since, since);
+    next.verifySource ||= verifySource;
     return next.promise;
   }
   const startedAt = Date.now(), prev = c?.key === key ? c.unknown : null;
   const version = reads.version = (reads.version ?? 0) + 1;
-  const flight = { key, startedAt };
-  const promise = queryOwnUsers(own, { beforePage }).then((list) => {
+  const flight = { key, startedAt, verifySource };
+  const promise = (async () => {
+    // 没确认账号时仍可给既有普通读路径供数，定价只能使用带来源的目录。
+    let identity = null;
+    if (verifySource) {
+      beforePage?.(1);
+      identity = await queryAccountIdentity(own, { redirect: "manual" }).catch(() => null);
+    }
+    const list = await queryOwnUsers(own, { beforePage, accountId: identity?.accountId });
     // 上一份里记着、还没过期、这次仍然没有的名字带过来，按这次发出的时间记（这次读取也确认了它们还对不上）
     const names = new Set(list.map((u) => u.username));
     const unknown = new Map([...(prev || [])].filter(([name, at]) => !names.has(name) && startedAt - at < UNKNOWN_USER_TTL_MS)
       .map(([name]) => [name, startedAt]));
-    const entry = { key, startedAt, list, unknown };
-    // 读的期间换了配置、又发出了更新的读取，这份就不写缓存
-    if (reads.version === version) rt._ownUsersCache = entry;
+    const entry = { key, namespaceKey: identity ? accountIdentityNamespaceKey(identity) : null, startedAt, list, unknown };
+    const currentOwn = rt.store?.list ? ownStationOf(rt) : own;
+    if (reads.version === version && currentOwn && ownUsersKey(currentOwn) === key) {
+      // 普通读取不额外探测身份，也不会覆盖仍有效的定价目录。
+      const verified = cachedOwnUsers(verifiedOwnUsers(rt._ownUsersCache), key);
+      if (!identity && verified) entry.verified = verified;
+      rt._ownUsersCache = entry;
+    }
     return entry;
-  }).finally(() => { if (reads[lane] === flight) reads[lane] = null; });
+  })().finally(() => { if (reads[lane] === flight) reads[lane] = null; });
   flight.promise = promise;
   reads[lane] = flight;
   return promise;
 }
 
 export async function getOwnUsers(rt, own, { since = 0, beforePage } = {}) {
-  return (await readOwnUsers(rt, own, since, beforePage)).list;
+  return (await readOwnUsers(rt, own, since, beforePage, Boolean(rt.store?.list))).list;
 }
 
 export function normalizeCostUrl(url) {
@@ -191,15 +217,16 @@ export function seedOwnChannelList(rt, own, list) {
   rt._ownChannelsCache = { at: Date.now(), stationId: own.id, key: ownChannelsKey(own), list };
 }
 // 缓存里还新鲜的列表（站点、地址、令牌版本都对得上）；没有是 null
-export function sharedOwnChannelList(rt, own) {
+export function sharedOwnChannelList(rt, own, { requireSource = false } = {}) {
   const cc = rt._ownChannelsCache;
-  return cc?.list && cc.stationId === own.id && (cc.key == null || cc.key === ownChannelsKey(own)) && Date.now() - cc.at <= OWN_CHANNELS_TTL_MS ? cc.list : null;
+  return cc?.list && cc.stationId === own.id && (cc.key === ownChannelsKey(own) || !requireSource && cc.key == null) &&
+    Date.now() - cc.at <= OWN_CHANNELS_TTL_MS ? cc.list : null;
 }
 export async function ownChannelList(rt, own, { beforeRead = null, refresh = false } = {}) {
   const shared = sharedOwnChannelList(rt, own);
   if (shared && !refresh) return shared;
   beforeRead?.();
-  const list = await queryOwnChannels(own);
+  const list = await queryOwnChannels(own, { fresh: refresh });
   seedOwnChannelList(rt, own, list);
   return list;
 }

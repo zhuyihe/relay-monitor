@@ -1,6 +1,8 @@
 // 分组定价前端类型与纯计算：人民币单价与倍率双向换算、按差额联动、保底拉齐与待提交变更整理。
 
 export const MAX_WRITABLE_RATIO = 1000;
+export const DEFAULT_REGISTER_RATIO = 10;
+export const MAX_USER_GROUP_NAME_LEN = 64;
 const EPS = 1e-9;
 
 export type CostSource = {
@@ -58,8 +60,8 @@ export type UserGroupMeta = {
 };
 
 export type GroupPricingChange = {
-  target: "public" | "override";
-  channelGroup: string;
+  target: "public" | "override" | "user_group_register";
+  channelGroup: string | null;
   userGroup: string | null;
   action: "set" | "remove";
   beforeRatio: number | null;
@@ -101,6 +103,80 @@ export type RollbackPreview = {
   channelGroup: string | null;
   changes: GroupPricingChange[];
   conflicts: RollbackConflict[];
+  retainedUserGroups?: string[];
+};
+
+export type AssignUserPreviewUser = {
+  id: number;
+  username: string;
+  displayName: string;
+  currentGroup: string;
+  status: number;
+};
+
+export type GroupOverridePair = {
+  channelGroup: string;
+  ratio: number;
+};
+
+export type AssignUserPreview = {
+  ok: true;
+  sellRate?: number;
+  user: AssignUserPreviewUser;
+  toGroup: string;
+  alreadyInGroup: boolean;
+  oldGroupOverrides: GroupOverridePair[];
+  oldGroupOverrideCount: number;
+  targetGroupOverrides: GroupOverridePair[];
+  targetGroupOverrideCount: number;
+  targetHasEnabledChannel: boolean | null;
+  userPreviewHash: string | null;
+  previewExpiresAtMs: number | null;
+};
+
+export type UserAssignmentStatus = "pending" | "applied" | "applied_post_error" | "unchanged" | "unverified";
+
+export type UserAssignmentRecord = {
+  id: number;
+  stationId: string;
+  userId: number;
+  username: string;
+  actor: string;
+  fromGroup: string;
+  toGroup: string;
+  observedGroup: string | null;
+  pricingRevisionId: number | null;
+  note: string | null;
+  status: UserAssignmentStatus;
+  resultCode: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+};
+
+export type CreateGroupOverrideRow = {
+  channelGroup: string;
+  priceText: string;
+};
+
+export type CreateGroupPreviewItem = {
+  channelGroup: string;
+  publicPriceCny: number | null;
+  afterRatio: number;
+  afterPriceCny: number;
+  diffFromPublicCny: number | null;
+  costMaxCny: number | null;
+  marginCny: number | null;
+  belowCost: boolean;
+};
+
+export type CreateGroupPlan = {
+  userGroup: string;
+  registerRatio: number | null;
+  items: CreateGroupPreviewItem[];
+  changes: Array<{ channelGroup: string; action: "set"; ratio: number }>;
+  errors: string[];
+  belowCostCount: number;
+  floorCny: number | null;
 };
 
 export type CustomerSearchHit = {
@@ -192,6 +268,7 @@ export type GroupPricingData = {
     belowCostEntryCount: number;
   };
   userGroups: UserGroupMeta[];
+  assignableUserGroups?: string[];
   channelGroups: ChannelGroupPricing[];
 };
 
@@ -784,4 +861,142 @@ export function buildUserGroupDraftPlan(
     changes,
     floorCny: enforcedFloorCny,
   };
+}
+
+const RESERVED_USER_GROUP_NAMES = new Set(["default", "auto"]);
+const INVALID_GROUP_CHAR_RE = /[,\p{Cc}]/u;
+
+export function validateNewUserGroupName(raw: string, existingNames?: Set<string>): string | null {
+  const name = String(raw ?? "").trim();
+  if (!name) return "请填写新客户组名称";
+  if ([...name].length > MAX_USER_GROUP_NAME_LEN) return `新客户组名称不能超过 ${MAX_USER_GROUP_NAME_LEN} 个字符`;
+  if (INVALID_GROUP_CHAR_RE.test(name)) return "新客户组名称不能包含逗号或控制字符";
+  if (RESERVED_USER_GROUP_NAMES.has(name)) return "该名称为系统保留分组名，请换一个名称";
+  if (existingNames?.has(name)) return "该名称已存在，请换一个未占用的客户组名称";
+  return null;
+}
+
+export function suggestCustomerGroupName(username: string, existingNames: Set<string>): string {
+  const cleaned = String(username ?? "")
+    .trim()
+    .replaceAll(",", "_")
+    .replace(/\p{Cc}/gu, "");
+  if (!cleaned) return "";
+  const base = RESERVED_USER_GROUP_NAMES.has(cleaned) ? `${cleaned}_custom` : cleaned;
+  const clip = (s: string, max = MAX_USER_GROUP_NAME_LEN) => [...s].slice(0, max).join("");
+  const candidate = clip(base);
+  if (!existingNames.has(candidate) && !RESERVED_USER_GROUP_NAMES.has(candidate)) return candidate;
+  for (let i = 2; i <= 99; i++) {
+    const suffix = `_${i}`;
+    const next = `${clip(base, MAX_USER_GROUP_NAME_LEN - suffix.length)}${suffix}`;
+    if (!existingNames.has(next)) return next;
+  }
+  return candidate;
+}
+
+export function parseRegisterRatio(raw: string): number | null {
+  const parsed = parsePositiveNumber(raw);
+  if (parsed == null || parsed > MAX_WRITABLE_RATIO) return null;
+  const rounded = roundRatio(parsed);
+  if (rounded <= 0 || Math.abs(parsed - rounded) > 1e-12) return null;
+  return rounded;
+}
+
+// 校验新建客户专属组第一步输入并生成预览计划（复用 6 位倍率与人民币换算规则；保底价仅校验专属价）。
+export function buildCreateCustomerGroupPlan(
+  input: {
+    userGroupText: string;
+    registerRatioText: string;
+    floorPriceText?: string;
+    rows: CreateGroupOverrideRow[];
+  },
+  sellRate: number,
+  channelMap: Map<string, ChannelGroupPricing>,
+  existingNames: Set<string>,
+): CreateGroupPlan {
+  const errors: string[] = [];
+  const userGroup = String(input.userGroupText ?? "").trim();
+  const nameErr = validateNewUserGroupName(userGroup, existingNames);
+  if (nameErr) errors.push(nameErr);
+
+  const registerRatio = parseRegisterRatio(input.registerRatioText);
+  if (registerRatio == null) {
+    errors.push(`分组注册倍率须大于 0、不超过 ${MAX_WRITABLE_RATIO}，且最多保留 6 位小数`);
+  }
+
+  const floorRaw = String(input.floorPriceText ?? "").trim();
+  const floorCny = floorRaw ? parsePositiveNumber(floorRaw) : null;
+  if (floorRaw && floorCny == null) errors.push("保底价须为大于 0 的数字");
+
+  const items: CreateGroupPreviewItem[] = [];
+  const changes: Array<{ channelGroup: string; action: "set"; ratio: number }> = [];
+  const seen = new Set<string>();
+
+  if (input.rows.length === 0) {
+    errors.push("请至少添加一个渠道分组的专属价");
+  } else if (input.rows.length > 200) {
+    errors.push("一次最多绑定 200 个渠道分组的专属价");
+  }
+
+  for (const row of input.rows) {
+    const cgName = String(row.channelGroup ?? "").trim();
+    if (!cgName || seen.has(cgName)) {
+      errors.push(`渠道分组「${cgName || "未命名"}」重复或无效`);
+      continue;
+    }
+    seen.add(cgName);
+    const cg = channelMap.get(cgName);
+    if (!cg) {
+      errors.push(`渠道分组「${cgName}」不是当前已启用的渠道分组`);
+      continue;
+    }
+    const parsed = parsePositiveNumber(row.priceText);
+    if (parsed == null) {
+      errors.push(`渠道分组「${cgName}」的专属价须为大于 0 的数字`);
+      continue;
+    }
+    const nextRatio = ratioFromPriceCny(parsed, sellRate);
+    if (nextRatio == null) {
+      errors.push(`渠道分组「${cgName}」折算倍率超出允许范围`);
+      continue;
+    }
+    const actualPrice = priceFromRatio(nextRatio, sellRate)!;
+    const publicPriceCny = cg.publicPriceCny;
+    const diffFromPublicCny = publicPriceCny != null ? roundPrice(actualPrice - publicPriceCny) : null;
+    const costMaxCny = cg.cost.maxCny;
+    const marginCny = costMaxCny != null ? roundPrice(actualPrice - costMaxCny) : null;
+    const belowCost = marginCny != null && marginCny < -1e-6;
+    changes.push({ channelGroup: cgName, action: "set", ratio: nextRatio });
+    items.push({
+      channelGroup: cgName,
+      publicPriceCny,
+      afterRatio: nextRatio,
+      afterPriceCny: actualPrice,
+      diffFromPublicCny,
+      costMaxCny,
+      marginCny,
+      belowCost,
+    });
+  }
+
+  const enforcedFloorCny =
+    floorCny != null && items.length > 0 && items.every((item) => item.afterPriceCny + 1e-9 >= floorCny)
+      ? floorCny
+      : null;
+
+  return {
+    userGroup,
+    registerRatio,
+    items,
+    changes,
+    errors,
+    belowCostCount: items.filter((item) => item.belowCost).length,
+    floorCny: enforcedFloorCny,
+  };
+}
+
+// 仅当存在已实际写入的非注册类价格变更时，才允许发起价格恢复。
+export function hasRevertibleChanges(rev: GroupPricingRevision): boolean {
+  if (rev.status !== "applied" && rev.status !== "partial") return false;
+  return rev.changes.some((ch) => ch.target !== "user_group_register" && ch.applied === true);
 }

@@ -72,6 +72,7 @@ function makeSite(t, users, { rules = {}, settings = {}, channels = [{ id: "c1",
     if (site.hard) return { status: 500, text: async () => "{}" };
     const reply = (data) => ({ status: 200, text: async () => JSON.stringify({ success: true, data }) });
     const soft = { status: 200, text: async () => JSON.stringify({ success: false, message: "busy" }) };
+    if (url.pathname === "/api/user/self") return reply({ id: Number(own.userId || 99) });
     if (url.pathname === "/api/user/") {
       if (site.soft) return soft;
       return reply({ total: site.users.length, items: site.users.map((user) => ({ id: user.id, username: user.username, display_name: "", role: user.role, status: user.status, quota: Math.round(user.balance * QUOTA_PER_UNIT), used_quota: Math.round(usedOf(user) * QUOTA_PER_UNIT), group: user.group || "default", created_at: Math.floor((user.createdAt ?? START - 200 * 24 * H) / 1000) })) });
@@ -133,11 +134,11 @@ const crowd = (extra = {}) => [
   ...(extra.users || []),
 ];
 
-test("第一轮：给非管理员用户记余额快照、读最近 3 小时用量、回补 3 天；对用户 New API 的请求：用户列表 1 + data/users 4", async (t) => {
+test("第一轮给普通用户记余额，读账号身份和名单，再读最近用量及回补三天", async (t) => {
   const f = makeSite(t, crowd());
   const out = await f.step();
   assert.deepEqual([out.snapshots, out.errors.length, out.backfill.steps], [14, 0, 3], "管理员不记");
-  assert.equal(f.count("/api/user/"), 1);
+  assert.deepEqual(f.site.requests.filter(path => path.startsWith("/api/user/")), ["/api/user/self", "/api/user/"]);
   assert.equal(f.count("/api/data/users?recent"), 1);
   assert.equal(f.count("/api/data/users?day"), 3);
   const points = await f.store.listBalancePoints("own1", 0);
@@ -179,7 +180,7 @@ test("迟到的十分钟同步不会覆盖分钟同步写入的同一小时", as
   assert.equal(rt._userOpsToday.rows[0].quota, 500);
 });
 
-test("回补 90 天：每轮最多 3 个请求，30 轮补完；补完以后每轮只剩用户列表 + 最近 3 小时两个请求；回补期间页面写补全进度", async (t) => {
+test("回补 90 天：每轮最多补三天，30 轮补完；之后只读账号、名单和最近用量", async (t) => {
   const f = makeSite(t, crowd());
   const progress = [];
   for (let run = 1; run <= 30; run += 1) { await f.step(); progress.push(f.ops.getView().backfill); }
@@ -192,7 +193,7 @@ test("回补 90 天：每轮最多 3 个请求，30 轮补完；补完以后每�
   assert.equal(f.count("/api/data/users?day"), 90, "一天一个请求，共 90 个");
   const before = f.site.requests.length;
   await f.step();
-  assert.deepEqual(f.site.requests.slice(before), ["/api/user/", "/api/data/users?recent"]);
+  assert.deepEqual(f.site.requests.slice(before), ["/api/user/self", "/api/user/", "/api/data/users?recent"]);
 });
 
 test("已经补完 60 天的站升级以后：目标往前挪到 90 天，从补到的地方接着往前补 30 天（一天一个请求，不重补前 60 天），提醒不被拦", async (t) => {
@@ -885,7 +886,7 @@ test("一直在充小额：余额每小时都在涨、预计天数一直在提�
 test("手动首次同步只读名单，重启仍能看到名单和余额，历史统计每 10 分钟更新", async (t) => {
   const f = makeSite(t, crowd());
   assert.deepEqual(await f.ops.syncDirectory(), {});
-  assert.deepEqual(f.site.requests, ["/api/user/"]);
+  assert.deepEqual(f.site.requests, ["/api/user/self", "/api/user/"]);
   assert.equal(f.store.calls.listUsageHours, 0);
   const directory = await f.store.getDirectory(own.id);
   assert.equal(directory.at, f.clock.now);
@@ -902,14 +903,14 @@ test("手动首次同步只读名单，重启仍能看到名单和余额，历�
   await localUsersPage(restarted, restartedOps, f.store, { now: f.clock.now });
   assert.equal(readDirectory.mock.callCount(), 1, "连续读取冷启动页面只查一次目录");
   assert.equal(f.store.calls.listUsageHours, 0, "冷首屏不读小时表");
-  assert.deepEqual(f.site.requests, ["/api/user/"]);
+  assert.deepEqual(f.site.requests, ["/api/user/self", "/api/user/"]);
 
   await f.step();
   const after = f.site.requests.length;
   assert.equal((await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now })).basicOnly, undefined);
   f.clock.now += 5 * MIN;
   assert.equal((await f.ops.runOnce()).liveOnly, true);
-  assert.deepEqual(f.site.requests.slice(after), ["/api/user/", "/api/data/users?day"]);
+  assert.deepEqual(f.site.requests.slice(after), ["/api/user/self", "/api/user/", "/api/data/users?day"]);
   f.clock.now += 5 * MIN;
   assert.equal((await f.ops.runOnce()).backfill.steps, 3);
 });
@@ -945,7 +946,7 @@ test("余额按刷新间隔自动更新，绕过旧名单缓存，首页和客�
   assert.deepEqual(await f.ops.runOnce(), { skipped: "interval" });
   f.clock.now += 15000;
   assert.equal((await f.ops.runOnce()).liveOnly, true);
-  assert.deepEqual(f.site.requests.slice(before), ["/api/user/", "/api/data/users?day"], "批量读取名单和今日消费，不触发历史回补");
+  assert.deepEqual(f.site.requests.slice(before), ["/api/user/self", "/api/user/", "/api/data/users?day"], "批量读取名单和今日消费，不触发历史回补");
   const page = await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now });
   assert.equal(page.users.find((item) => item.id === 1).balanceUsd, 123.45);
   assert.equal(page.balanceSyncedMs, f.clock.now);
@@ -980,7 +981,7 @@ test("今天消费和余额自动同步：更新排名、今日合计和详情�
   assert.equal(page.todaySyncedMs, f.clock.now);
   assert.equal(page.summary.todayCost, page.users.reduce((sum, row) => sum + row.today, 0));
   assert.equal(f.store.calls.listUsageHours, historyReads);
-  assert.equal(f.site.requests.length - before, 2, "用户数量不改变这一轮批量请求的数量");
+  assert.equal(f.site.requests.length - before, 3, "用户数量不改变这一轮批量请求的数量");
   const detail = await userDetail(f.rt, f.ops, f.store, 2, { now: f.clock.now });
   assert.equal(detail.user.today, rows[0].today);
 });
@@ -1040,7 +1041,7 @@ test("重点用户余额用完：一分钟后的自动余额轮询当轮提醒�
   assert.equal(out.alerts.pushed, 1);
   assert.equal(f.sent.length, 1);
   assert.match(f.sent[0].title, /余额用完/);
-  assert.deepEqual(f.site.requests.slice(before), ["/api/user/", "/api/data/users?day"]);
+  assert.deepEqual(f.site.requests.slice(before), ["/api/user/self", "/api/user/", "/api/data/users?day"]);
   assert.equal(f.store.calls.listUsageHours, reads);
   const page = await localUsersPage(f.rt, f.ops, f.store, { now: f.clock.now });
   assert.equal(page.users.find((item) => item.id === 1).status, "empty");

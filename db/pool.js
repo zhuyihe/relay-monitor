@@ -34,10 +34,10 @@ async function addColumnIfMissing(db, table, column, definition) {
   }
 }
 
-async function addIndexIfMissing(db, table, index, definition) {
+async function addIndexIfMissing(db, table, index, definition, { unique = false } = {}) {
   if (await hasIndex(db, table, index)) return;
   try {
-    await db.query(`ALTER TABLE ${table} ADD INDEX ${index} ${definition}`);
+    await db.query(`ALTER TABLE ${table} ADD ${unique ? "UNIQUE " : ""}INDEX ${index} ${definition}`);
   } catch (err) {
     if (err?.code !== "ER_DUP_KEYNAME" || !(await hasIndex(db, table, index))) throw err;
   }
@@ -332,6 +332,29 @@ export async function ensureSchema(pool) {
     await pool.query(`ALTER TABLE group_pricing_revisions
       MODIFY COLUMN channel_group VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin DEFAULT NULL`);
   }
+  await pool.query(`CREATE TABLE IF NOT EXISTS group_pricing_user_assignments (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL,
+    own_namespace_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    user_id BIGINT NOT NULL,
+    username VARCHAR(128) NOT NULL,
+    actor VARCHAR(128) NOT NULL,
+    from_group VARCHAR(64) NOT NULL,
+    to_group VARCHAR(64) NOT NULL,
+    observed_group VARCHAR(64) NULL,
+    pricing_revision_id BIGINT NULL,
+    preview_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    note VARCHAR(128) NULL,
+    status VARCHAR(24) NOT NULL,
+    result_code VARCHAR(48) NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    KEY idx_gpua_history (station_id, own_namespace_key, id),
+    KEY idx_gpua_pending (station_id, own_namespace_key, user_id, status, observed_group, id),
+    UNIQUE KEY uk_gpua_preview (station_id, own_namespace_key, preview_hash)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin`);
+  await addColumnIfMissing(pool, "group_pricing_user_assignments", "preview_hash", "CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL");
+  await addIndexIfMissing(pool, "group_pricing_user_assignments", "uk_gpua_preview", "(station_id, own_namespace_key, preview_hash)", { unique: true });
   await pool.query(`CREATE TABLE IF NOT EXISTS reconciliation_alert_state (
     rule_id VARCHAR(32) NOT NULL,
     event_code VARCHAR(64) NOT NULL,

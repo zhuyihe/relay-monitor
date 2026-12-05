@@ -35,6 +35,12 @@
 
 本地 Docker 构建排除 `.env`、`.env.*` 和 `server.md`；公开的 `.env.example` 可以保留。构建阶段不应包含真实数据库或部署凭证。
 
+## 从定价管理切换用户分组
+
+此功能默认关闭。上线前在非生产 New API `v1.0.0-rc.51` 的管理入口实际建组、写入专属价，重载配置后确认两张倍率表仍保留改动，且 `GroupRatio`、`GroupGroupRatio` 与各自存在的 `group_ratio_setting.*` 别名读回一致。别名冲突会阻止定价操作，须先处理主站配置再启用。使用控制台定价期间，倍率表只由一个 `relay-monitor` 实例写入，暂停在 New API 后台及其他工具直接改倍率，避免并发写整表时覆盖彼此的改动。入口后的 New API 节点应使用相同版本；在主站升级、回退或更换管理入口前先关闭换组，重新验证后再开启。
+
+使用 Compose 时，在 `relay-monitor` 服务的 `environment` 下加入 `GROUP_PRICING_USER_ASSIGN_ENABLED=${GROUP_PRICING_USER_ASSIGN_ENABLED:-0}`，在同目录 `.env` 中设为 `GROUP_PRICING_USER_ASSIGN_ENABLED=1` 并重建应用容器。直接运行时将同名变量传给控制台进程。访问令牌还需 `user:write`，开启前用测试用户确认换组后余额保持、登录会话按预期失效。关闭换组仍可新建客户组和设置专属价。
+
 ## 登录信息加密
 
 配置 `RELAY_SECRET_KEY` 后，上游的令牌、Key、密码、登录邮箱（连同余额记录里的账号名），通知方式的密钥（Bot Token、Webhook 地址、SMTP 密码等），以及签登录 Cookie 用的会话密钥、算账单身份用的密钥，都用 AES-256-GCM 加密后存进 MySQL。没配时照旧明文保存，启动日志和「系统设置」页顶会提醒。

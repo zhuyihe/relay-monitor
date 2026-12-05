@@ -7,14 +7,19 @@ import {
   applyUserGroupBatchDelta,
   applyUserGroupCostFloor,
   applyUserGroupFloor,
+  buildCreateCustomerGroupPlan,
   buildDraftPlan,
   buildUserGroupDraftPlan,
   buildUserGroupViews,
+  hasRevertibleChanges,
   initGroupDraft,
   initUserGroupDraft,
+  parseRegisterRatio,
   pickInitialGroup,
   pickInitialUserGroup,
   ratioFromPriceCny,
+  suggestCustomerGroupName,
+  validateNewUserGroupName,
 } from "./pricing-format.ts";
 
 const sampleGroup = {
@@ -174,4 +179,122 @@ test("按客户视角批量加减、自定义保底与恢复公开价正确生�
   const removed = { ...floored, overrides: { "claude-pro": { ...floored.overrides["claude-pro"], action: "remove" } } };
   const rmPlan = buildUserGroupDraftPlan(vipA, removed, 3, chMap);
   assert.deepEqual(rmPlan.changes, [{ channelGroup: "claude-pro", action: "remove" }]);
+});
+
+test("第二阶段：新建客户组名校验、建议名生成、注册倍率与建组计划", () => {
+  const existing = new Set(["vip_a", "claude-pro", "alice"]);
+  assert.ok(validateNewUserGroupName("", existing));
+  assert.ok(validateNewUserGroupName("bad,name", existing));
+  assert.ok(validateNewUserGroupName("bad\u0085ctrl", existing));
+  assert.ok(validateNewUserGroupName("default", existing));
+  assert.ok(validateNewUserGroupName("auto", existing));
+  assert.equal(validateNewUserGroupName("Auto", existing), null);
+  assert.ok(validateNewUserGroupName("vip_a", existing));
+  assert.ok(validateNewUserGroupName("x".repeat(65), existing));
+  assert.equal(validateNewUserGroupName("😀".repeat(64), existing), null);
+  assert.equal(validateNewUserGroupName("Client_A", existing), null);
+
+  assert.equal(suggestCustomerGroupName("alice", existing), "alice_2");
+  assert.equal(suggestCustomerGroupName("default", existing), "default_custom");
+  assert.equal(suggestCustomerGroupName("bob,1", existing), "bob_1");
+
+  assert.equal(parseRegisterRatio("10"), 10);
+  assert.equal(parseRegisterRatio("0.123456"), 0.123456);
+  assert.equal(parseRegisterRatio("0.1234567"), null);
+  assert.equal(parseRegisterRatio("1e-13"), null);
+  assert.equal(parseRegisterRatio("1001"), null);
+  assert.equal(parseRegisterRatio("0"), null);
+
+  const chMap = new Map([[sampleGroup.name, sampleGroup]]);
+  const plan = buildCreateCustomerGroupPlan(
+    {
+      userGroupText: "client_new",
+      registerRatioText: "10",
+      rows: [{ channelGroup: "claude-pro", priceText: "1.5" }],
+    },
+    2,
+    chMap,
+    existing,
+  );
+  assert.deepEqual(plan.errors, []);
+  assert.equal(plan.userGroup, "client_new");
+  assert.equal(plan.registerRatio, 10);
+  assert.equal(plan.belowCostCount, 1);
+  assert.deepEqual(plan.changes, [{ channelGroup: "claude-pro", action: "set", ratio: 0.75 }]);
+  assert.equal(plan.items[0].diffFromPublicCny, -0.1);
+  assert.equal(plan.items[0].marginCny, -0.2);
+
+  const badPlan = buildCreateCustomerGroupPlan(
+    {
+      userGroupText: "client_new",
+      registerRatioText: "10",
+      rows: [],
+    },
+    2,
+    chMap,
+    existing,
+  );
+  assert.ok(badPlan.errors.length > 0);
+});
+
+test("第二阶段：仅包含注册项或无已写入专属价的记录隐藏回滚按钮", () => {
+  const baseRev = {
+    id: 1,
+    stationId: "own",
+    channelGroup: null,
+    actor: "admin",
+    kind: "apply",
+    sourceRevisionId: null,
+    sellRate: 2,
+    sellRateConfigured: true,
+    floorCny: null,
+    summary: "新建",
+    status: "applied",
+    changes: [
+      {
+        target: "user_group_register",
+        channelGroup: null,
+        userGroup: "client_new",
+        action: "set",
+        beforeRatio: null,
+        afterRatio: 10,
+        beforePriceCny: null,
+        afterPriceCny: null,
+        effectiveAfterPriceCny: null,
+        applied: true,
+      },
+    ],
+    errorMessage: null,
+    createdAtMs: 1,
+    updatedAtMs: 1,
+  };
+  assert.equal(hasRevertibleChanges(baseRev), false);
+  assert.equal(
+    hasRevertibleChanges({
+      ...baseRev,
+      changes: [
+        ...baseRev.changes,
+        {
+          target: "override",
+          channelGroup: "claude-pro",
+          userGroup: "client_new",
+          action: "set",
+          beforeRatio: null,
+          afterRatio: 0.75,
+          beforePriceCny: null,
+          afterPriceCny: 1.5,
+          effectiveAfterPriceCny: 1.5,
+          applied: true,
+        },
+      ],
+    }),
+    true,
+  );
+  assert.equal(
+    hasRevertibleChanges({
+      ...baseRev,
+      status: "unchanged",
+    }),
+    false,
+  );
 });

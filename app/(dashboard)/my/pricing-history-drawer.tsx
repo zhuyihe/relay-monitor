@@ -1,6 +1,6 @@
 "use client";
 // 改价记录抽屉：按时间查看每次从控制台发起的改价与恢复，支持预检逐项冲突后再安全恢复。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Drawer, Grid, Modal } from "antd";
 import { api } from "../../../lib/client";
 import type { ApiError } from "../../../lib/client";
@@ -10,11 +10,18 @@ import { ErrorDetail } from "../../components/error-detail";
 import { StatusText } from "../../components/status";
 import type { Level } from "../../components/status";
 import { PRICING_COPY as C } from "./pricing-copy";
-import { formatPriceCny, formatRatioText } from "./pricing-format";
-import type { GroupPricingData, GroupPricingRevision, RollbackPreview } from "./pricing-format";
+import { EMPTY } from "../../../lib/format";
+import { formatPriceCny, formatRatioText, hasRevertibleChanges } from "./pricing-format";
+import type {
+  GroupPricingData,
+  GroupPricingRevision,
+  RollbackPreview,
+  UserAssignmentRecord,
+} from "./pricing-format";
 
 const STATUS_LEVEL: Record<string, Level> = {
   applied: "good",
+  applied_post_error: "warn",
   partial: "warn",
   unverified: "warn",
   pending: "info",
@@ -27,25 +34,39 @@ export function PricingHistoryDrawer({
   channelGroup,
   baseHash,
   tz,
+  refreshKey = 0,
   onClose,
   onRolledBack,
+  onRevertAssignment,
   onNeedRefresh,
 }: {
   open: boolean;
   channelGroup: string | null;
   baseHash: string;
   tz: string;
+  refreshKey?: number;
   onClose: () => void;
-  onRolledBack: (nextData: GroupPricingData, revision: GroupPricingRevision) => void;
+  onRolledBack: (nextData: GroupPricingData, revision: GroupPricingRevision, retainedUserGroups?: string[]) => void;
+  onRevertAssignment?: (record: UserAssignmentRecord) => void;
   onNeedRefresh: () => void;
 }) {
   const phone = Grid.useBreakpoint().md === false;
+  const [tab, setTab] = useState<"pricing" | "assignments">("pricing");
   const [scope, setScope] = useState<"current" | "all">(channelGroup ? "current" : "all");
   const [revisions, setRevisions] = useState<GroupPricingRevision[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<{ text: string; raw?: string } | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+
+  // 切组记录
+  const [assignments, setAssignments] = useState<UserAssignmentRecord[]>([]);
+  const [assignHasMore, setAssignHasMore] = useState(false);
+  const [assignLoading, setAssignLoading] = useState(false);
+  const [assignDisabled, setAssignDisabled] = useState(false);
+  const [assignError, setAssignError] = useState<{ text: string; raw?: string } | null>(null);
+  const revReqSeq = useRef(0);
+  const assignReqSeq = useRef(0);
 
   // 回滚预检与确认态
   const [previewTarget, setPreviewTarget] = useState<GroupPricingRevision | null>(null);
@@ -55,6 +76,7 @@ export function PricingHistoryDrawer({
   const [rollingBack, setRollingBack] = useState(false);
 
   const loadList = useCallback(async (append = false, beforeId?: number) => {
+    const mine = ++revReqSeq.current;
     setLoading(true);
     setError(null);
     try {
@@ -62,24 +84,70 @@ export function PricingHistoryDrawer({
       if (scope === "current" && channelGroup) qs.set("channelGroup", channelGroup);
       if (append && beforeId != null) qs.set("beforeId", String(beforeId));
       const res = await api(`/api/group-pricing/revisions?${qs.toString()}`);
+      if (mine !== revReqSeq.current) return;
       const list = Array.isArray(res?.revisions) ? res.revisions : [];
       setRevisions((prev) => (append ? [...prev, ...list] : list));
       setHasMore(!!res?.hasMore);
     } catch (err: any) {
+      if (mine !== revReqSeq.current) return;
       const desc = describeError(err);
       setError({ text: desc.text, raw: err?.message || desc.raw });
     } finally {
-      setLoading(false);
+      if (mine === revReqSeq.current) setLoading(false);
     }
   }, [scope, channelGroup]);
+
+  const loadAssignments = useCallback(async (append = false, beforeId?: number) => {
+    const mine = ++assignReqSeq.current;
+    setAssignLoading(true);
+    setAssignDisabled(false);
+    setAssignError(null);
+    try {
+      const qs = new URLSearchParams({ limit: "20" });
+      if (append && beforeId != null) qs.set("beforeId", String(beforeId));
+      const res = await api(`/api/group-pricing/assignments?${qs.toString()}`);
+      if (mine !== assignReqSeq.current) return;
+      const list = Array.isArray(res?.assignments) ? res.assignments : [];
+      setAssignments((prev) => (append ? [...prev, ...list] : list));
+      setAssignHasMore(!!res?.hasMore);
+    } catch (err: any) {
+      if (mine !== assignReqSeq.current) return;
+      const e = err as ApiError;
+      if (e.code === "USER_ASSIGN_DISABLED") {
+        setAssignDisabled(true);
+        setAssignments([]);
+        setAssignHasMore(false);
+      } else {
+        const desc = describeError(e);
+        setAssignError({ text: desc.text, raw: e?.message || desc.raw });
+      }
+    } finally {
+      if (mine === assignReqSeq.current) setAssignLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!channelGroup && scope === "current") setScope("all");
   }, [channelGroup, scope]);
 
   useEffect(() => {
-    if (open) void loadList(false);
-  }, [open, loadList]);
+    if (!open) {
+      revReqSeq.current += 1;
+      assignReqSeq.current += 1;
+      return;
+    }
+    if (tab === "pricing") {
+      assignReqSeq.current += 1;
+      void loadList(false);
+    } else {
+      revReqSeq.current += 1;
+      void loadAssignments(false);
+    }
+    return () => {
+      revReqSeq.current += 1;
+      assignReqSeq.current += 1;
+    };
+  }, [open, tab, refreshKey, loadList, loadAssignments]);
 
   const startRollbackPreview = async (rev: GroupPricingRevision) => {
     setPreviewingId(rev.id);
@@ -90,7 +158,19 @@ export function PricingHistoryDrawer({
         body: { revisionId: rev.id, baseHash, dryRun: true },
       });
       setPreviewTarget(rev);
-      setPreviewData(res?.preview || null);
+      const pv = res?.preview || null;
+      setPreviewData(
+        pv
+          ? {
+            ...pv,
+            retainedUserGroups: Array.isArray(res?.retainedUserGroups)
+              ? res.retainedUserGroups
+              : Array.isArray(pv.retainedUserGroups)
+                ? pv.retainedUserGroups
+                : [],
+          }
+          : null,
+      );
     } catch (err: any) {
       const e = err as ApiError;
       if (e.code === "PRICING_STALE") {
@@ -119,11 +199,15 @@ export function PricingHistoryDrawer({
       setPreviewTarget(null);
       setPreviewData(null);
       if (res?.data && res?.revision) {
-        onRolledBack(res.data, res.revision);
+        onRolledBack(
+          res.data,
+          res.revision,
+          Array.isArray(res.retainedUserGroups) ? res.retainedUserGroups : undefined,
+        );
       } else {
         onNeedRefresh();
+        void loadList(false);
       }
-      void loadList(false);
     } catch (err: any) {
       const e = err as ApiError;
       if (e.code === "PRICING_ROLLBACK_CONFLICT" && Array.isArray(e.payload?.conflicts)) {
@@ -155,134 +239,256 @@ export function PricingHistoryDrawer({
         title={C.historyTitle}
       >
         <div className="jy-gp-history-bar">
-          <div className="jy-seg" role="tablist" aria-label="记录筛选">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={scope === "current"}
-              className={scope === "current" ? "is-active" : undefined}
-              onClick={() => setScope("current")}
-              disabled={!channelGroup}
-            >
-              {C.historyFilterCurrent}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={scope === "all"}
-              className={scope === "all" ? "is-active" : undefined}
-              onClick={() => setScope("all")}
-            >
-              {C.historyFilterAll}
-            </button>
+          <div className="jy-gp-history-tabs">
+            <div className="jy-seg" role="tablist" aria-label="记录类型">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "pricing"}
+                className={tab === "pricing" ? "is-active" : undefined}
+                onClick={() => setTab("pricing")}
+              >
+                {C.historyTabPricing}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "assignments"}
+                className={tab === "assignments" ? "is-active" : undefined}
+                onClick={() => setTab("assignments")}
+              >
+                {C.historyTabAssignments}
+              </button>
+            </div>
+            {tab === "pricing" && (
+              <div className="jy-seg" role="tablist" aria-label="记录筛选">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scope === "current"}
+                  className={scope === "current" ? "is-active" : undefined}
+                  onClick={() => setScope("current")}
+                  disabled={!channelGroup}
+                >
+                  {C.historyFilterCurrent}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scope === "all"}
+                  className={scope === "all" ? "is-active" : undefined}
+                  onClick={() => setScope("all")}
+                >
+                  {C.historyFilterAll}
+                </button>
+              </div>
+            )}
           </div>
-          <Button size="small" onClick={() => void loadList(false)} loading={loading}>刷新</Button>
+          <Button
+            size="small"
+            onClick={() => (tab === "pricing" ? void loadList(false) : void loadAssignments(false))}
+            loading={tab === "pricing" ? loading : assignLoading}
+          >
+            刷新
+          </Button>
         </div>
 
-        {error && (
-          <Alert
-            type="error"
-            showIcon
-            title={error.text}
-            description={error.raw ? <ErrorDetail raw={error.raw} /> : undefined}
-            style={{ marginBottom: 16 }}
-          />
-        )}
+        {tab === "pricing" ? (
+          <>
+            {error && (
+              <Alert
+                type="error"
+                showIcon
+                title={error.text}
+                description={error.raw ? <ErrorDetail raw={error.raw} /> : undefined}
+                style={{ marginBottom: 16 }}
+              />
+            )}
 
-        {!loading && revisions.length === 0 && !error ? (
-          <p className="jy-gp-empty">{C.historyEmpty}</p>
+            {!loading && revisions.length === 0 && !error ? (
+              <p className="jy-gp-empty">{C.historyEmpty}</p>
+            ) : (
+              <div className="jy-gp-rev-list">
+                {revisions.map((rev) => {
+                  const isOpen = expandedId === rev.id;
+                  const canRollback = hasRevertibleChanges(rev);
+                  const regChange = rev.changes.find((ch) => ch.target === "user_group_register");
+                  return (
+                    <article key={rev.id} className="jy-gp-rev-item">
+                      <div className="jy-gp-rev-head">
+                        <div className="jy-gp-rev-meta">
+                          <strong>
+                            {rev.channelGroup
+                              || (regChange?.userGroup
+                                ? C.historyCreateGroupTitle(regChange.userGroup)
+                                : rev.changes[0]?.userGroup
+                                  ? `客户组 · ${rev.changes[0].userGroup}`
+                                  : "跨分组改价")}
+                          </strong>
+                          <span className="jy-caption">
+                            {rev.kind === "rollback" ? C.historyKindRollback : C.historyKindApply} · {rev.actor} · {formatZonedTime(rev.createdAtMs, tz)}
+                          </span>
+                        </div>
+                        <StatusText level={STATUS_LEVEL[rev.status] || "muted"}>
+                          {C.statusLabel[rev.status] || rev.status}
+                        </StatusText>
+                      </div>
+                      <p className="jy-gp-rev-summary">{rev.summary}</p>
+                      {rev.errorMessage && (
+                        <div className="jy-gp-rev-err"><ErrorDetail raw={rev.errorMessage} /></div>
+                      )}
+                      <div className="jy-gp-rev-actions">
+                        <button
+                          type="button"
+                          className="jy-my-linkbtn jy-link"
+                          onClick={() => setExpandedId(isOpen ? null : rev.id)}
+                        >
+                          {isOpen ? "收起明细" : `查看 ${rev.changes.length} 项明细`}
+                        </button>
+                        {canRollback && (
+                          <Button
+                            size="small"
+                            loading={previewingId === rev.id}
+                            onClick={() => void startRollbackPreview(rev)}
+                          >
+                            {C.historyRollbackBtn}
+                          </Button>
+                        )}
+                      </div>
+                      {isOpen && (
+                        <table className="jy-gp-preview-table jy-gp-preview-table--compact jy-num">
+                          <thead>
+                            <tr>
+                              <th>对象</th>
+                              <th className="r">改价前</th>
+                              <th className="r">改价后</th>
+                              <th className="r">写入倍率</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rev.changes.map((ch, idx) => (
+                              <tr key={`${rev.id}:${idx}`}>
+                                <td>
+                                  {ch.target === "user_group_register"
+                                    ? C.historyRegisterItemLabel(ch.userGroup || "")
+                                    : ch.target === "public"
+                                      ? "公开价"
+                                      : rev.channelGroup == null
+                                        ? `${ch.channelGroup} · ${ch.userGroup}`
+                                        : ch.userGroup}
+                                </td>
+                                <td className="r">
+                                  {ch.target === "user_group_register" ? EMPTY : formatPriceCny(ch.beforePriceCny)}
+                                </td>
+                                <td className="r">
+                                  {ch.target === "user_group_register"
+                                    ? EMPTY
+                                    : ch.action === "remove"
+                                      ? `恢复公开（${formatPriceCny(ch.effectiveAfterPriceCny)}）`
+                                      : formatPriceCny(ch.afterPriceCny)}
+                                </td>
+                                <td className="r">
+                                  {ch.action === "remove" ? "移除专属项" : formatRatioText(ch.afterRatio)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+
+            {hasMore && (
+              <div className="jy-gp-load-more">
+                <Button
+                  loading={loading}
+                  onClick={() => void loadList(true, revisions[revisions.length - 1]?.id)}
+                >
+                  {C.historyLoadMore}
+                </Button>
+              </div>
+            )}
+          </>
         ) : (
-          <div className="jy-gp-rev-list">
-            {revisions.map((rev) => {
-              const isOpen = expandedId === rev.id;
-              const canRollback = (rev.status === "applied" || rev.status === "partial") && rev.changes.length > 0;
-              return (
-                <article key={rev.id} className="jy-gp-rev-item">
-                  <div className="jy-gp-rev-head">
-                    <div className="jy-gp-rev-meta">
-                      <strong>
-                        {rev.channelGroup
-                          || (rev.changes[0]?.userGroup ? `客户组 · ${rev.changes[0].userGroup}` : "跨分组改价")}
-                      </strong>
-                      <span className="jy-caption">
-                        {rev.kind === "rollback" ? C.historyKindRollback : C.historyKindApply} · {rev.actor} · {formatZonedTime(rev.createdAtMs, tz)}
-                      </span>
-                    </div>
-                    <StatusText level={STATUS_LEVEL[rev.status] || "muted"}>
-                      {C.statusLabel[rev.status] || rev.status}
-                    </StatusText>
-                  </div>
-                  <p className="jy-gp-rev-summary">{rev.summary}</p>
-                  {rev.errorMessage && (
-                    <div className="jy-gp-rev-err"><ErrorDetail raw={rev.errorMessage} /></div>
-                  )}
-                  <div className="jy-gp-rev-actions">
-                    <button
-                      type="button"
-                      className="jy-my-linkbtn jy-link"
-                      onClick={() => setExpandedId(isOpen ? null : rev.id)}
-                    >
-                      {isOpen ? "收起明细" : `查看 ${rev.changes.length} 项明细`}
-                    </button>
-                    {canRollback && (
-                      <Button
-                        size="small"
-                        loading={previewingId === rev.id}
-                        onClick={() => void startRollbackPreview(rev)}
-                      >
-                        {C.historyRollbackBtn}
-                      </Button>
-                    )}
-                  </div>
-                  {isOpen && (
-                    <table className="jy-gp-preview-table jy-gp-preview-table--compact jy-num">
-                      <thead>
-                        <tr>
-                          <th>对象</th>
-                          <th className="r">改价前</th>
-                          <th className="r">改价后</th>
-                          <th className="r">写入倍率</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {rev.changes.map((ch, idx) => (
-                          <tr key={`${rev.id}:${idx}`}>
-                            <td>
-                              {ch.target === "public"
-                                ? "公开价"
-                                : rev.channelGroup == null
-                                  ? `${ch.channelGroup} · ${ch.userGroup}`
-                                  : ch.userGroup}
-                            </td>
-                            <td className="r">{formatPriceCny(ch.beforePriceCny)}</td>
-                            <td className="r">
-                              {ch.action === "remove"
-                                ? `恢复公开（${formatPriceCny(ch.effectiveAfterPriceCny)}）`
-                                : formatPriceCny(ch.afterPriceCny)}
-                            </td>
-                            <td className="r">
-                              {ch.action === "remove" ? "移除专属项" : formatRatioText(ch.afterRatio)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </article>
-              );
-            })}
-          </div>
-        )}
+          <>
+            {assignDisabled && (
+              <Alert
+                type="info"
+                showIcon
+                title={C.historyAssignDisabled}
+                style={{ marginBottom: 16 }}
+              />
+            )}
 
-        {hasMore && (
-          <div className="jy-gp-load-more">
-            <Button
-              loading={loading}
-              onClick={() => void loadList(true, revisions[revisions.length - 1]?.id)}
-            >
-              {C.historyLoadMore}
-            </Button>
-          </div>
+            {assignError && (
+              <Alert
+                type="error"
+                showIcon
+                title={assignError.text}
+                description={assignError.raw ? <ErrorDetail raw={assignError.raw} /> : undefined}
+                style={{ marginBottom: 16 }}
+              />
+            )}
+
+            {!assignLoading && !assignDisabled && assignments.length === 0 && !assignError ? (
+              <p className="jy-gp-empty">{C.historyAssignEmpty}</p>
+            ) : (
+              <div className="jy-gp-rev-list">
+                {assignments.map((rec) => {
+                  const canRevert =
+                    (rec.status === "applied" || rec.status === "applied_post_error")
+                    && rec.fromGroup !== rec.toGroup
+                    && !!onRevertAssignment;
+                  return (
+                    <article key={rec.id} className="jy-gp-rev-item">
+                      <div className="jy-gp-rev-head">
+                        <div className="jy-gp-rev-meta">
+                          <strong>{rec.username}</strong>
+                          <span className="jy-caption jy-num">ID {rec.userId}</span>
+                          <span className="jy-caption">
+                            {rec.actor} · {formatZonedTime(rec.createdAtMs, tz)}
+                          </span>
+                        </div>
+                        <StatusText level={STATUS_LEVEL[rec.status] || "muted"}>
+                          {C.assignStatusLabel[rec.status] || rec.status}
+                        </StatusText>
+                      </div>
+                      <div className="jy-gp-assign-arrow">
+                        <span className="jy-gp-group-chip">{rec.fromGroup}</span>
+                        <span className="jy-caption">→</span>
+                        <span className="jy-gp-group-chip is-target">{rec.toGroup}</span>
+                        {rec.observedGroup && rec.observedGroup !== rec.toGroup && (
+                          <span className="jy-caption">主站实读：{rec.observedGroup}</span>
+                        )}
+                      </div>
+                      {rec.note && <p className="jy-gp-rev-summary">{rec.note}</p>}
+                      {canRevert && (
+                        <div className="jy-gp-rev-actions">
+                          <Button size="small" onClick={() => onRevertAssignment!(rec)}>
+                            {C.revertAssignmentBtn}
+                          </Button>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+
+            {assignHasMore && (
+              <div className="jy-gp-load-more">
+                <Button
+                  loading={assignLoading}
+                  onClick={() => void loadAssignments(true, assignments[assignments.length - 1]?.id)}
+                >
+                  {C.historyLoadMore}
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </Drawer>
 
@@ -319,6 +525,15 @@ export function PricingHistoryDrawer({
               showIcon
               title={rollbackErr.text}
               description={rollbackErr.raw ? <ErrorDetail raw={rollbackErr.raw} /> : undefined}
+            />
+          )}
+
+          {previewData && previewData.retainedUserGroups && previewData.retainedUserGroups.length > 0 && (
+            <Alert
+              type="info"
+              showIcon
+              title={C.rollbackRetainedTitle}
+              description={C.rollbackRetainedDesc(previewData.retainedUserGroups)}
             />
           )}
 

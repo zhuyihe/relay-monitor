@@ -44,4 +44,49 @@ export function defineGroupPricingStoreContract(name, createStore) {
       await store.deleteStation(otherStation);
     }
   });
+
+  test(`${name} 切组记录独立分页，未结按用户和来源查找，删站清除两类记录`, async () => {
+    const store = await createStore();
+    const stationId = "pricing-assignment-contract", namespaceKey = "a".repeat(64), otherNamespace = "b".repeat(64);
+    const otherStation = `${stationId}-other`;
+    const input = { stationId, namespaceKey, userId: 11, username: "alice", actor: "tester", fromGroup: "default", toGroup: "Gold", createdAtMs: 1234 };
+    const filter = { stationId, namespaceKey };
+    try {
+      const previewHash = "f".repeat(64);
+      const first = await store.createAssignment({ ...input, pricingRevisionId: 25, previewHash, note: "调整" });
+      assert.deepEqual(await store.getAssignment(first.id), first);
+      assert.deepEqual(await store.listAssignments(filter), [first]);
+      assert.equal(first.status, "pending");
+      assert.equal(first.observedGroup, null);
+      assert.equal(first.resultCode, null);
+      const missing = { observedGroup: null, status: "unverified", resultCode: "USER_ASSIGN_UNVERIFIED", updatedAtMs: 1235 };
+      await store.updateAssignment(first.id, missing);
+      assert.deepEqual(await store.latestPendingAssignment(stationId, namespaceKey, 11), { ...first, ...missing });
+      const next = await store.createAssignment(input);
+      const anotherUser = await store.createAssignment({ ...input, userId: 12 });
+      const otherSource = await store.createAssignment({ ...input, namespaceKey: otherNamespace, previewHash });
+      const separate = await store.createAssignment({ ...input, stationId: otherStation, previewHash });
+      await assert.rejects(store.createAssignment({ ...input, userId: 12, previewHash }), { code: "ER_DUP_ENTRY" });
+      assert.deepEqual(await store.latestPendingAssignment(stationId, namespaceKey, 11), next);
+      await store.updateAssignment(next.id, { ...missing, observedGroup: "third" });
+      assert.deepEqual(await store.latestPendingAssignment(stationId, namespaceKey, 11), { ...first, ...missing });
+      const settled = { observedGroup: "Gold", status: "applied_post_error", resultCode: "USER_ASSIGN_APPLIED_POST_ERROR", updatedAtMs: 1236 };
+      await store.updateAssignment(first.id, settled);
+      assert.equal(await store.latestPendingAssignment(stationId, namespaceKey, 11), null);
+      assert.deepEqual(await store.latestPendingAssignment(stationId, namespaceKey, 12), anotherUser);
+      assert.deepEqual(await store.listAssignments({ ...filter, limit: 1 }), [anotherUser]);
+      assert.deepEqual(await store.listAssignments({ ...filter, beforeId: anotherUser.id }), [{ ...next, ...missing, observedGroup: "third" }, { ...first, ...settled }]);
+      const revision = await store.createRevision({ ...filter, actor: "tester", kind: "apply", sellRate: 1, sellRateConfigured: false,
+        summary: "调价", before: {}, target: {}, changes: [], createdAtMs: 1234 });
+      await store.deleteStation(stationId);
+      assert.equal(await store.getRevision(revision.id), null);
+      assert.equal(await store.getAssignment(first.id), null);
+      assert.deepEqual(await store.listAssignments(filter), []);
+      assert.deepEqual(await store.listAssignments({ ...filter, namespaceKey: otherSource.namespaceKey }), []);
+      assert.deepEqual(await store.listAssignments({ ...filter, stationId: otherStation }), [separate]);
+    } finally {
+      await store.deleteStation(stationId);
+      await store.deleteStation(otherStation);
+    }
+  });
 }

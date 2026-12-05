@@ -43,6 +43,7 @@ export function PricingCustomerPane({
   onSelectUserGroup,
   onDraftChange,
   onOpenApply,
+  onAssignCustomer,
 }: {
   data: GroupPricingData;
   views: UserGroupPricingView[];
@@ -52,6 +53,7 @@ export function PricingCustomerPane({
   onSelectUserGroup: (view: UserGroupPricingView) => void;
   onDraftChange: (next: UserGroupDraft) => void;
   onOpenApply: (view: UserGroupPricingView, plan: UserGroupDraftPlan) => void;
+  onAssignCustomer?: (customer: CustomerSearchHit) => void;
 }) {
   const { message } = App.useApp();
   const [search, setSearch] = useState("");
@@ -417,6 +419,15 @@ export function PricingCustomerPane({
                     <>
                       <span className="jy-gp-dot">·</span>
                       <span>定位自：{pickedCustomer.username}</span>
+                      {onAssignCustomer && (
+                        <button
+                          type="button"
+                          className="jy-my-linkbtn jy-link jy-gp-inline-link"
+                          onClick={() => onAssignCustomer(pickedCustomer)}
+                        >
+                          {C.assignPickedUserBtn}
+                        </button>
+                      )}
                     </>
                   )}
                   {data.own.sellRateConfigured && (

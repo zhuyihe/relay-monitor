@@ -63,9 +63,15 @@ test("后台还没读到过数：整页和名单未就绪，抽屉收到可重�
 
 test("打开概览或流失不采集，手动同步批量读取普通用户余额和今天消费", async (t) => {
   const rt = fresh();
-  const fetch = t.mock.method(globalThis, "fetch", async (input) => new URL(input).pathname === "/api/status" ? Response.json({ data: { quota_per_unit: 500000 } }) : new URL(input).pathname === "/api/data/users" ? Response.json({ success: true, data: [] }) : Response.json({
-    success: true, data: { items: [{ id: 7, username: "alice", role: 1, status: 1, quota: 625000 }], total: 1 },
-  }));
+  const fetch = t.mock.method(globalThis, "fetch", async (input) => {
+    const { pathname } = new URL(input);
+    if (pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    if (pathname === "/api/user/self") return Response.json({ success: true, data: { id: 1 } });
+    if (pathname === "/api/data/users") return Response.json({ success: true, data: [] });
+    return Response.json({
+      success: true, data: { items: [{ id: 7, username: "alice", role: 1, status: 1, quota: 625000 }], total: 1 },
+    });
+  });
   await list(request("/api/users"), rt);
   await churn(request("/api/users/churn"), rt);
   assert.equal(fetch.mock.callCount(), 0);
@@ -74,8 +80,10 @@ test("打开概览或流失不采集，手动同步批量读取普通用户余�
   const page = await response.json();
   assert.equal(page.basicOnly, true);
   assert.deepEqual(page.list.rows.map(({ username, balanceUsd }) => [username, balanceUsd]), [["alice", 1.25]]);
-  assert.equal(fetch.mock.calls.filter(call => new URL(call.arguments[0]).pathname !== "/api/status").length, 2);
-  assert.equal(new URL(fetch.mock.calls[0].arguments[0]).pathname, "/api/user/");
+  assert.deepEqual(
+    fetch.mock.calls.map(call => new URL(call.arguments[0]).pathname).filter(p => p !== "/api/status"),
+    ["/api/user/self", "/api/user/", "/api/data/users"],
+  );
 });
 
 test("核对最新余额只发一次单用户请求，返回余额和读取时间，保留真实的零", async (t) => {

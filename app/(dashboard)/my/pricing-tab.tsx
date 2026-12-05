@@ -14,7 +14,9 @@ import { Icon } from "../../components/icons";
 import { Panel } from "../../components/panel";
 import { StatusSym, StatusText } from "../../components/status";
 import { PricingApplyModal } from "./pricing-apply-modal";
+import { PricingAssignUserModal } from "./pricing-assign-user-modal";
 import { PRICING_COPY as C } from "./pricing-copy";
+import { PricingCreateGroupModal } from "./pricing-create-group-modal";
 import { PricingCustomerPane } from "./pricing-customer-pane";
 import {
   applyBatchDelta,
@@ -36,9 +38,11 @@ import {
 } from "./pricing-format";
 import type {
   ChannelGroupPricing,
+  CustomerSearchHit,
   GroupDraft,
   GroupPricingData,
   GroupPricingRevision,
+  UserAssignmentRecord,
   UserGroupDraft,
   UserGroupDraftPlan,
   UserGroupPricingView,
@@ -90,7 +94,14 @@ export function PricingTab({
   const [batchIncludePublic, setBatchIncludePublic] = useState(false);
   const [applyOpen, setApplyOpen] = useState(false);
   const [customerApplyState, setCustomerApplyState] = useState<{ view: UserGroupPricingView; plan: UserGroupDraftPlan } | null>(null);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [assignModal, setAssignModal] = useState<
+    | { mode: "standalone"; initialUser?: CustomerSearchHit | null }
+    | { mode: "revert"; record: UserAssignmentRecord }
+    | null
+  >(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const reqSeq = useRef(0);
 
   const syncSelections = useCallback(
@@ -247,7 +258,7 @@ export function PricingTab({
       }));
   }, [data, draft]);
 
-  const applyNewSnapshot = (nextData: GroupPricingData) => {
+  const applyNewSnapshot = (nextData: GroupPricingData, focusUserGroup?: string) => {
     setData(nextData);
     onFreshness?.(nextData.asOf, nextData.tz);
     const refreshedGroup = nextData.channelGroups.find((g) => g.name === selectedName) || nextData.channelGroups[0] || null;
@@ -256,7 +267,8 @@ export function PricingTab({
       setDraft(initGroupDraft(refreshedGroup));
     }
     const nextViews = buildUserGroupViews(nextData);
-    const refreshedUg = nextViews.find((v) => v.name === selectedUserGroupName) || nextViews[0] || null;
+    const preferredUg = focusUserGroup || selectedUserGroupName;
+    const refreshedUg = nextViews.find((v) => v.name === preferredUg) || nextViews[0] || null;
     if (refreshedUg) {
       setSelectedUserGroupName(refreshedUg.name);
       setUserDraft(initUserGroupDraft(refreshedUg));
@@ -267,12 +279,34 @@ export function PricingTab({
     setApplyOpen(false);
     setCustomerApplyState(null);
     applyNewSnapshot(nextData);
+    setHistoryRefreshKey((k) => k + 1);
     message.success(C.modalSuccess);
   };
 
-  const handleRolledBack = (nextData: GroupPricingData, _rev: GroupPricingRevision) => {
+  const handleGroupCreated = (nextData: GroupPricingData, _rev: GroupPricingRevision, userGroup: string) => {
+    setView("customer");
+    applyNewSnapshot(nextData, userGroup);
+    onUrlPatch?.({ view: "customer", userGroup });
+    setHistoryRefreshKey((k) => k + 1);
+  };
+
+  const handleUserAssigned = (_assignment?: UserAssignmentRecord) => {
+    setHistoryRefreshKey((k) => k + 1);
+    void load(true);
+  };
+
+  const handleRolledBack = (
+    nextData: GroupPricingData,
+    _rev: GroupPricingRevision,
+    retainedUserGroups?: string[],
+  ) => {
     applyNewSnapshot(nextData);
-    message.success(C.rollbackSuccess);
+    setHistoryRefreshKey((k) => k + 1);
+    if (retainedUserGroups && retainedUserGroups.length > 0) {
+      message.success(`${C.rollbackSuccess}（已保留组名键：${retainedUserGroups.join("、")}）`);
+    } else {
+      message.success(C.rollbackSuccess);
+    }
   };
 
   const nudgePublic = (step: number) => {
@@ -386,6 +420,16 @@ export function PricingTab({
   }
 
   if (!data) return null;
+
+  const hasEnabledChannelGroup = data.channelGroups.some((g) => g.channelCount > 0);
+  const assignableTargets = Array.isArray(data.assignableUserGroups)
+    ? data.assignableUserGroups
+    : [
+      ...new Set([
+        ...data.userGroups.map((u) => u.name),
+        ...(data.channelGroups.some((g) => g.name === "default" && g.inGroupRatio) ? ["default"] : []),
+      ]),
+    ].filter((name) => name !== "auto");
 
   const filterCounts = {
     all: data.channelGroups.length,
@@ -543,7 +587,25 @@ export function PricingTab({
           </button>
         </div>
         <div className="jy-gp-tabs-extra">
-          <Button size="small" onClick={() => setHistoryOpen(true)}>{C.historyBtn}</Button>
+          {view === "customer" && (
+            <>
+              <Button
+                size="small"
+                type="primary"
+                disabled={!hasEnabledChannelGroup}
+                onClick={() => setCreateGroupOpen(true)}
+              >
+                + {C.createGroupBtn}
+              </Button>
+              <Button
+                size="small"
+                onClick={() => setAssignModal({ mode: "standalone", initialUser: null })}
+              >
+                {C.assignUserBtn}
+              </Button>
+            </>
+          )}
+          <Button size="small" onClick={() => setHistoryOpen(true)}>{C.historyTitle}</Button>
           <Button size="small" icon={<Icon name="gear" />} onClick={(e) => onOpenOwnSettings(e.currentTarget)}>
             {C.ownSettingsBtn}
           </Button>
@@ -563,7 +625,14 @@ export function PricingTab({
       {view === "customer" ? (
         userGroupViews.length === 0 ? (
           <Panel label={C.tabLabel}>
-            <p className="jy-gp-empty">{C.noUserGroupsOnSite}</p>
+            <div className="jy-gp-empty-block">
+              <p className="jy-gp-empty">{C.noUserGroupsOnSite}</p>
+              {hasEnabledChannelGroup && (
+                <Button type="primary" size="small" onClick={() => setCreateGroupOpen(true)}>
+                  + {C.createGroupBtn}
+                </Button>
+              )}
+            </div>
           </Panel>
         ) : (
           <PricingCustomerPane
@@ -575,6 +644,7 @@ export function PricingTab({
             onSelectUserGroup={selectUserGroup}
             onDraftChange={setUserDraft}
             onOpenApply={(ugView, ugPlan) => setCustomerApplyState({ view: ugView, plan: ugPlan })}
+            onAssignCustomer={(customer) => setAssignModal({ mode: "standalone", initialUser: customer })}
           />
         )
       ) : data.channelGroups.length === 0 ? (
@@ -1084,13 +1154,40 @@ export function PricingTab({
         onStaleRefresh={() => void load(true)}
       />
 
+      <PricingCreateGroupModal
+        open={createGroupOpen}
+        data={data}
+        channelMap={channelMap}
+        onClose={() => setCreateGroupOpen(false)}
+        onCreated={handleGroupCreated}
+        onAssigned={handleUserAssigned}
+        onStaleRefresh={() => void load(true)}
+      />
+
+      <PricingAssignUserModal
+        open={assignModal != null}
+        mode={assignModal?.mode ?? "standalone"}
+        sellRate={sellRate}
+        availableTargetGroups={assignableTargets}
+        initialUser={assignModal?.mode === "standalone" ? (assignModal.initialUser ?? null) : null}
+        lockedUserId={assignModal?.mode === "revert" ? assignModal.record.userId : null}
+        lockedUsername={assignModal?.mode === "revert" ? assignModal.record.username : null}
+        lockedToGroup={assignModal?.mode === "revert" ? assignModal.record.fromGroup : null}
+        expectedCurrentGroupForRevert={assignModal?.mode === "revert" ? assignModal.record.toGroup : null}
+        revertAssignmentId={assignModal?.mode === "revert" ? assignModal.record.id : null}
+        onClose={() => setAssignModal(null)}
+        onAssigned={handleUserAssigned}
+      />
+
       <PricingHistoryDrawer
         open={historyOpen}
         channelGroup={view === "group" ? selectedName : null}
         baseHash={data.baseHash}
         tz={data.tz}
+        refreshKey={historyRefreshKey}
         onClose={() => setHistoryOpen(false)}
         onRolledBack={handleRolledBack}
+        onRevertAssignment={(record) => setAssignModal({ mode: "revert", record })}
         onNeedRefresh={() => void load(true)}
       />
     </div>

@@ -15,6 +15,17 @@ const revisionFromRow = (row) => row ? {
 const initialRevision = (data) => ({ channelGroup: null, sourceRevisionId: null, floorCny: null, after: null, errorMessage: null,
   updatedAtMs: data.createdAtMs, status: "pending", ...data });
 
+const assignmentFromRow = (row) => row ? {
+  id: Number(row.id), stationId: row.station_id, namespaceKey: row.own_namespace_key, userId: Number(row.user_id),
+  username: row.username, actor: row.actor, fromGroup: row.from_group, toGroup: row.to_group, observedGroup: row.observed_group,
+  pricingRevisionId: row.pricing_revision_id == null ? null : Number(row.pricing_revision_id), note: row.note,
+  previewHash: row.preview_hash,
+  status: row.status, resultCode: row.result_code, createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
+} : null;
+
+const initialAssignment = (data) => ({ pricingRevisionId: null, previewHash: null, note: null, ...data, observedGroup: null,
+  status: "pending", resultCode: null, updatedAtMs: data.createdAtMs });
+
 export class GroupPricingStore {
   constructor(pool) { this.pool = pool; }
 
@@ -56,14 +67,56 @@ export class GroupPricingStore {
     return revisionFromRow(row);
   }
 
+  async createAssignment(data) {
+    const row = initialAssignment(data);
+    const [result] = await this.pool.query(`INSERT INTO group_pricing_user_assignments (
+      station_id, own_namespace_key, user_id, username, actor, from_group, to_group, observed_group,
+      pricing_revision_id, preview_hash, note, status, result_code, created_at_ms, updated_at_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+      row.stationId, row.namespaceKey, row.userId, row.username, row.actor, row.fromGroup, row.toGroup, row.observedGroup,
+      row.pricingRevisionId, row.previewHash, row.note, row.status, row.resultCode, row.createdAtMs, row.updatedAtMs,
+    ]);
+    return { ...row, id: Number(result.insertId) };
+  }
+
+  async getAssignment(id) {
+    const [[row]] = await this.pool.query("SELECT * FROM group_pricing_user_assignments WHERE id = ?", [id]);
+    return assignmentFromRow(row);
+  }
+
+  async updateAssignment(id, { observedGroup, status, resultCode, updatedAtMs }) {
+    await this.pool.query(`UPDATE group_pricing_user_assignments SET observed_group = ?, status = ?, result_code = ?, updated_at_ms = ?
+      WHERE id = ?`, [observedGroup, status, resultCode, updatedAtMs, id]);
+  }
+
+  async listAssignments({ stationId, namespaceKey, limit = 20, beforeId }) {
+    const cursor = beforeId == null ? [] : [beforeId];
+    const [rows] = await this.pool.query(`SELECT * FROM group_pricing_user_assignments
+      WHERE station_id = ? AND own_namespace_key = ?${cursor.length ? " AND id < ?" : ""}
+      ORDER BY id DESC LIMIT ?`, [stationId, namespaceKey, ...cursor, limit]);
+    return rows.map(assignmentFromRow);
+  }
+
+  async latestPendingAssignment(stationId, namespaceKey, userId) {
+    // 每个状态单独按索引读取一行，外层最多比较两行。
+    const sql = `SELECT * FROM group_pricing_user_assignments
+      WHERE station_id = ? AND own_namespace_key = ? AND user_id = ? AND status = ? AND observed_group IS NULL
+      ORDER BY id DESC LIMIT 1`;
+    const [rows] = await this.pool.query(`(${sql}) UNION ALL (${sql})`, unresolved.flatMap(status => [stationId, namespaceKey, userId, status]));
+    return assignmentFromRow(rows.reduce((latest, row) => latest == null || Number(row.id) > Number(latest.id) ? row : latest, null));
+  }
+
   async deleteStation(stationId) {
     await this.pool.query("DELETE FROM group_pricing_revisions WHERE station_id = ?", [stationId]);
+    await this.pool.query("DELETE FROM group_pricing_user_assignments WHERE station_id = ?", [stationId]);
   }
 }
 
 export class MemoryGroupPricingStore {
   #rows = new Map();
   #nextId = 1;
+  #assignments = new Map();
+  #nextAssignmentId = 1;
 
   async createRevision(data) {
     const revision = { ...initialRevision(data), id: this.#nextId++ };
@@ -90,8 +143,37 @@ export class MemoryGroupPricingStore {
       unresolved.includes(row.status)) ?? null);
   }
 
+  async createAssignment(data) {
+    if (data.previewHash != null && this.#assignments.values().some(row => row.stationId === data.stationId &&
+      row.namespaceKey === data.namespaceKey && row.previewHash === data.previewHash)) {
+      throw Object.assign(new Error("Assignment preview already used"), { code: "ER_DUP_ENTRY" });
+    }
+    const row = { ...initialAssignment(data), id: this.#nextAssignmentId++ };
+    this.#assignments.set(row.id, structuredClone(row));
+    return structuredClone(row);
+  }
+
+  async getAssignment(id) {
+    return structuredClone(this.#assignments.get(id) ?? null);
+  }
+
+  async updateAssignment(id, { observedGroup, status, resultCode, updatedAtMs }) {
+    Object.assign(this.#assignments.get(id), { observedGroup, status, resultCode, updatedAtMs });
+  }
+
+  async listAssignments({ stationId, namespaceKey, limit = 20, beforeId }) {
+    return structuredClone([...this.#assignments.values()].reverse().filter(row => row.stationId === stationId && row.namespaceKey === namespaceKey &&
+      (beforeId == null || row.id < beforeId)).slice(0, limit));
+  }
+
+  async latestPendingAssignment(stationId, namespaceKey, userId) {
+    return structuredClone([...this.#assignments.values()].reverse().find(row => row.stationId === stationId && row.namespaceKey === namespaceKey &&
+      row.userId === userId && row.observedGroup === null && unresolved.includes(row.status)) ?? null);
+  }
+
   async deleteStation(stationId) {
     for (const [id, row] of this.#rows) if (row.stationId === stationId) this.#rows.delete(id);
+    for (const [id, row] of this.#assignments) if (row.stationId === stationId) this.#assignments.delete(id);
   }
 }
 

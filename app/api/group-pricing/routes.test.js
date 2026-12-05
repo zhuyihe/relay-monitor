@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { registerHooks } from "node:module";
 import { COOKIE_NAME } from "../../../lib/auth.js";
-import { groupPricingFixture } from "../../../server/test-support/group-pricing-fixture.js";
+import { groupPricingFixture, userAssignmentEnv } from "../../../server/test-support/group-pricing-fixture.js";
 
 const hook = registerHooks({
   resolve(specifier, context, next) { return next(specifier === "next/server" ? "next/server.js" : specifier, context); },
@@ -11,13 +11,17 @@ const hook = registerHooks({
     return next(url, context);
   },
 });
-let get, apply, revisions, rollback, customers;
+let get, apply, revisions, rollback, customers, createCustomerGroup, previewAssignment, assign, assignments;
 try {
   ({ GET: get } = await import("./route.js"));
   ({ POST: apply } = await import("./apply/route.js"));
   ({ GET: revisions } = await import("./revisions/route.js"));
   ({ POST: rollback } = await import("./rollback/route.js"));
   ({ GET: customers } = await import("./customers/route.js"));
+  ({ POST: createCustomerGroup } = await import("./customer-group/route.js"));
+  ({ POST: previewAssignment } = await import("./assign-user/preview/route.js"));
+  ({ POST: assign } = await import("./assign-user/route.js"));
+  ({ GET: assignments } = await import("./assignments/route.js"));
 } finally { hook.deregister(); }
 
 const request = (path = "", { body, login = true, raw } = {}) => new Request(`https://console.test/api/group-pricing${path}`, {
@@ -33,7 +37,8 @@ const read = async (promise, status = 200) => {
 test("定价路由都要求会话，无主站、坏结构及主站读权限返回冻结业务码", async (t) => {
   const fixture = groupPricingFixture(t);
   globalThis.__pricingRuntime = fixture.rt;
-  for (const [route, path, body] of [[get, ""], [revisions, "/revisions"], [apply, "/apply", {}], [rollback, "/rollback", {}], [customers, "/customers"]]) {
+  for (const [route, path, body] of [[get, ""], [revisions, "/revisions"], [apply, "/apply", {}], [rollback, "/rollback", {}], [customers, "/customers"],
+    [createCustomerGroup, "/customer-group", {}], [previewAssignment, "/assign-user/preview", {}], [assign, "/assign-user", {}], [assignments, "/assignments"]]) {
     assert.equal((await read(route(request(path, { body, login: false })), 401)).code, "UNAUTHORIZED");
   }
   fixture.station.isOwn = false;
@@ -83,7 +88,7 @@ test("冻结的写回、分页历史、回滚预览和冲突结构", async (t) =
   const fixture = groupPricingFixture(t);
   globalThis.__pricingRuntime = fixture.rt;
   const page = await read(get(request()));
-  assert.deepEqual(Object.keys(page).sort(), ["aliasKeysPresent", "asOf", "baseHash", "channelGroups", "own", "pendingRevision", "summary", "tz", "userGroups"]);
+  assert.deepEqual(Object.keys(page).sort(), ["aliasKeysPresent", "asOf", "assignableUserGroups", "baseHash", "channelGroups", "own", "pendingRevision", "summary", "tz", "userGroups"]);
   const submit = { baseHash: page.baseHash, channelGroup: "gold", publicChange: { action: "set", ratio: 2 }, overrideChanges: [] };
   const success = await read(apply(request("/apply", { body: submit })));
   assert.deepEqual(Object.keys(success).sort(), ["data", "ok", "revision", "status"]);
@@ -96,7 +101,7 @@ test("冻结的写回、分页历史、回滚预览和冲突结构", async (t) =
   assert.deepEqual(await read(revisions(request(`/revisions?beforeId=${revision.id}`))), { revisions: [], hasMore: false });
   const undo = { revisionId: revision.id, baseHash: data.baseHash };
   const dry = await read(rollback(request("/rollback", { body: { ...undo, dryRun: true } })));
-  assert.deepEqual(Object.keys(dry.preview).sort(), ["changes", "channelGroup", "conflicts", "revisionId"]);
+  assert.deepEqual(Object.keys(dry.preview).sort(), ["changes", "channelGroup", "conflicts", "retainedUserGroups", "revisionId"]);
   assert.equal(dry.preview.changes[0].afterRatio, 1.6);
   fixture.base.gold = 3;
   assert.equal((await read(rollback(request("/rollback", { body: undo })), 409)).code, "PRICING_STALE");
@@ -106,6 +111,128 @@ test("冻结的写回、分页历史、回滚预览和冲突结构", async (t) =
   assert.deepEqual(conflictPreview.preview.conflicts, expected);
   const conflict = await read(rollback(request("/rollback", { body: undo })), 409);
   assert.deepEqual([conflict.code, conflict.conflicts], ["PRICING_ROLLBACK_CONFLICT", expected]);
+});
+
+test("换组关闭时零上游请求，开启后只接受实时报出的精确版本", async (t) => {
+  userAssignmentEnv(t, "0");
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  const path = "/assign-user/preview", body = { userId: 11, toGroup: "gold" };
+  const preview = (status = 200) => read(previewAssignment(request(path, { body })), status);
+  const wrongVersion = (result) => assert.deepEqual([result.code, result.reason], ["USER_ASSIGN_DISABLED", "unsupported_version"]);
+  const disabled = await preview(403);
+  assert.deepEqual([disabled.code, disabled.reason, fixture.calls.length], ["USER_ASSIGN_DISABLED", "disabled", 0]);
+  const execute = { ...body, expectedGroup: "default", userPreviewHash: "a".repeat(64), previewExpiresAtMs: Date.now() + 60000,
+    acknowledgeRoutingRisk: true };
+  assert.equal((await read(assign(request("/assign-user", { body: execute })), 403)).reason, "disabled");
+  const disabledHistory = await read(assignments(request("/assignments")), 403);
+  assert.deepEqual([disabledHistory.code, disabledHistory.reason], ["USER_ASSIGN_DISABLED", "disabled"]);
+  assert.equal(fixture.calls.length, 0);
+  process.env.GROUP_PRICING_USER_ASSIGN_ENABLED = "1";
+  for (const version of ["v0.11.0", "v0.11.2", "v1.0.0-rc.52", "v1.0.0-rc.51-dev", "vv1.0.0-rc.51", "1.0.0", "", null]) {
+    fixture.version = version;
+    wrongVersion(await preview(403));
+    wrongVersion(await read(assign(request("/assign-user", { body: execute })), 403));
+  }
+  assert.ok(fixture.calls.every(([method, pathname]) => method === "GET" && pathname === "/api/status"));
+  fixture.readStatus = () => Response.json({ success: false }, { status: 503 });
+  assert.equal((await preview(502)).code, "UPSTREAM_UNAVAILABLE");
+  fixture.readStatus = null;
+  fixture.version = " v1.0.0-rc.51 ";
+  assert.equal((await preview()).targetHasEnabledChannel, null);
+  fixture.user.role = 10;
+  const denied = await preview(403);
+  assert.deepEqual([denied.code, denied.reason, Object.hasOwn(denied, "scope")], ["OWN_USER_ACCESS_DENIED", "target_role", false]);
+  assert.equal((await read(previewAssignment(request(path, { body: { ...body, userId: 999 } })), 404)).code, "USER_ASSIGN_USER_NOT_FOUND");
+  assert.equal(fixture.userWrites.length, 0);
+});
+
+test("独立建组路由与换组执行、历史使用冻结响应，上游令牌错误不透传为控制台 401", async (t) => {
+  userAssignmentEnv(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  const { baseHash } = await read(get(request()));
+  const body = { baseHash, userGroup: "customer", registerRatio: 10, confirmed: true, changes: [{ channelGroup: "gold", action: "set", ratio: 2 }] };
+  assert.equal((await read(apply(request("/apply", { body: { ...body, createUserGroup: true } })), 400)).code, "PRICING_INVALID_INPUT");
+  const created = await read(createCustomerGroup(request("/customer-group", { body })));
+  assert.equal(created.revision.changes[1].target, "user_group_register");
+  const input = { userId: 11, toGroup: body.userGroup, pricingRevisionId: created.revision.id };
+  const preview = () => previewAssignment(request("/assign-user/preview", { body: input }));
+  const invalidToken = () => Response.json({ success: false, message: "fixture-secret" }, { status: 401 });
+  fixture.readSelf = invalidToken;
+  assert.equal((await read(preview(), 502)).code, "OWN_USER_TOKEN_INVALID");
+  fixture.readSelf = null;
+  fixture.readUser = invalidToken;
+  assert.equal((await read(preview(), 502)).code, "OWN_USER_TOKEN_INVALID");
+  fixture.readUser = null;
+  fixture.read = invalidToken;
+  assert.equal((await read(preview(), 502)).code, "OWN_USER_TOKEN_INVALID");
+  fixture.read = null;
+  const { user, userPreviewHash, previewExpiresAtMs } = await read(preview());
+  const post = { ...input, expectedGroup: user.currentGroup, userPreviewHash, previewExpiresAtMs, acknowledgeRoutingRisk: true };
+  fixture.putUser = invalidToken;
+  const failure = await read(assign(request("/assign-user", { body: post })), 502);
+  assert.deepEqual([failure.code, failure.assignment.status, failure.assignment.resultCode], ["OWN_USER_TOKEN_INVALID", "unchanged", "OWN_USER_TOKEN_INVALID"]);
+  assert.doesNotMatch(JSON.stringify(failure), /fixture-secret|namespaceKey|quota/);
+  fixture.putUser = null;
+  const replay = await read(assign(request("/assign-user", { body: post })), 409);
+  assert.deepEqual([replay.code, fixture.userWrites.length], ["USER_ASSIGN_STALE", 1]);
+  now++;
+  const next = await read(preview());
+  post.userPreviewHash = next.userPreviewHash;
+  post.previewExpiresAtMs = next.previewExpiresAtMs;
+  const { status, assignment } = await read(assign(request("/assign-user", { body: post })));
+  assert.equal(status, "applied");
+  assert.deepEqual(Object.keys(assignment).sort(), ["id", "stationId", "userId", "username", "actor", "fromGroup", "toGroup", "observedGroup",
+    "pricingRevisionId", "note", "status", "resultCode", "createdAtMs", "updatedAtMs"].sort());
+  fixture.calls.length = 0;
+  assert.deepEqual(await read(assignments(request("/assignments?limit=1"))), { assignments: [assignment], hasMore: true });
+  assert.deepEqual(await read(assignments(request(`/assignments?beforeId=${assignment.id}`))), { assignments: [failure.assignment], hasMore: false });
+  assert.deepEqual(fixture.calls, [["GET", "/api/user/self"], ["GET", "/api/user/self"]]);
+});
+
+test("定价页从公开倍率键导出可切换分组，冲突别名使页面返回 422", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  fixture.base = { auto: 1, zeta: 1, default: 1, gold: 2 };
+  const page = await read(get(request()));
+  assert.deepEqual(page.assignableUserGroups, ["default", "gold", "zeta"]);
+  assert.deepEqual(fixture.calls.map(([, path]) => path), ["/api/user/self", "/api/option/", "/api/channel/"]);
+  fixture.read = () => Response.json({ success: true, data: [
+    { key: "GroupRatio", value: fixture.base }, { key: "GroupGroupRatio", value: {} },
+    { key: "group_ratio_setting.group_ratio", value: { ...fixture.base, gold: 3 } },
+  ] });
+  assert.equal((await read(get(request()), 422)).code, "GROUP_RATIO_MALFORMED");
+});
+
+test("未结审计在目标用户读取失败时保留 409 和已校验原因，正常预览不回传备注", async (t) => {
+  userAssignmentEnv(t);
+  const fixture = groupPricingFixture(t), { rt } = fixture;
+  globalThis.__pricingRuntime = rt;
+  const store = rt._groupPricingStore;
+  const pending = await store.createAssignment({ stationId: fixture.station.id, namespaceKey: rt._ownUsersCache.namespaceKey,
+    userId: 11, username: "a", actor: "operator", fromGroup: "default", toGroup: "gold", previewHash: "f".repeat(64), createdAtMs: Date.now() });
+  const preview = (status) => read(previewAssignment(request("/assign-user/preview", { body: { userId: 11, toGroup: "gold" } })), status);
+  for (const [status, extra, reason, scope] of [
+    [401, {}, "token_invalid"], [403, {}, "role"], [404, {}, "user_not_found"], [502, {}, "upstream_unavailable"],
+    [403, { scope: { secret: "never-return" }, error: { code: "ACCESS_TOKEN_SCOPE_DENIED" } }, "scope"],
+    [403, { error: { code: "ACCESS_TOKEN_SCOPE_DENIED", scope: { secret: "never-return" } } }, "scope"],
+    [403, { error: { code: "ACCESS_TOKEN_SCOPE_DENIED", scope: "user:read" } }, "scope", "user:read"],
+  ]) {
+    fixture.readUser = () => Response.json({ success: false, ...extra }, { status });
+    const error = await preview(409);
+    assert.deepEqual([error.code, error.reason, error.scope, error.assignment.id, error.assignment.status],
+      ["USER_ASSIGN_UNRESOLVED_PENDING", reason, scope, pending.id, "pending"]);
+    assert.doesNotMatch(JSON.stringify(error), /previewHash|never-return|namespaceKey/);
+  }
+  fixture.readUser = null;
+  fixture.user.remark = "never-return";
+  const ok = await preview(200);
+  assert.deepEqual(Object.keys(ok.user).sort(), ["currentGroup", "displayName", "id", "status", "username"]);
+  assert.equal(ok.sellRate, 1);
+  assert.doesNotMatch(JSON.stringify(ok), /never-return|remark/);
 });
 
 test("跨渠道客户批次复用 V1 响应，历史按表头筛选，回滚冲突指向实际渠道", async (t) => {

@@ -461,6 +461,10 @@ test("彻底删除清完采集表到移除站点之间，用户运营和整站�
   const pricing = new MemoryGroupPricingStore();
   const firstPrice = await pricing.createRevision({ stationId, namespaceKey: "original", channelGroup: "default" });
   const secondPrice = await pricing.createRevision({ stationId, namespaceKey: "replaced", channelGroup: "default" });
+  for (const namespaceKey of ["original", "replaced"]) {
+    await pricing.createAssignment({ stationId, namespaceKey, userId: 1, username: "alice", actor: "tester",
+      fromGroup: "default", toGroup: "customer", createdAtMs: now });
+  }
   const rt = { pool, store, history: { purge: async () => {}, setDailySpend() {} }, _userOpsStore: users, _ownLogStore: logs, _ownErrorStore: errors,
     _upstreamSpendStore: { deleteStation: async () => {} }, _groupPricingStore: pricing };
   const ops = createUserOps(rt), ingest = createOwnLogIngest(rt, { store: logs }), errorIngest = createOwnLogIngest(rt, { store: errors, kind: ERROR_KIND });
@@ -482,6 +486,9 @@ test("彻底删除清完采集表到移除站点之间，用户运营和整站�
     assert.ok(store.get(stationId));
     assert.equal(await pricing.getRevision(firstPrice.id), null);
     assert.equal(await pricing.getRevision(secondPrice.id), null);
+    for (const namespaceKey of ["original", "replaced"]) {
+      assert.deepEqual(await pricing.listAssignments({ stationId, namespaceKey }), []);
+    }
     assert.equal((await ops.refreshLive()).skipped, "no-own");
     assert.equal((await ops.runOnce({ force: true })).skipped, "no-own");
     assert.equal((await ingest.ingestOnce(station)).skipped, "station-removed");

@@ -61,7 +61,7 @@ const legacyLedgerRows = [
 
 async function seedLegacySchema(pool) {
   const tables = ["upstream_key_log_windows", "channel_monitor_links", "reconciliation_fixed_cost_days", "reconciliation_settlement_state", "reconciliation_ledger", "reconciliation_billing_capabilities", "reconciliation_alert_state", "reconciliation_snapshots",
-    "own_log_pending", "channel_health_attempts", "channel_health_state", "group_pricing_revisions",
+    "own_log_pending", "channel_health_attempts", "channel_health_state", "group_pricing_revisions", "group_pricing_user_assignments",
     "reconciliation_segment_keys", "reconciliation_rule_segments", "reconciliation_rule_channels", "reconciliation_rules",
     "station_daily_usage", "history_points", "meta", "stations"];
   for (const table of tables) await pool.query(`DROP TABLE IF EXISTS ${table}`);
@@ -222,6 +222,32 @@ test("MySQL 8 migration and onboarding transactions", { timeout: 60000 }, async 
     await ensureSchema(pool);
     assert.deepEqual(await readColumn(), expected);
     assert.deepEqual(await store.getRevision(legacy.id), legacy);
+  });
+
+  await t.test("切组审计升级旧表并保留行，预览签名索引保持唯一", async () => {
+    const store = new GroupPricingStore(pool);
+    const stationId = "assignment-schema", namespaceKey = "a".repeat(64);
+    const input = { stationId, namespaceKey, userId: 1, username: "alice", actor: "tester",
+      fromGroup: "default", toGroup: "Gold", createdAtMs: 1234 };
+    const assignment = await store.createAssignment(input);
+    await pool.query("ALTER TABLE group_pricing_user_assignments DROP INDEX uk_gpua_preview, DROP COLUMN preview_hash");
+    await ensureSchema(pool);
+    await ensureSchema(pool);
+    assert.deepEqual(await store.listAssignments({ stationId, namespaceKey }), [assignment]);
+    const [indexes] = await pool.query(`SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE FROM information_schema.STATISTICS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'group_pricing_user_assignments' ORDER BY INDEX_NAME, SEQ_IN_INDEX`);
+    assert.deepEqual(indexes.map(row => [row.INDEX_NAME, row.COLUMN_NAME]), [
+      ["idx_gpua_history", "station_id"], ["idx_gpua_history", "own_namespace_key"], ["idx_gpua_history", "id"],
+      ["idx_gpua_pending", "station_id"], ["idx_gpua_pending", "own_namespace_key"], ["idx_gpua_pending", "user_id"],
+      ["idx_gpua_pending", "status"], ["idx_gpua_pending", "observed_group"], ["idx_gpua_pending", "id"], ["PRIMARY", "id"],
+      ["uk_gpua_preview", "station_id"], ["uk_gpua_preview", "own_namespace_key"], ["uk_gpua_preview", "preview_hash"],
+    ]);
+    assert.equal(indexes.find(row => row.INDEX_NAME === "uk_gpua_preview").NON_UNIQUE, 0);
+    await store.createAssignment(input);
+    const previewHash = "f".repeat(64);
+    await store.createAssignment({ ...input, previewHash });
+    await assert.rejects(store.createAssignment({ ...input, previewHash }), { code: "ER_DUP_ENTRY" });
+    await store.deleteStation(stationId);
   });
 
   await t.test("渠道健康旧表补列、只回填有自定义模型的行，重启保留取消选择", async () => {

@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import {
   aggregateFlow, computeFlowBreakdown, computeProfit, joinPrev, matchCostStations, normalizeCostUrl,
   getOwnUsers, resolveOwnWindow, selectCostUpstreams,
-  ownUsersKey, seedOwnChannelList, resoldAdminKeysOf, dedupeResoldKeys, readOwnAdminDirectory,
+  ownUsersKey, sharedOwnUsers, seedOwnChannelList, resoldAdminKeysOf, dedupeResoldKeys, readOwnAdminDirectory,
 } from "./own-helpers.js";
 import { History } from "../db/history.js";
 import { dayStartInTz } from "../lib/business-time.js";
+import { accountIdentityNamespaceKey } from "../lib/providers.js";
 
 function incomeFixture() {
   const own = { id: "own", name: "自营", type: "newapi", baseUrl: "https://own.test", accessToken: "test", cnyPerUsd: 7 };
@@ -119,6 +120,51 @@ test("用户列表：自营站点换了地址，不跟着旧地址那次读取�
   assert.equal(rt._ownUsersCache.key, ownUsersKey(moved), "旧地址那次后读完，不覆盖新地址的缓存");
   await getOwnUsers(rt, moved);
   assert.deepEqual(hosts, ["own.test", "moved.test"], "新地址的缓存照常用");
+});
+
+test("定价用户目录先确认身份、逐页拒绝跳转，换源时即使没有新请求也不发布旧目录", async (t) => {
+  const { own: original } = incomeFixture();
+  const own = { ...original, isOwn: true };
+  let current = own, redirectPage = false, switchSource = false, normalRead = false, now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const rt = { store: { list: () => [current] } };
+  const users = Array.from({ length: 101 }, (_, i) => ({ id: i + 1, username: `user-${i}`, role: i ? 1 : 100, group: i ? "default" : "admin-only" }));
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input);
+    if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    calls.push(url.pathname);
+    assert.equal(init.redirect, "manual");
+    if (url.pathname === "/api/user/self") return Response.json({ success: true, data: { id: 19 } });
+    assert.equal(init.headers["New-Api-User"], normalRead ? undefined : "19");
+    if (url.searchParams.get("p") === "2") {
+      if (switchSource) current = { ...own, accessToken: "replaced" };
+      if (redirectPage) return new Response(null, { status: 307, headers: { Location: "https://unexpected.test/api/user/" } });
+      return Response.json({ success: true, data: { total: users.length, items: users.slice(100) } });
+    }
+    return Response.json({ success: true, data: { total: users.length, items: users.slice(0, 100) } });
+  });
+  const namespaceKey = accountIdentityNamespaceKey({ provider: "newapi", baseUrl: own.baseUrl, accountId: "19" });
+  redirectPage = true;
+  await assert.rejects(getOwnUsers(rt, own), { code: "ENDPOINT_MISMATCH" });
+  assert.equal(sharedOwnUsers(rt, own, namespaceKey), null);
+  redirectPage = false;
+  switchSource = true;
+  await getOwnUsers(rt, own);
+  assert.equal(rt._ownUsersCache, undefined);
+  switchSource = false;
+  current = own;
+  await getOwnUsers(rt, own);
+  assert.equal(sharedOwnUsers(rt, own, namespaceKey)[0].group, "admin-only");
+  assert.equal(sharedOwnUsers(rt, own, "b".repeat(64)), null);
+  assert.deepEqual(calls, Array(3).fill(["/api/user/self", "/api/user/", "/api/user/"]).flat());
+  const verified = sharedOwnUsers(rt, own, namespaceKey);
+  normalRead = true;
+  now++;
+  calls.length = 0;
+  await readOwnAdminDirectory(rt, own, { fresh: true });
+  assert.deepEqual(calls, ["/api/user/", "/api/user/"]);
+  assert.equal(sharedOwnUsers(rt, own, namespaceKey), verified);
 });
 
 test("成本渠道支持主地址、api 后缀和显式别名匹配", () => {

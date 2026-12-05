@@ -100,8 +100,8 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   };
   const directoryBudget = (own) => {
     const saved = rt._userOpsDirectory;
-    // 每 100 人一页，留出额度换算和本轮用量读取。额度足够时仍按分钟核余额。
-    return Math.max(1, Math.ceil((saved?.stationId === own.id ? saved.users.length : 0) / 100)) + 2;
+    // 每 100 人一页，留出账号身份、额度换算和本轮用量读取。
+    return Math.max(1, Math.ceil((saved?.stationId === own.id ? saved.users.length : 0) / 100)) + 3;
   };
 
   function readDirectory(own, store, at, since) {
