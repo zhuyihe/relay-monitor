@@ -18,7 +18,7 @@ export function groupPricingFixture(t, { sellRate = null } = {}) {
   const fixture = {
     station, accountId: 10, base: { gold: 1.6, legacy: 0 }, overrides: { alice: { gold: 1.4 }, bob: { other: 0 }, charlie: { gold: 1.3 } },
     usable: {}, calls: [], optionWrites: [], extraOptions: [], ratioAlias: { default: 1, svip: 1, vip: 1 },
-    put: null, read: null, version: "v1.0.0-rc.51", readStatus: null, readSelf: null, readChannels: null, readUsers: null,
+    put: null, read: null, version: "v1.0.0-rc.51", readStatus: null, readSelf: null, readChannels: null, readUsers: null, readPlans: null,
     users: [{ id: 11, group: "alice", username: "a", role: 1 }, { id: 1, group: "admin-only", username: "admin", role: 100 }],
     readUser: null, putUser: null, userWrites: [], user: { id: 11, username: "a", display_name: "客户甲", role: 1, group: "default", status: 1, quota: 123 },
     channels: [{ id: 1, name: "渠道甲", status: 1, group: "gold,silver" }, { id: 2, name: "渠道乙", status: 1, group: "gold" },
@@ -51,6 +51,7 @@ export function groupPricingFixture(t, { sellRate = null } = {}) {
       return ok();
     }
     if (pathname === "/api/channel/") return fixture.readChannels ? fixture.readChannels() : ok({ items: fixture.channels, total: fixture.channels.length });
+    if (pathname === "/api/subscription/admin/plans") return fixture.readPlans ? fixture.readPlans() : ok([]);
     assert.equal(pathname, "/api/option/");
     if (init.method === "PUT") {
       const { key, value } = JSON.parse(init.body);

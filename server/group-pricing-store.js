@@ -1,5 +1,6 @@
 const parseJson = (value) => typeof value === "string" ? JSON.parse(value) : value;
 const unresolved = ["pending", "unverified"];
+const unsettledDeletes = [...unresolved, "partial"];
 
 const revisionFromRow = (row) => row ? {
   id: Number(row.id), stationId: row.station_id, namespaceKey: row.own_namespace_key,
@@ -73,6 +74,26 @@ export class GroupPricingStore {
     return revisionFromRow(row);
   }
 
+  async latestGroupRevisionId(stationId, namespaceKey, groupName) {
+    const [[row]] = await this.pool.query(`SELECT id FROM group_pricing_revisions
+      WHERE station_id = ? AND own_namespace_key = ? AND channel_group = ? ORDER BY id DESC LIMIT 1`, [stationId, namespaceKey, groupName]);
+    return row ? Number(row.id) : null;
+  }
+
+  async unsettledDeletedChannelGroups(stationId, namespaceKey) {
+    const [rows] = await this.pool.query(`SELECT DISTINCT channel_group FROM group_pricing_revisions
+      WHERE station_id = ? AND own_namespace_key = ? AND kind = 'delete_channel_group' AND status IN (?)`, [stationId, namespaceKey, unsettledDeletes]);
+    return new Set(rows.map(row => row.channel_group));
+  }
+
+  async latestConfirmedDeleteRevisionIds(stationId, namespaceKey) {
+    const [rows] = await this.pool.query(`SELECT channel_group, MAX(id) AS id FROM group_pricing_revisions
+      WHERE station_id = ? AND own_namespace_key = ? AND kind = 'delete_channel_group'
+      AND (status = 'applied' OR JSON_CONTAINS(changes_json, ?))
+      GROUP BY channel_group`, [stationId, namespaceKey, JSON.stringify([{ target: "channel_group_delete_ratio", applied: true }])]);
+    return new Map(rows.map(row => [row.channel_group, Number(row.id)]));
+  }
+
   async upsertChannelGroupMeta({ stationId, namespaceKey, groupName, savedDescription, createdByConsole = false, updatedAtMs }) {
     const created = Number(createdByConsole);
     await this.pool.query(`INSERT INTO group_pricing_channel_groups (
@@ -93,6 +114,28 @@ export class GroupPricingStore {
     const [[row]] = await this.pool.query(`SELECT * FROM group_pricing_channel_groups
       WHERE station_id = ? AND own_namespace_key = ? AND group_name = ?`, [stationId, namespaceKey, groupName]);
     return channelGroupMetaFromRow(row);
+  }
+
+  async deleteChannelGroupMeta(stationId, namespaceKey, groupName) {
+    await this.pool.query(`DELETE FROM group_pricing_channel_groups
+      WHERE station_id = ? AND own_namespace_key = ? AND group_name = ?`, [stationId, namespaceKey, groupName]);
+  }
+
+  async deleteChannelGroupMetaWithAudit(data) {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const store = new GroupPricingStore(conn);
+      await store.deleteChannelGroupMeta(data.stationId, data.namespaceKey, data.channelGroup);
+      const revision = await store.createRevision(data);
+      await conn.commit();
+      return revision;
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
   }
 
   async createAssignment(data) {
@@ -148,11 +191,13 @@ export class MemoryGroupPricingStore {
   #nextAssignmentId = 1;
   #channelGroupMeta = new Map();
 
-  async createRevision(data) {
+  #insertRevision(data) {
     const revision = { ...initialRevision(data), id: this.#nextId++ };
     this.#rows.set(revision.id, structuredClone(revision));
     return structuredClone(revision);
   }
+
+  async createRevision(data) { return this.#insertRevision(data); }
 
   async updateRevision(id, { after, changes, status, errorMessage, updatedAtMs }) {
     const row = this.#rows.get(id);
@@ -173,6 +218,27 @@ export class MemoryGroupPricingStore {
       unresolved.includes(row.status)) ?? null);
   }
 
+  async latestGroupRevisionId(stationId, namespaceKey, groupName) {
+    return [...this.#rows.values()].reverse().find(row => row.stationId === stationId && row.namespaceKey === namespaceKey &&
+      row.channelGroup === groupName)?.id ?? null;
+  }
+
+  async unsettledDeletedChannelGroups(stationId, namespaceKey) {
+    return new Set([...this.#rows.values()].filter(row => row.stationId === stationId && row.namespaceKey === namespaceKey &&
+      row.kind === "delete_channel_group" && unsettledDeletes.includes(row.status)).map(row => row.channelGroup));
+  }
+
+  async latestConfirmedDeleteRevisionIds(stationId, namespaceKey) {
+    const ids = new Map();
+    for (const row of this.#rows.values()) {
+      if (row.stationId === stationId && row.namespaceKey === namespaceKey && row.kind === "delete_channel_group" &&
+        (row.status === "applied" || row.changes.some(change => change.target === "channel_group_delete_ratio" && change.applied === true))) {
+        ids.set(row.channelGroup, row.id);
+      }
+    }
+    return ids;
+  }
+
   async upsertChannelGroupMeta({ stationId, namespaceKey, groupName, savedDescription, createdByConsole = false, updatedAtMs }) {
     const key = JSON.stringify([stationId, namespaceKey, groupName]);
     const previous = this.#channelGroupMeta.get(key);
@@ -188,6 +254,16 @@ export class MemoryGroupPricingStore {
 
   async getChannelGroupMeta(stationId, namespaceKey, groupName) {
     return structuredClone(this.#channelGroupMeta.get(JSON.stringify([stationId, namespaceKey, groupName])) ?? null);
+  }
+
+  async deleteChannelGroupMeta(stationId, namespaceKey, groupName) {
+    this.#channelGroupMeta.delete(JSON.stringify([stationId, namespaceKey, groupName]));
+  }
+
+  async deleteChannelGroupMetaWithAudit(data) {
+    const revision = this.#insertRevision(data);
+    this.#channelGroupMeta.delete(JSON.stringify([data.stationId, data.namespaceKey, data.channelGroup]));
+    return revision;
   }
 
   async createAssignment(data) {

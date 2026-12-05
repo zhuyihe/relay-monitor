@@ -1,6 +1,6 @@
 "use client";
 // 渠道分组 Phase A 弹窗：新建渠道分组（公开倍率 + 可选默认可用性），以及编辑渠道分组说明与默认可用性。
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Checkbox, Input, Modal, Switch } from "antd";
 import { api } from "../../../lib/client";
 import type { ApiError } from "../../../lib/client";
@@ -17,6 +17,8 @@ import {
 } from "./pricing-format";
 import type {
   ChannelGroupPricing,
+  DeleteChannelGroupBlocker,
+  DeleteChannelGroupPreview,
   GroupPricingData,
   GroupPricingRevision,
 } from "./pricing-format";
@@ -350,7 +352,7 @@ export function PricingCreateChannelGroupModal({
             )}
 
             <div className="jy-gp-modal-note">
-              <label htmlFor="jy-gp-new-cg-note">{C.modalNoteLabel}</label>
+              <label htmlFor="jy-gp-new-cg-note">{C.createChannelNoteLabel}</label>
               <Input
                 id="jy-gp-new-cg-note"
                 maxLength={128}
@@ -394,6 +396,7 @@ export function PricingChannelMetaModal({
   initialDefaultUsable,
   onClose,
   onSaved,
+  onDeleted,
   onStaleRefresh,
 }: {
   open: boolean;
@@ -402,6 +405,7 @@ export function PricingChannelMetaModal({
   initialDefaultUsable?: boolean | null;
   onClose: () => void;
   onSaved: (nextData: GroupPricingData, revision: GroupPricingRevision | null, localOnly: boolean) => void;
+  onDeleted: (nextData: GroupPricingData, revision: GroupPricingRevision | null, deletedName: string, localOnly: boolean) => void;
   onStaleRefresh: () => void;
 }) {
   const [defaultUsable, setDefaultUsable] = useState(false);
@@ -413,7 +417,25 @@ export function PricingChannelMetaModal({
   const [staleErr, setStaleErr] = useState<string | null>(null);
   const [errBox, setErrBox] = useState<{ title: string; desc?: string; raw?: string } | null>(null);
 
+  // 安全删除空渠道分组状态（仅实时预检通过后才展开二次确认）
+  const [deleteChecking, setDeleteChecking] = useState(false);
+  const [deletePreview, setDeletePreview] = useState<DeleteChannelGroupPreview | null>(null);
+  const [deleteBlockers, setDeleteBlockers] = useState<DeleteChannelGroupBlocker[] | null>(null);
+  const [deleteConfirmName, setDeleteConfirmName] = useState("");
+  const [deleteNote, setDeleteNote] = useState("");
+  const [deleteConfirmed, setDeleteConfirmed] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deletePartialRev, setDeletePartialRev] = useState<GroupPricingRevision | null>(null);
+  const [deleteErr, setDeleteErr] = useState<{ title: string; desc?: string; raw?: string } | null>(null);
+  const deleteReqSeq = useRef(0);
+  const latestContextRef = useRef({ open, groupName: group?.name ?? "", baseHash });
+  latestContextRef.current = { open, groupName: group?.name ?? "", baseHash };
+
+  const groupName = group?.name ?? "";
+
+  // 打开弹窗或切换分组时完整重置；同一分组仅 baseHash 刷新时作废旧预检，但保留 partial 步骤表供查看。
   useEffect(() => {
+    deleteReqSeq.current += 1;
     if (!open || !group) return;
     const prevUsable = Boolean(group.defaultUsable);
     setDefaultUsable(initialDefaultUsable != null ? initialDefaultUsable : prevUsable);
@@ -423,7 +445,28 @@ export function PricingChannelMetaModal({
     setSubmitting(false);
     setStaleErr(null);
     setErrBox(null);
-  }, [open, group, initialDefaultUsable]);
+    setDeleteChecking(false);
+    setDeletePreview(null);
+    setDeleteBlockers(null);
+    setDeleteConfirmName("");
+    setDeleteNote("");
+    setDeleteConfirmed(false);
+    setDeleting(false);
+    setDeletePartialRev(null);
+    setDeleteErr(null);
+  }, [open, groupName, initialDefaultUsable]);
+
+  useEffect(() => {
+    if (!open || !groupName) return;
+    deleteReqSeq.current += 1;
+    setDeleteChecking(false);
+    setDeletePreview(null);
+    setDeleteConfirmName("");
+    setDeleteConfirmed(false);
+    setDeleteNote("");
+  }, [baseHash]);
+
+  const busy = submitting || deleteChecking || deleting;
 
   const prevUsable = Boolean(group?.defaultUsable);
   const prevUpstreamDesc = prevUsable ? (group?.upstreamDescription ?? "") : "";
@@ -447,7 +490,7 @@ export function PricingChannelMetaModal({
   const needConfirm = upstreamWillChange;
 
   const submit = async () => {
-    if (!group || submitting || descErr || blockedEnableNoRatio || !hasChange || (needConfirm && !confirmed)) return;
+    if (!group || busy || descErr || blockedEnableNoRatio || !hasChange || (needConfirm && !confirmed)) return;
     setSubmitting(true);
     setStaleErr(null);
     setErrBox(null);
@@ -489,16 +532,152 @@ export function PricingChannelMetaModal({
     }
   };
 
+  const runDeletePreflight = async () => {
+    if (!group || busy) return;
+    const reqId = ++deleteReqSeq.current;
+    const reqGroup = group.name;
+    const reqHash = baseHash;
+    setDeleteChecking(true);
+    setDeletePreview(null);
+    setDeleteConfirmName("");
+    setDeleteNote("");
+    setDeleteConfirmed(false);
+    setDeleteErr(null);
+    setDeletePartialRev(null);
+    setDeleteBlockers(null);
+    setStaleErr(null);
+    try {
+      const res = await api("/api/group-pricing/channel-groups/delete", {
+        method: "POST",
+        body: { name: reqGroup, baseHash: reqHash, dryRun: true },
+      });
+      const ctx = latestContextRef.current;
+      if (reqId !== deleteReqSeq.current || !ctx.open || ctx.groupName !== reqGroup || ctx.baseHash !== reqHash) return;
+      const pv: DeleteChannelGroupPreview | null = res?.preview ?? null;
+      if (!pv) {
+        setDeleteErr({ title: "未拿到删除预检结果，请重试" });
+        return;
+      }
+      setDeletePreview(pv);
+      setDeleteBlockers(pv.canDelete ? null : pv.blockers);
+    } catch (err: any) {
+      const ctx = latestContextRef.current;
+      if (reqId !== deleteReqSeq.current || !ctx.open || ctx.groupName !== reqGroup || ctx.baseHash !== reqHash) return;
+      const e = err as ApiError;
+      if (e.code === "PRICING_STALE" || e.code === "PRICING_UNRESOLVED_PENDING") {
+        setStaleErr(e.code === "PRICING_UNRESOLVED_PENDING" ? C.pendingNoticeDesc : C.staleDesc);
+      } else if (e.code === "PRICING_CATALOGUE_UNAVAILABLE") {
+        setDeleteErr({ title: C.createCatalogueUnreadyTitle, desc: C.createCatalogueUnreadyDesc, raw: e.message });
+      } else if (e.code === "GROUP_RATIO_MALFORMED") {
+        setDeleteErr({ title: C.malformedTitle, desc: C.malformedDesc, raw: e.message });
+      } else if (e.code === "OWN_OPTION_WRITE_DENIED" || e.code === "OWN_OPTION_READ_DENIED") {
+        setDeleteErr({ title: C.writeDeniedTitle, desc: C.writeDeniedDesc, raw: e.message });
+      } else {
+        const desc = describeError(e);
+        setDeleteErr({ title: desc.text, raw: e.message || desc.raw });
+      }
+    } finally {
+      if (reqId === deleteReqSeq.current) setDeleteChecking(false);
+    }
+  };
+
+  const submitDelete = async () => {
+    if (
+      !group
+      || !deletePreview
+      || !deletePreview.canDelete
+      || !deletePreview.previewToken
+      || deleteConfirmName !== group.name
+      || !deleteConfirmed
+      || busy
+    ) {
+      return;
+    }
+    const reqId = ++deleteReqSeq.current;
+    const reqGroup = group.name;
+    setDeleting(true);
+    setDeleteErr(null);
+    setDeletePartialRev(null);
+    setStaleErr(null);
+    try {
+      const res = await api("/api/group-pricing/channel-groups/delete", {
+        method: "POST",
+        body: {
+          name: reqGroup,
+          confirmName: deleteConfirmName,
+          baseHash: deletePreview.baseHash,
+          confirmed: true,
+          previewToken: deletePreview.previewToken,
+          note: deleteNote.trim() || undefined,
+        },
+      });
+      if (reqId !== deleteReqSeq.current || !latestContextRef.current.open || latestContextRef.current.groupName !== reqGroup) {
+        if (res?.ok && res?.status === "applied" && res?.data) {
+          onDeleted(res.data, res.revision ?? null, reqGroup, Boolean(res.localOnly));
+        }
+        return;
+      }
+      if (res?.ok && res?.status === "applied" && res?.data) {
+        onDeleted(res.data, res.revision ?? null, reqGroup, Boolean(res.localOnly));
+      } else {
+        onStaleRefresh();
+        setDeleteErr({ title: C.deleteChannelPartialTitle, desc: C.deleteChannelPartialDesc });
+      }
+    } catch (err: any) {
+      if (reqId !== deleteReqSeq.current || !latestContextRef.current.open || latestContextRef.current.groupName !== reqGroup) return;
+      const e = err as ApiError;
+      if (e.code === "PRICING_CHANNEL_GROUP_DELETE_BLOCKED" && Array.isArray(e.payload?.blockers)) {
+        setDeleteBlockers(e.payload.blockers);
+        setDeletePreview(null);
+        setDeleteConfirmName("");
+        setDeleteConfirmed(false);
+      } else if (e.code === "PRICING_STALE" || e.code === "PRICING_UNRESOLVED_PENDING") {
+        setStaleErr(e.code === "PRICING_UNRESOLVED_PENDING" ? C.pendingNoticeDesc : C.staleDesc);
+        setDeletePreview(null);
+        setDeleteConfirmName("");
+        setDeleteConfirmed(false);
+      } else if (e.code === "OWN_OPTION_WRITE_DENIED") {
+        setDeleteErr({ title: C.writeDeniedTitle, desc: C.writeDeniedDesc, raw: e.message });
+      } else if (e.code === "PRICING_CATALOGUE_UNAVAILABLE") {
+        setDeleteErr({ title: C.createCatalogueUnreadyTitle, desc: C.createCatalogueUnreadyDesc, raw: e.message });
+      } else if (e.code === "GROUP_RATIO_MALFORMED") {
+        setDeleteErr({ title: C.malformedTitle, desc: C.malformedDesc, raw: e.message });
+      } else if (
+        (e.code === "OWN_OPTION_PARTIAL_WRITE" || e.code === "OWN_OPTION_UNVERIFIED")
+        && e.payload?.revision
+      ) {
+        setDeletePartialRev(e.payload.revision);
+        setDeletePreview(null);
+        setDeleteConfirmName("");
+        setDeleteConfirmed(false);
+        onStaleRefresh();
+      } else {
+        const desc = describeError(e);
+        setDeleteErr({ title: desc.text, raw: e.message || desc.raw });
+      }
+    } finally {
+      if (reqId === deleteReqSeq.current) setDeleting(false);
+    }
+  };
+
   if (!group) return null;
+
+  const canConfirmDelete = Boolean(
+    deletePreview?.canDelete
+    && deletePreview.previewToken
+    && deleteConfirmName === group.name
+    && deleteConfirmed
+    && !busy,
+  );
 
   return (
     <Modal
       open={open}
-      onCancel={() => { if (!submitting) onClose(); }}
+      onCancel={() => { if (!busy) onClose(); }}
       title={C.editChannelMetaTitle(group.name)}
-      width={560}
+      width={600}
       destroyOnHidden
-      mask={{ closable: !submitting }}
+      mask={{ closable: !busy }}
       footer={null}
     >
       <div className="jy-gp-modal-body">
@@ -633,11 +812,11 @@ export function PricingChannelMetaModal({
         )}
 
         <div className="jy-gp-panel-footer">
-          <Button onClick={onClose} disabled={submitting}>取消</Button>
+          <Button onClick={onClose} disabled={busy}>取消</Button>
           <Button
             type="primary"
             loading={submitting}
-            disabled={!hasChange || !!descErr || blockedEnableNoRatio || (needConfirm && !confirmed)}
+            disabled={busy || !hasChange || !!descErr || blockedEnableNoRatio || (needConfirm && !confirmed)}
             onClick={() => void submit()}
           >
             {submitting
@@ -646,6 +825,193 @@ export function PricingChannelMetaModal({
                 ? C.editChannelMetaSubmitBtn
                 : C.editChannelMetaSaveLocalBtn}
           </Button>
+        </div>
+
+        {/* 危险操作区：先实时全量检查引用，0 引用后再输入精确分组名二次确认 */}
+        <div className="jy-gp-danger-zone">
+          <div className="jy-gp-danger-head">
+            <div>
+              <strong className="jy-gp-danger-title">{C.deleteChannelZoneTitle}</strong>
+              <p className="jy-caption" style={{ margin: "2px 0 0" }}>{C.deleteChannelZoneDesc}</p>
+            </div>
+            <Button
+              size="small"
+              danger
+              loading={deleteChecking}
+              disabled={busy}
+              onClick={() => void runDeletePreflight()}
+            >
+              {deleteChecking
+                ? C.deleteChannelCheckingBtn
+                : deletePreview || deleteBlockers || deletePartialRev
+                  ? C.deleteChannelRecheckBtn
+                  : C.deleteChannelCheckBtn}
+            </Button>
+          </div>
+
+          {deleteErr && (
+            <Alert
+              type="error"
+              showIcon
+              title={deleteErr.title}
+              description={
+                <>
+                  {deleteErr.desc && <p style={{ margin: "0 0 6px" }}>{deleteErr.desc}</p>}
+                  {deleteErr.raw && <ErrorDetail raw={deleteErr.raw} />}
+                </>
+              }
+            />
+          )}
+
+          {deletePartialRev && (
+            <>
+              <Alert type="warning" showIcon title={C.deleteChannelPartialTitle} description={C.deleteChannelPartialDesc} />
+              <div className="jy-gp-modal-table-wrap">
+                <table className="jy-gp-preview-table jy-num">
+                  <thead>
+                    <tr>
+                      <th>步骤</th>
+                      <th className="r">结果</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {deletePartialRev.changes.map((ch, idx) => (
+                      <tr key={idx}>
+                        <td>
+                          <strong>
+                            {ch.target === "channel_group_delete_visibility"
+                              ? C.historyDeleteVisibilityItemLabel
+                              : ch.target === "channel_group_delete_ratio"
+                                ? C.historyDeleteRatioItemLabel
+                                : C.historyDeleteMetaItemLabel}
+                          </strong>
+                        </td>
+                        <td className="r">
+                          <StatusText level={ch.applied === true ? "good" : ch.applied === false ? "crit" : "warn"}>
+                            {ch.applied === true ? "已移除" : ch.applied === false ? "未移除" : "待确认"}
+                          </StatusText>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {deleteBlockers && deleteBlockers.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              title={C.deleteChannelBlockedTitle}
+              description={
+                <ul className="jy-gp-impact-list" style={{ marginTop: 4 }}>
+                  {deleteBlockers.map((b, idx) => (
+                    <li key={`${b.code}:${idx}`}>{b.message}</li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
+
+          {deletePreview?.canDelete && (
+            <div className="jy-gp-danger-confirm">
+              <Alert
+                type={deletePreview.mode === "local_only" ? "info" : "warning"}
+                showIcon
+                title={deletePreview.mode === "local_only" ? C.deleteChannelLocalOnlyTitle : C.deleteChannelReadyTitle}
+                description={
+                  <div className="jy-gp-danger-summary">
+                    <div className="jy-caption" style={{ fontWeight: 600 }}>{C.deleteChannelRemovalTitle}</div>
+                    <ul className="jy-gp-impact-list">
+                      {deletePreview.removal.inGroupRatio && (
+                        <li>
+                          主站公开倍率：{formatPriceCny(deletePreview.removal.publicPriceCny)}（{formatRatioText(deletePreview.removal.publicRatio)}）
+                        </li>
+                      )}
+                      {deletePreview.removal.inUserUsableGroups && (
+                        <li>
+                          主站默认可用组：{C.channelVisibilityOnText(deletePreview.removal.upstreamDescription)}
+                        </li>
+                      )}
+                      {deletePreview.removal.hasLocalMeta && (
+                        <li>
+                          控制台本地记录：{deletePreview.removal.savedDescription ? `暂存说明「${deletePreview.removal.savedDescription}」` : "本地分组标记"}
+                        </li>
+                      )}
+                    </ul>
+                    {deletePreview.warnings.length > 0 && (
+                      <ul className="jy-gp-impact-list" style={{ marginTop: 4 }}>
+                        {deletePreview.warnings.map((w, idx) => (
+                          <li key={`${w.code}:${idx}`}>{w.message}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                }
+              />
+
+              <div className="jy-gp-field">
+                <label className="jy-gp-field-label" htmlFor="jy-gp-delete-confirm-name">
+                  {C.deleteChannelConfirmInputLabel(group.name)}
+                </label>
+                <Input
+                  id="jy-gp-delete-confirm-name"
+                  placeholder={C.deleteChannelConfirmInputPlaceholder(group.name)}
+                  value={deleteConfirmName}
+                  disabled={deleting}
+                  onChange={(e) => setDeleteConfirmName(e.target.value)}
+                />
+              </div>
+
+              <div className="jy-gp-modal-note">
+                <label htmlFor="jy-gp-delete-note">{C.deleteChannelNoteLabel}</label>
+                <Input
+                  id="jy-gp-delete-note"
+                  maxLength={128}
+                  placeholder={C.deleteChannelNotePlaceholder}
+                  value={deleteNote}
+                  disabled={deleting}
+                  onChange={(e) => setDeleteNote(e.target.value)}
+                />
+              </div>
+
+              <Checkbox
+                checked={deleteConfirmed}
+                disabled={deleting}
+                onChange={(e) => setDeleteConfirmed(e.target.checked)}
+              >
+                <span>
+                  {deletePreview.mode === "local_only" ? C.deleteChannelLocalConfirmCheck : C.deleteChannelConfirmCheck}
+                </span>
+              </Checkbox>
+
+              <div className="jy-gp-panel-footer">
+                <Button
+                  size="small"
+                  disabled={deleting}
+                  onClick={() => {
+                    setDeletePreview(null);
+                    setDeleteConfirmName("");
+                    setDeleteConfirmed(false);
+                    setDeleteNote("");
+                  }}
+                >
+                  取消删除
+                </Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  danger
+                  loading={deleting}
+                  disabled={!canConfirmDelete}
+                  onClick={() => void submitDelete()}
+                >
+                  {deleting ? C.deleteChannelDeletingBtn : C.deleteChannelSubmitBtn}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </Modal>

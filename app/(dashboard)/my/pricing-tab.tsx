@@ -318,6 +318,22 @@ export function PricingTab({
     message.success(localOnly ? C.editChannelMetaLocalSuccess : C.editChannelMetaSuccess);
   };
 
+  const handleChannelGroupDeleted = (
+    nextData: GroupPricingData,
+    _rev: GroupPricingRevision | null,
+    deletedName: string,
+    localOnly: boolean,
+  ) => {
+    setChannelMetaModal(null);
+    applyNewSnapshot(nextData);
+    const nextPicked = nextData.channelGroups.find((g) => g.name === selectedName && g.name !== deletedName)?.name
+      || nextData.channelGroups[0]?.name
+      || null;
+    if (selectedName === deletedName) onUrlPatch?.({ group: nextPicked });
+    setHistoryRefreshKey((k) => k + 1);
+    message.success(localOnly ? C.deleteChannelLocalSuccess(deletedName) : C.deleteChannelSuccess(deletedName));
+  };
+
   const handleGroupCreated = (nextData: GroupPricingData, _rev: GroupPricingRevision, userGroup: string) => {
     setView("customer");
     applyNewSnapshot(nextData, userGroup);
@@ -1241,6 +1257,7 @@ export function PricingTab({
         initialDefaultUsable={channelMetaModal?.initialDefaultUsable}
         onClose={() => setChannelMetaModal(null)}
         onSaved={handleChannelMetaSaved}
+        onDeleted={handleChannelGroupDeleted}
         onStaleRefresh={() => void load(true)}
       />
 

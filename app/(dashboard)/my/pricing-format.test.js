@@ -384,4 +384,25 @@ test("渠道分组 Phase A：新建校验、说明校验与建组记录回滚可
     }),
     true,
   );
+  assert.equal(
+    hasRevertibleChanges({
+      ...hiddenCreateRev,
+      kind: "delete_channel_group",
+      changes: [
+        { target: "channel_group_delete_visibility", channelGroup: "claude-vip", userGroup: null, action: "remove", applied: true },
+        { target: "channel_group_delete_ratio", channelGroup: "claude-vip", userGroup: null, action: "remove", applied: true },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    hasRevertibleChanges({
+      ...hiddenCreateRev,
+      kind: "delete_channel_group",
+      changes: [
+        { target: "channel_group_visibility", channelGroup: "claude-vip", userGroup: null, action: "remove", applied: true },
+      ],
+    }),
+    false,
+  );
 });

@@ -20,10 +20,48 @@ export function defineGroupPricingStoreContract(name, createStore) {
       const rows = await store.listChannelGroupMeta(stationId, namespaceKey);
       assert.deepEqual(new Map(rows.map(row => [row.groupName, row])), new Map([["Gold", changed], ["gold", otherCase]]));
       assert.deepEqual(await store.listChannelGroupMeta(stationId, "swapped"), [swapped]);
+      await store.deleteChannelGroupMeta(stationId, namespaceKey, "Gold");
+      await store.deleteChannelGroupMeta(stationId, namespaceKey, "Gold");
+      assert.equal(await store.getChannelGroupMeta(stationId, namespaceKey, "Gold"), null);
+      assert.deepEqual(await store.listChannelGroupMeta(stationId, namespaceKey), [otherCase]);
+      assert.deepEqual(await store.listChannelGroupMeta(stationId, "swapped"), [swapped]);
       await store.deleteStation(stationId);
       assert.deepEqual(await store.listChannelGroupMeta(stationId, namespaceKey), []);
       assert.deepEqual(await store.listChannelGroupMeta(stationId, "swapped"), []);
       assert.deepEqual(await store.listChannelGroupMeta(otherStation, namespaceKey), [separate]);
+    } finally {
+      await store.deleteStation(stationId);
+      await store.deleteStation(otherStation);
+    }
+  });
+
+  test(`${name} 每组取最新已确认删除记录，按站点、账号和分组大小写区分`, async () => {
+    const store = await createStore();
+    const stationId = "pricing-delete-contract", namespaceKey = "original", otherStation = `${stationId}-other`;
+    const input = { stationId, namespaceKey, channelGroup: "Gold", actor: "tester", kind: "delete_channel_group", sellRate: 1,
+      sellRateConfigured: false, summary: "删除分组", before: {}, target: {}, changes: [], createdAtMs: 1234 };
+    try {
+      assert.equal(await store.latestGroupRevisionId(stationId, namespaceKey, "Gold"), null);
+      assert.deepEqual(await store.latestConfirmedDeleteRevisionIds(stationId, namespaceKey), new Map());
+      await store.createRevision({ ...input, status: "applied" });
+      const ratio = { target: "channel_group_delete_ratio", applied: true };
+      const partial = await store.createRevision({ ...input, status: "partial", changes: [ratio, { target: "channel_group_delete_visibility", applied: false }] });
+      const localMeta = await store.upsertChannelGroupMeta({ stationId, namespaceKey, groupName: "gold", savedDescription: "备用", updatedAtMs: 1234 });
+      const local = await store.deleteChannelGroupMetaWithAudit({ ...input, channelGroup: "gold", status: "applied",
+        changes: [{ target: "channel_group_delete_meta", applied: true, beforeDescription: localMeta.savedDescription }] });
+      assert.equal(await store.getChannelGroupMeta(stationId, namespaceKey, "gold"), null);
+      assert.deepEqual(await store.getRevision(local.id), local);
+      await store.createRevision({ ...input, status: "partial", changes: [{ ...ratio, applied: false }, { target: "channel_group_delete_visibility", applied: true }] });
+      await store.createRevision({ ...input, kind: "apply", status: "applied" });
+      const pending = await store.createRevision({ ...input, channelGroup: "pending", status: "pending" });
+      const unverified = await store.createRevision({ ...input, channelGroup: "unverified", status: "unverified" });
+      const newest = await store.createRevision({ ...input, kind: "create_channel_group", status: "applied" });
+      await store.createRevision({ ...input, namespaceKey: "other", status: "partial" });
+      await store.createRevision({ ...input, stationId: otherStation, status: "applied" });
+      assert.deepEqual(await store.latestConfirmedDeleteRevisionIds(stationId, namespaceKey), new Map([["Gold", partial.id], ["gold", local.id]]));
+      assert.equal(await store.latestGroupRevisionId(stationId, namespaceKey, "Gold"), newest.id);
+      assert.equal(await store.latestGroupRevisionId(stationId, namespaceKey, "gold"), local.id);
+      assert.deepEqual(await store.unsettledDeletedChannelGroups(stationId, namespaceKey), new Set(["Gold", pending.channelGroup, unverified.channelGroup]));
     } finally {
       await store.deleteStation(stationId);
       await store.deleteStation(otherStation);

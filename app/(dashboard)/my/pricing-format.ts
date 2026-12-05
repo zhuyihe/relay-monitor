@@ -68,7 +68,15 @@ export type UserGroupMeta = {
 };
 
 export type GroupPricingChange = {
-  target: "public" | "override" | "user_group_register" | "channel_group_create" | "channel_group_visibility";
+  target:
+    | "public"
+    | "override"
+    | "user_group_register"
+    | "channel_group_create"
+    | "channel_group_visibility"
+    | "channel_group_delete_visibility"
+    | "channel_group_delete_ratio"
+    | "channel_group_delete_meta";
   channelGroup: string | null;
   userGroup: string | null;
   action: "set" | "remove";
@@ -89,7 +97,7 @@ export type GroupPricingRevision = {
   stationId: string;
   channelGroup: string | null;
   actor: string;
-  kind: "apply" | "rollback" | "create_channel_group" | "channel_visibility";
+  kind: "apply" | "rollback" | "create_channel_group" | "channel_visibility" | "delete_channel_group";
   sourceRevisionId: number | null;
   sellRate: number;
   sellRateConfigured: boolean;
@@ -103,15 +111,48 @@ export type GroupPricingRevision = {
 };
 
 export type RollbackConflict = {
-  target: "public" | "override" | "channel_group_visibility";
-  channelGroup: string;
+  target: "public" | "override" | "channel_group_visibility" | "user_group_register" | "channel_group_create";
+  channelGroup: string | null;
   userGroup: string | null;
+  reason?: "group_deleted" | "missing_group_ratio" | string;
   expectedRatio?: number | null;
   currentRatio?: number | null;
   expectedDefaultUsable?: boolean;
   currentDefaultUsable?: boolean;
   expectedDescription?: string | null;
   currentDescription?: string | null;
+};
+
+export type DeleteChannelGroupBlocker = {
+  code: string;
+  message: string;
+  count?: number;
+};
+
+export type DeleteChannelGroupWarning = {
+  code: string;
+  message: string;
+};
+
+export type DeleteChannelGroupPreview = {
+  name: string;
+  mode: "upstream" | "local_only";
+  baseHash: string;
+  checkedAtMs: number;
+  canDelete: boolean;
+  blockers: DeleteChannelGroupBlocker[];
+  warnings: DeleteChannelGroupWarning[];
+  removal: {
+    inGroupRatio: boolean;
+    publicRatio: number | null;
+    publicPriceCny: number | null;
+    inUserUsableGroups: boolean;
+    upstreamDescription: string | null;
+    hasLocalMeta: boolean;
+    savedDescription: string | null;
+  };
+  previewToken: string | null;
+  expiresAtMs: number | null;
 };
 
 export type RollbackPreview = {
@@ -1095,10 +1136,15 @@ export function buildCreateChannelGroupPlan(
   };
 }
 
-// 仅当存在已实际写入的非建组/非注册类变更时，才允许发起恢复。
+const REVERTIBLE_CHANGE_TARGETS = new Set<GroupPricingChange["target"]>([
+  "public",
+  "override",
+  "channel_group_visibility",
+]);
+
+// 仅当不是删除记录且存在已实际写入的白名单可恢复变更时，才允许发起恢复。
 export function hasRevertibleChanges(rev: GroupPricingRevision): boolean {
+  if (rev.kind === "delete_channel_group") return false;
   if (rev.status !== "applied" && rev.status !== "partial") return false;
-  return rev.changes.some(
-    (ch) => ch.target !== "user_group_register" && ch.target !== "channel_group_create" && ch.applied === true,
-  );
+  return rev.changes.some((ch) => REVERTIBLE_CHANGE_TARGETS.has(ch.target) && ch.applied === true);
 }

@@ -372,6 +372,44 @@
   background: var(--jy-plane);
 }
 
+.jy-gp-danger-zone {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--jy-rule);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.jy-gp-danger-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.jy-gp-danger-title {
+  font-size: 13px;
+  color: var(--jy-crit-ink);
+}
+
+.jy-gp-danger-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--jy-crit-rule, var(--jy-rule));
+  border-radius: var(--jy-r1);
+  background: var(--jy-plane);
+}
+
+.jy-gp-danger-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .jy-gp-head-desc {
   margin: 0;
   font-size: 12px;
