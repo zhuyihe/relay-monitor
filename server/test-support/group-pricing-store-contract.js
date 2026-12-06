@@ -61,10 +61,43 @@ export function defineGroupPricingStoreContract(name, createStore) {
       assert.deepEqual(await store.latestConfirmedDeleteRevisionIds(stationId, namespaceKey), new Map([["Gold", partial.id], ["gold", local.id]]));
       assert.equal(await store.latestGroupRevisionId(stationId, namespaceKey, "Gold"), newest.id);
       assert.equal(await store.latestGroupRevisionId(stationId, namespaceKey, "gold"), local.id);
-      assert.deepEqual(await store.unsettledDeletedChannelGroups(stationId, namespaceKey), new Set(["Gold", pending.channelGroup, unverified.channelGroup]));
+      assert.deepEqual(await store.unsettledDeletedChannelGroups(stationId, namespaceKey), new Set([pending.channelGroup, unverified.channelGroup]));
     } finally {
       await store.deleteStation(stationId);
       await store.deleteStation(otherStation);
+    }
+  });
+
+  test(`${name} 删除保护只受同组最新生命周期事件影响`, async () => {
+    const store = await createStore();
+    const stationId = "pricing-delete-lifecycle", namespaceKey = "original", channelGroup = "Gold";
+    const input = { stationId, namespaceKey, channelGroup, actor: "tester", kind: "delete_channel_group", status: "partial",
+      sellRate: 1, sellRateConfigured: false, summary: "分组记录", before: {}, target: {}, changes: [], createdAtMs: 1234 };
+    const create = data => store.createRevision({ ...input, ...data });
+    const unsettled = () => store.unsettledDeletedChannelGroups(stationId, namespaceKey);
+    try {
+      await create();
+      for (const kind of ["apply", "channel_visibility", "rollback"]) await create({ kind, status: "applied" });
+      for (const status of ["failed", "unchanged"]) await create({ status });
+      await create({ namespaceKey: "other", status: "applied" });
+      await create({ channelGroup: "gold", status: "applied" });
+      assert.deepEqual(await unsettled(), new Set(["Gold"]));
+
+      await create({ status: "applied" });
+      assert.deepEqual(await unsettled(), new Set());
+      await create();
+      assert.deepEqual(await unsettled(), new Set(["Gold"]));
+      await create({ changes: [{ target: "channel_group_delete_ratio", applied: true }] });
+      assert.deepEqual(await unsettled(), new Set());
+
+      await create();
+      const creation = { kind: "create_channel_group", changes: [{ target: "channel_group_create", applied: false }] };
+      await create(creation);
+      assert.deepEqual(await unsettled(), new Set(["Gold"]));
+      await create({ ...creation, changes: [{ target: "channel_group_create", applied: true }] });
+      assert.deepEqual(await unsettled(), new Set());
+    } finally {
+      await store.deleteStation(stationId);
     }
   });
 

@@ -38,6 +38,8 @@ export const PRICING_COPY = Object.freeze({
   // 右侧工作台
   publicPriceLabel: "公开价",
   publicRatioHint: (ratio: string) => `倍率 ${ratio}`,
+  saveInitialPublicBtn: "写入主站公开价",
+  initialPublicPill: "首次写入",
   floorPriceLabel: "保底价（元 / 美元）",
   floorPlaceholder: (suggested: string | null) => (suggested ? `如 ${suggested}` : "如 1.75"),
   followPublicLabel: "差额跟调",
@@ -223,6 +225,7 @@ export const PRICING_COPY = Object.freeze({
   // 安全删除空渠道分组
   deleteChannelZoneTitle: "危险操作 · 删除渠道分组",
   deleteChannelZoneDesc: "仅允许删除无渠道、无客户专属价、无用户且未被其他规则引用的空渠道分组。",
+  deleteChannelUnregisteredHint: "该分组未在主站倍率表或默认可用组注册，无需在此删除。",
   deleteChannelCheckBtn: "检查是否可删除",
   deleteChannelRecheckBtn: "重新检查",
   deleteChannelCheckingBtn: "正在实时检查主站引用",

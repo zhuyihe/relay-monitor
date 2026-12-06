@@ -352,6 +352,7 @@ export type GroupDraft = {
   publicPriceText: string;
   floorPriceText: string;
   followPublic: boolean;
+  commitInitialPublic?: boolean;
   overrides: Record<string, OverrideDraft>;
   addedOrder: string[];
 };
@@ -464,6 +465,7 @@ export function initGroupDraft(group: ChannelGroupPricing): GroupDraft {
     publicPriceText: formatInputNumber(group.publicPriceCny),
     floorPriceText: "",
     followPublic: group.overrides.length > 0,
+    commitInitialPublic: false,
     overrides,
     addedOrder: [],
   };
@@ -575,8 +577,9 @@ export function buildDraftPlan(
   let publicChange: { action: "set"; ratio: number } | null = null;
   let effectivePublicPriceCny = group.publicPriceCny;
   const pubText = draft.publicPriceText.trim();
+  const commitInitial = !group.inGroupRatio && Boolean(draft.commitInitialPublic);
 
-  if (pubText !== formatInputNumber(group.publicPriceCny)) {
+  if (commitInitial || pubText !== formatInputNumber(group.publicPriceCny)) {
     const pubPrice = parsePositiveNumber(pubText);
     if (pubPrice == null) {
       errors.push("公开价须为大于 0 的数字");
@@ -587,15 +590,15 @@ export function buildDraftPlan(
       } else {
         const actualPrice = priceFromRatio(nextRatio, sellRate)!;
         effectivePublicPriceCny = actualPrice;
-        if (group.publicRatio == null || Math.abs(nextRatio - group.publicRatio) > EPS) {
+        if (!group.inGroupRatio || group.publicRatio == null || Math.abs(nextRatio - group.publicRatio) > EPS) {
           publicChange = { action: "set", ratio: nextRatio };
           items.push({
             target: "public",
             userGroup: null,
             action: "set",
-            beforeRatio: group.publicRatio,
+            beforeRatio: group.inGroupRatio ? group.publicRatio : null,
             afterRatio: nextRatio,
-            beforePriceCny: group.publicPriceCny,
+            beforePriceCny: group.inGroupRatio ? group.publicPriceCny : null,
             afterPriceCny: actualPrice,
             effectiveAfterPriceCny: actualPrice,
             activeUsers: 0,

@@ -406,3 +406,26 @@ test("渠道分组 Phase A：新建校验、说明校验与建组记录回滚可
     false,
   );
 });
+
+test("未在主站倍率表注册的分组支持显式首次写入当前 1× 公开价", () => {
+  const unregistered = {
+    ...sampleGroup,
+    name: "usable-only",
+    inGroupRatio: false,
+    publicRatio: 1,
+    publicPriceCny: 2,
+    overrides: [],
+    overrideCount: 0,
+    belowCostCount: 0,
+  };
+  const idle = initGroupDraft(unregistered);
+  assert.equal(buildDraftPlan(unregistered, idle, 2, new Map()).publicChange, null);
+
+  const explicit = { ...idle, commitInitialPublic: true };
+  const plan = buildDraftPlan(unregistered, explicit, 2, new Map());
+  assert.deepEqual(plan.errors, []);
+  assert.deepEqual(plan.publicChange, { action: "set", ratio: 1 });
+  assert.equal(plan.items[0].isNew, true);
+  assert.equal(plan.items[0].beforeRatio, null);
+  assert.equal(plan.items[0].beforePriceCny, null);
+});

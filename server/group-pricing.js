@@ -20,6 +20,7 @@ const WRITE_RESULTS = {
 const validHash = (hash) => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash);
 const validId = (id) => (typeof id === "number" || typeof id === "string" && /^\d+$/.test(id)) && Number.isSafeInteger(Number(id)) && Number(id) > 0;
 const validNote = (note) => note == null || typeof note === "string" && [...note].length <= 128;
+const recordableSellRate = rate => rate >= 0.000001 && rate <= 999999.999999;
 const ratioIn = (record, key) => Object.hasOwn(record, key) ? record[key] : null;
 const optionFields = { GroupRatio: "groupRatio", GroupGroupRatio: "groupGroupRatio", UserUsableGroups: "userUsableGroupsRaw" };
 const ratioAliases = { GroupRatio: "group_ratio_setting.group_ratio", GroupGroupRatio: "group_ratio_setting.group_group_ratio" };
@@ -276,22 +277,30 @@ export function getGroupPricing(rt) {
   return withOwn(rt, false, async (station, own) => {
     const current = await readCurrent(rt, station, own, false);
     const { options, channelMeta, authVersion, pendingRevision } = current;
-    const { groupRatio, userUsableGroupsRaw, groupGroupRatio } = options;
-    const candidates = !pendingRevision && userUsableGroupsRaw != null ? [...channelMeta.keys()].filter(name =>
-      !Object.hasOwn(groupRatio, name) && !Object.hasOwn(userUsableGroupsRaw, name) && !Object.hasOwn(groupGroupRatio, name) &&
+    const { groupGroupRatio } = options;
+    const candidates = !pendingRevision && recordableSellRate(own.sellRate) ? [...channelMeta.keys()].filter(name =>
+      channelGroupAbsent(options, name) && !Object.hasOwn(groupGroupRatio, name) &&
       !Object.values(groupGroupRatio).some(overrides => Object.hasOwn(overrides, name))) : [];
-    const inputs = await readPageInputs(rt, station, own, { refreshChannels: candidates.length > 0 });
+    let knownChannels;
     if (candidates.length) {
       const store = groupPricingStoreOf(rt);
       const unsettledGroups = await store.unsettledDeletedChannelGroups(own.id, own.namespaceKey);
-      const channelGroups = new Set(inputs.allChannels.flatMap(channel => channel.groups.map(name => name.toLowerCase())));
-      for (const name of candidates) {
-        if (unsettledGroups.has(name) || channelGroups.has(name.toLowerCase())) continue;
-        await deleteLocalChannelGroupMeta(store, own, channelMeta, name, "system", `清理渠道分组「${name}」的本地说明`);
+      const catalogue = await readDeleteCatalogue(rt, station, own, { allowIncomplete: true });
+      knownChannels = catalogue.allChannels ?? sharedOwnChannelList(rt, station, { requireSource: true }) ?? [];
+      if (catalogue.allChannels && catalogue.allUsers && catalogue.plans?.ok) {
+        const freshOptions = await readOptions(station, { requireUsableGroups: true, requireDeleteRefs: true }).catch(() => null);
+        if (freshOptions) {
+          for (const name of candidates) {
+            if (unsettledGroups.has(name) || !channelGroupAbsent(freshOptions, name) ||
+              channelGroupDeleteBlockers(name, freshOptions, catalogue).length) continue;
+            await deleteLocalChannelGroupMeta(store, own, channelMeta, name, "system", `清理渠道分组「${name}」的本地说明`);
+          }
+          current.options = freshOptions;
+          current.baseHash = pricingStateHash(own, authVersion, freshOptions, channelMeta);
+        }
       }
-      current.baseHash = pricingStateHash(own, authVersion, options, channelMeta);
     }
-    return pricingPage(own, current, inputs);
+    return pricingPage(own, current, await readPageInputs(rt, station, own, { knownChannels }));
   });
 }
 
@@ -336,7 +345,7 @@ export function listGroupPricingRevisions(rt, input) {
 async function publish(rt, station, own, { options, channelMeta, authVersion }, inputs, plan, { channelGroup, actor, floorCny = null, sourceRevisionId = null,
   kind = sourceRevisionId == null ? "apply" : "rollback", note = "", savedDescription }) {
   if (ownStationOf(rt)?.id !== own.id) throw stalePricing();
-  if (own.sellRate < 0.000001 || own.sellRate > 999999.999999) throw pricingInputError("自营站点售价超出可记录的范围");
+  if (!recordableSellRate(own.sellRate)) throw pricingInputError("自营站点售价超出可记录的范围");
   if (savedDescription !== undefined && Buffer.byteLength(savedDescription, "utf8") > 60000) {
     throw pricingInputError("分组说明过长，请填写较短的说明后再试");
   }
@@ -453,6 +462,7 @@ export function applyGroupPricing(rt, input, { actor }) {
     const plan = planGroupPricingApply({ ...current.options, channelGroup, sellRate: own.sellRate, floorCny, publicChange, overrideChanges });
     const inputs = await readPageInputs(rt, station, own);
     const existingGroup = Object.hasOwn(tables.groupRatio, channelGroup) || inputs.allChannels.some(channel => channel.groups.includes(channelGroup)) ||
+      tables.userUsableGroupsRaw != null && Object.hasOwn(tables.userUsableGroupsRaw, channelGroup) ||
       Object.values(tables.groupGroupRatio).some(overrides => Object.hasOwn(overrides, channelGroup));
     if (!existingGroup) throw pricingInputError("找不到要修改的渠道分组");
     const userGroups = new Set(inputs.users.map(user => user.group));
@@ -536,14 +546,17 @@ export function updateGroupPricingChannelGroupVisibility(rt, input, { actor }) {
   });
 }
 
-async function readDeleteCatalogue(rt, station, own) {
-  const catalogueUnavailable = () => pricingError("PRICING_CATALOGUE_UNAVAILABLE", "暂时读不到完整的渠道或用户目录，请稍后再试");
+async function readDeleteCatalogue(rt, station, own, { allowIncomplete = false } = {}) {
+  const catalogueUnavailable = () => {
+    if (allowIncomplete) return null;
+    throw pricingError("PRICING_CATALOGUE_UNAVAILABLE", "暂时读不到完整的渠道或用户目录，请稍后再试");
+  };
   const [allChannels, allUsers, plans] = await Promise.all([
-    ownChannelList(rt, station, { refresh: true }),
-    refreshVerifiedOwnUsers(rt, station, own.namespaceKey),
-    readOwnSubscriptionPlanGroups(station),
-  ]).catch(() => { throw catalogueUnavailable(); });
-  if (!allUsers) throw catalogueUnavailable();
+    ownChannelList(rt, station, { refresh: true }).catch(catalogueUnavailable),
+    refreshVerifiedOwnUsers(rt, station, own.namespaceKey).catch(catalogueUnavailable),
+    readOwnSubscriptionPlanGroups(station).catch(catalogueUnavailable),
+  ]);
+  if (!allUsers) catalogueUnavailable();
   return { allChannels, allUsers, plans };
 }
 
@@ -614,8 +627,11 @@ export function deleteGroupPricingChannelGroup(rt, input, { actor }) {
       throw error;
     });
     if (!dryRun && !deleteOptionsMatch(freshOptions, options)) throw stalePricing();
-    if (mode === "local_only" && !hasLocalMeta) throw pricingInputError("找不到要删除的渠道分组");
     const blockers = channelGroupDeleteBlockers(name, freshOptions, catalogue);
+    if (mode === "local_only" && !hasLocalMeta &&
+      (!dryRun || !blockers.some(({ code }) => code === "has_channels" || code === "has_customer_overrides"))) {
+      throw pricingInputError("找不到要删除的渠道分组");
+    }
     if (dryRun) {
       const warnings = [];
       if (inUserUsableGroups && Object.keys(userUsableGroupsRaw).length <= 1) {
@@ -639,7 +655,7 @@ export function deleteGroupPricingChannelGroup(rt, input, { actor }) {
       const result = await publish(rt, station, own, current, inputs, plan, { channelGroup: name, actor, kind: "delete_channel_group", note: trimmedNote });
       return { ...result, localOnly: false };
     }
-    if (own.sellRate < 0.000001 || own.sellRate > 999999.999999) throw pricingInputError("自营站点售价超出可记录的范围");
+    if (!recordableSellRate(own.sellRate)) throw pricingInputError("自营站点售价超出可记录的范围");
     const summary = `删除渠道分组「${name}」的本地说明${trimmedNote ? `。${trimmedNote}` : ""}`;
     const revision = await deleteLocalChannelGroupMeta(store, own, channelMeta, name, actor, summary);
     const nextBaseHash = pricingStateHash(own, authVersion, options, channelMeta);

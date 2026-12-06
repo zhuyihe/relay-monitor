@@ -25,7 +25,7 @@ test("MySQL 删除按主键传参，按原分组名取回最大删除记录编�
   const store = new GroupPricingStore({ async query(sql, params) {
     calls.push({ sql, params });
     if (sql.startsWith("SELECT id")) return [[{ id: "9" }]];
-    if (sql.startsWith("SELECT DISTINCT")) return [[{ channel_group: "Gold" }]];
+    if (sql.startsWith("SELECT channel_group FROM")) return [[{ channel_group: "Gold" }]];
     return [[{ channel_group: "Gold", id: "3" }, { channel_group: "gold", id: "7" }]];
   } });
   await store.deleteChannelGroupMeta("own", "account", "Gold");
@@ -38,8 +38,9 @@ test("MySQL 删除按主键传参，按原分组名取回最大删除记录编�
   assert.match(calls[2].sql, /channel_group = \? ORDER BY id DESC LIMIT 1$/);
   assert.deepEqual(calls[2].params, ["own", "account", "Gold"]);
   assert.deepEqual(await store.unsettledDeletedChannelGroups("own", "account"), new Set(["Gold"]));
-  assert.match(calls[3].sql, /kind = 'delete_channel_group' AND status IN \(\?\)$/);
-  assert.deepEqual(calls[3].params, ["own", "account", ["pending", "unverified", "partial"]]);
+  assert.match(calls[3].sql, /GROUP BY channel_group\s+HAVING MAX\(CASE WHEN kind = 'delete_channel_group' AND status IN \(\?\) THEN id ELSE 0 END\) >/);
+  assert.deepEqual(calls[3].params, ["own", "account", ["pending", "unverified", "partial"],
+    '[{"target":"channel_group_delete_ratio","applied":true}]', '[{"target":"channel_group_create","applied":true}]']);
 });
 
 for (const auditFails of [true, false]) {
@@ -75,6 +76,25 @@ for (const auditFails of [true, false]) {
     assert.equal(savedDescription, auditFails ? "备用" : null);
   });
 }
+
+test("MySQL 事务回退出错时保留最初的插入错误并销毁连接", async () => {
+  const operations = [], auditError = new Error("audit insert failed");
+  const conn = {
+    async beginTransaction() { operations.push("begin"); },
+    async query(sql) {
+      if (sql.startsWith("DELETE")) return [{}];
+      operations.push("audit");
+      throw auditError;
+    },
+    async rollback() { operations.push("rollback"); throw new Error("rollback failed"); },
+    destroy() { operations.push("destroy"); },
+    release() { operations.push("release"); },
+  };
+  const store = new GroupPricingStore({ getConnection: async () => conn });
+  await assert.rejects(store.deleteChannelGroupMetaWithAudit({ stationId: "own", namespaceKey: "account", channelGroup: "Gold" }),
+    error => error === auditError);
+  assert.deepEqual(operations, ["begin", "audit", "rollback", "destroy"]);
+});
 
 test("内存 Store 写不了审计时保留本地说明", async () => {
   const store = new MemoryGroupPricingStore();

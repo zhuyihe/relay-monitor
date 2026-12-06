@@ -305,6 +305,23 @@ test("仅本地说明的分组仍有渠道使用时，预检和执行都不写�
   assert.deepEqual(fixture.optionWrites, []);
 });
 
+test("仅由渠道或专属价引用的分组返回阻止删除的原因", async (t) => {
+  const fixture = groupPricingFixture(t);
+  globalThis.__pricingRuntime = fixture.rt;
+  const { baseHash, channelGroups } = await read(get(request()));
+  for (const [name, reason] of [["silver", "has_channels"], ["other", "has_customer_overrides"]]) {
+    assert.ok(channelGroups.some(group => group.name === name && !group.inGroupRatio));
+    const { preview } = await deleteChannel({ name, baseHash, dryRun: true });
+    assert.deepEqual([preview.canDelete, preview.previewToken, preview.expiresAtMs], [false, null, null]);
+    assert.deepEqual(preview.blockers.map(({ code, count }) => [code, count]), [[reason, 1]]);
+    assert.deepEqual([preview.removal.inGroupRatio, preview.removal.inUserUsableGroups, preview.removal.hasLocalMeta], [false, false, false]);
+  }
+  const unknown = await deleteChannel({ name: "missing", baseHash, dryRun: true }, 400);
+  assert.deepEqual([unknown.code, unknown.error], ["PRICING_INVALID_INPUT", "找不到要删除的渠道分组"]);
+  assert.deepEqual(fixture.optionWrites, []);
+  assert.deepEqual((await read(revisions(request("/revisions")))).revisions, []);
+});
+
 test("分组删除后按原参数重建，指纹相同也不能重放旧删除令牌", async (t) => {
   const fixture = groupPricingFixture(t), name = "Reserve";
   globalThis.__pricingRuntime = fixture.rt;
@@ -523,6 +540,20 @@ test("没有公开价的渠道组先保存倍率，之后才可加入默认可�
     publicChange: { action: "set", ratio: 2 } } })));
   const opened = await editVisibility({ ...input, baseHash: saved.data.baseHash });
   assert.equal(opened.data.channelGroups.find(group => group.name === "silver").defaultUsable, true);
+});
+
+test("仅在主站默认可用组里的分组可保存首次公开价", async (t) => {
+  const fixture = groupPricingFixture(t), name = "VisibilityOnly";
+  globalThis.__pricingRuntime = fixture.rt;
+  fixture.usable = { [name]: "" };
+  const { baseHash, channelGroups } = await read(get(request()));
+  const group = channelGroups.find(group => group.name === name);
+  assert.deepEqual([group.inGroupRatio, group.defaultUsable, group.channelCount], [false, true, 0]);
+  const saved = await read(apply(request("/apply", { body: { baseHash, channelGroup: name, publicChange: { action: "set", ratio: 1 } } })));
+  assert.deepEqual([saved.revision.changes[0].beforeRatio, saved.revision.changes[0].afterRatio], [null, 1]);
+  assert.equal(saved.data.channelGroups.find(group => group.name === name).inGroupRatio, true);
+  assert.deepEqual(fixture.optionWrites.map(({ key }) => key), ["GroupRatio"]);
+  assert.deepEqual(fixture.usable, { [name]: "" });
 });
 
 test("渠道可用性回滚使用最新的其他说明，冲突时不写入，恢复建组不会删除公开价", async (t) => {

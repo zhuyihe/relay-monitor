@@ -23,6 +23,31 @@ import type {
   GroupPricingRevision,
 } from "./pricing-format";
 
+type ErrBoxState = { title: string; desc?: string; raw?: string };
+
+function mapChannelPricingError(
+  e: ApiError,
+  opts?: { includeGroupExists?: boolean; includeReadDenied?: boolean },
+): { stale: string | null; box: ErrBoxState | null } {
+  if (opts?.includeGroupExists && e.code === "PRICING_GROUP_EXISTS") {
+    return { stale: null, box: { title: C.createChannelExistsTitle, desc: C.createChannelExistsDesc, raw: e.message } };
+  }
+  if (e.code === "PRICING_STALE" || e.code === "PRICING_UNRESOLVED_PENDING") {
+    return { stale: e.code === "PRICING_UNRESOLVED_PENDING" ? C.pendingNoticeDesc : C.staleDesc, box: null };
+  }
+  if (e.code === "OWN_OPTION_WRITE_DENIED" || (opts?.includeReadDenied && e.code === "OWN_OPTION_READ_DENIED")) {
+    return { stale: null, box: { title: C.writeDeniedTitle, desc: C.writeDeniedDesc, raw: e.message } };
+  }
+  if (e.code === "PRICING_CATALOGUE_UNAVAILABLE") {
+    return { stale: null, box: { title: C.createCatalogueUnreadyTitle, desc: C.createCatalogueUnreadyDesc, raw: e.message } };
+  }
+  if (e.code === "GROUP_RATIO_MALFORMED") {
+    return { stale: null, box: { title: C.malformedTitle, desc: C.malformedDesc, raw: e.message } };
+  }
+  const desc = describeError(e);
+  return { stale: null, box: { title: desc.text, raw: e.message || desc.raw } };
+}
+
 export function PricingCreateChannelGroupModal({
   open,
   data,
@@ -50,12 +75,18 @@ export function PricingCreateChannelGroupModal({
   const [partialFixErr, setPartialFixErr] = useState<string | null>(null);
   const [staleErr, setStaleErr] = useState<string | null>(null);
   const [partialState, setPartialState] = useState<{ revision: GroupPricingRevision; name: string } | null>(null);
-  const [errBox, setErrBox] = useState<{ title: string; desc?: string; raw?: string } | null>(null);
+  const [errBox, setErrBox] = useState<ErrBoxState | null>(null);
 
   const sellRate = data.own.sellRate || 1;
+  const wasOpenRef = useRef(false);
+  const prevSellRateRef = useRef(sellRate);
 
+  // 仅在弹窗由关转开时初始化，避免打开期间 sellRate 刷新清空输入或半失败步骤表。
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) return;
+    prevSellRateRef.current = sellRate;
     setNameText("");
     setPriceText(String(sellRate));
     setDescriptionText("");
@@ -68,6 +99,13 @@ export function PricingCreateChannelGroupModal({
     setStaleErr(null);
     setPartialState(null);
     setErrBox(null);
+  }, [open, sellRate]);
+
+  // 打开期间若售价系数变化，保留用户输入与步骤表，仅取消旧确认以防折算倍率变化。
+  useEffect(() => {
+    if (!open || prevSellRateRef.current === sellRate) return;
+    prevSellRateRef.current = sellRate;
+    setConfirmed(false);
   }, [open, sellRate]);
 
   // 前端已知占用的分组名（服务端仍会补充检查停用渠道、特殊规则、自动路由与全角色用户目录）
@@ -125,25 +163,16 @@ export function PricingCreateChannelGroupModal({
       }
     } catch (err: any) {
       const e = err as ApiError;
-      if (e.code === "PRICING_GROUP_EXISTS") {
-        setErrBox({ title: C.createChannelExistsTitle, desc: C.createChannelExistsDesc, raw: e.message });
-      } else if (e.code === "PRICING_STALE" || e.code === "PRICING_UNRESOLVED_PENDING") {
-        setStaleErr(e.code === "PRICING_UNRESOLVED_PENDING" ? C.pendingNoticeDesc : C.staleDesc);
-      } else if (e.code === "OWN_OPTION_WRITE_DENIED") {
-        setErrBox({ title: C.writeDeniedTitle, desc: C.writeDeniedDesc, raw: e.message });
-      } else if (e.code === "PRICING_CATALOGUE_UNAVAILABLE") {
-        setErrBox({ title: C.createCatalogueUnreadyTitle, desc: C.createCatalogueUnreadyDesc, raw: e.message });
-      } else if (e.code === "GROUP_RATIO_MALFORMED") {
-        setErrBox({ title: C.malformedTitle, desc: C.malformedDesc, raw: e.message });
-      } else if (
+      if (
         (e.code === "OWN_OPTION_PARTIAL_WRITE" || e.code === "OWN_OPTION_UNVERIFIED")
         && e.payload?.revision
       ) {
         setPartialState({ revision: e.payload.revision, name: plan.name });
         onStaleRefresh();
       } else {
-        const desc = describeError(e);
-        setErrBox({ title: desc.text, raw: e.message || desc.raw });
+        const mapped = mapChannelPricingError(e, { includeGroupExists: true });
+        if (mapped.stale) setStaleErr(mapped.stale);
+        if (mapped.box) setErrBox(mapped.box);
       }
     } finally {
       setSubmitting(false);
@@ -415,7 +444,7 @@ export function PricingChannelMetaModal({
 
   const [submitting, setSubmitting] = useState(false);
   const [staleErr, setStaleErr] = useState<string | null>(null);
-  const [errBox, setErrBox] = useState<{ title: string; desc?: string; raw?: string } | null>(null);
+  const [errBox, setErrBox] = useState<ErrBoxState | null>(null);
 
   // 安全删除空渠道分组状态（仅实时预检通过后才展开二次确认）
   const [deleteChecking, setDeleteChecking] = useState(false);
@@ -426,16 +455,24 @@ export function PricingChannelMetaModal({
   const [deleteConfirmed, setDeleteConfirmed] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deletePartialRev, setDeletePartialRev] = useState<GroupPricingRevision | null>(null);
-  const [deleteErr, setDeleteErr] = useState<{ title: string; desc?: string; raw?: string } | null>(null);
-  const deleteReqSeq = useRef(0);
+  const [deleteErr, setDeleteErr] = useState<ErrBoxState | null>(null);
+  // 预检与执行各自独立计数，避免刷新 baseHash 时阻断 submitDelete 的 finally 复位 deleting。
+  const preflightSeq = useRef(0);
+  const deleteExecSeq = useRef(0);
+  const metaDirtyRef = useRef(false);
+  const syncAfterPartialRef = useRef(false);
+  const latestGroupRef = useRef(group);
+  latestGroupRef.current = group;
   const latestContextRef = useRef({ open, groupName: group?.name ?? "", baseHash });
   latestContextRef.current = { open, groupName: group?.name ?? "", baseHash };
 
   const groupName = group?.name ?? "";
 
-  // 打开弹窗或切换分组时完整重置；同一分组仅 baseHash 刷新时作废旧预检，但保留 partial 步骤表供查看。
+  // 打开弹窗或切换分组时完整重置；同一分组仅 baseHash 刷新时作废旧预检，并在未改动或刚经历删除 partial 时同步上半部分草稿。
   useEffect(() => {
-    deleteReqSeq.current += 1;
+    preflightSeq.current += 1;
+    deleteExecSeq.current += 1;
+    syncAfterPartialRef.current = false;
     if (!open || !group) return;
     const prevUsable = Boolean(group.defaultUsable);
     setDefaultUsable(initialDefaultUsable != null ? initialDefaultUsable : prevUsable);
@@ -458,12 +495,21 @@ export function PricingChannelMetaModal({
 
   useEffect(() => {
     if (!open || !groupName) return;
-    deleteReqSeq.current += 1;
+    preflightSeq.current += 1;
     setDeleteChecking(false);
     setDeletePreview(null);
     setDeleteConfirmName("");
     setDeleteConfirmed(false);
     setDeleteNote("");
+    const currentGroup = latestGroupRef.current;
+    if (currentGroup && (!metaDirtyRef.current || syncAfterPartialRef.current)) {
+      syncAfterPartialRef.current = false;
+      const nextUsable = Boolean(currentGroup.defaultUsable);
+      setDefaultUsable(nextUsable);
+      setDescriptionText(nextUsable ? (currentGroup.upstreamDescription ?? "") : (currentGroup.savedDescription ?? ""));
+      setNote("");
+      setConfirmed(false);
+    }
   }, [baseHash]);
 
   const busy = submitting || deleteChecking || deleting;
@@ -486,8 +532,12 @@ export function PricingChannelMetaModal({
   const upstreamWillChange = prevUsable !== defaultUsable || (defaultUsable && trimmedDesc !== prevUpstreamDesc);
   const localOnlyChange = !prevUsable && !defaultUsable && trimmedDesc !== prevSavedDesc;
   const hasChange = upstreamWillChange || localOnlyChange;
+  metaDirtyRef.current = hasChange || Boolean(note.trim()) || confirmed;
   const turningOff = prevUsable && !defaultUsable;
   const needConfirm = upstreamWillChange;
+  const canInspectDelete = Boolean(
+    group && (group.inGroupRatio || group.defaultUsable || group.managedByConsole || group.savedDescription),
+  );
 
   const submit = async () => {
     if (!group || busy || descErr || blockedEnableNoRatio || !hasChange || (needConfirm && !confirmed)) return;
@@ -514,18 +564,13 @@ export function PricingChannelMetaModal({
       }
     } catch (err: any) {
       const e = err as ApiError;
-      if (e.code === "PRICING_STALE" || e.code === "PRICING_UNRESOLVED_PENDING") {
-        setStaleErr(e.code === "PRICING_UNRESOLVED_PENDING" ? C.pendingNoticeDesc : C.staleDesc);
-      } else if (e.code === "OWN_OPTION_WRITE_DENIED") {
-        setErrBox({ title: C.writeDeniedTitle, desc: C.writeDeniedDesc, raw: e.message });
-      } else if (e.code === "GROUP_RATIO_MALFORMED") {
-        setErrBox({ title: C.malformedTitle, desc: C.malformedDesc, raw: e.message });
-      } else if (e.code === "OWN_OPTION_PARTIAL_WRITE" || e.code === "OWN_OPTION_UNVERIFIED") {
+      if (e.code === "OWN_OPTION_PARTIAL_WRITE" || e.code === "OWN_OPTION_UNVERIFIED") {
         onStaleRefresh();
         setErrBox({ title: e.message || C.partialTitle, desc: C.pendingNoticeDesc });
       } else {
-        const desc = describeError(e);
-        setErrBox({ title: desc.text, raw: e.message || desc.raw });
+        const mapped = mapChannelPricingError(e);
+        if (mapped.stale) setStaleErr(mapped.stale);
+        if (mapped.box) setErrBox(mapped.box);
       }
     } finally {
       setSubmitting(false);
@@ -534,7 +579,7 @@ export function PricingChannelMetaModal({
 
   const runDeletePreflight = async () => {
     if (!group || busy) return;
-    const reqId = ++deleteReqSeq.current;
+    const reqId = ++preflightSeq.current;
     const reqGroup = group.name;
     const reqHash = baseHash;
     setDeleteChecking(true);
@@ -552,7 +597,7 @@ export function PricingChannelMetaModal({
         body: { name: reqGroup, baseHash: reqHash, dryRun: true },
       });
       const ctx = latestContextRef.current;
-      if (reqId !== deleteReqSeq.current || !ctx.open || ctx.groupName !== reqGroup || ctx.baseHash !== reqHash) return;
+      if (reqId !== preflightSeq.current || !ctx.open || ctx.groupName !== reqGroup || ctx.baseHash !== reqHash) return;
       const pv: DeleteChannelGroupPreview | null = res?.preview ?? null;
       if (!pv) {
         setDeleteErr({ title: "未拿到删除预检结果，请重试" });
@@ -562,22 +607,12 @@ export function PricingChannelMetaModal({
       setDeleteBlockers(pv.canDelete ? null : pv.blockers);
     } catch (err: any) {
       const ctx = latestContextRef.current;
-      if (reqId !== deleteReqSeq.current || !ctx.open || ctx.groupName !== reqGroup || ctx.baseHash !== reqHash) return;
-      const e = err as ApiError;
-      if (e.code === "PRICING_STALE" || e.code === "PRICING_UNRESOLVED_PENDING") {
-        setStaleErr(e.code === "PRICING_UNRESOLVED_PENDING" ? C.pendingNoticeDesc : C.staleDesc);
-      } else if (e.code === "PRICING_CATALOGUE_UNAVAILABLE") {
-        setDeleteErr({ title: C.createCatalogueUnreadyTitle, desc: C.createCatalogueUnreadyDesc, raw: e.message });
-      } else if (e.code === "GROUP_RATIO_MALFORMED") {
-        setDeleteErr({ title: C.malformedTitle, desc: C.malformedDesc, raw: e.message });
-      } else if (e.code === "OWN_OPTION_WRITE_DENIED" || e.code === "OWN_OPTION_READ_DENIED") {
-        setDeleteErr({ title: C.writeDeniedTitle, desc: C.writeDeniedDesc, raw: e.message });
-      } else {
-        const desc = describeError(e);
-        setDeleteErr({ title: desc.text, raw: e.message || desc.raw });
-      }
+      if (reqId !== preflightSeq.current || !ctx.open || ctx.groupName !== reqGroup || ctx.baseHash !== reqHash) return;
+      const mapped = mapChannelPricingError(err as ApiError, { includeReadDenied: true });
+      if (mapped.stale) setStaleErr(mapped.stale);
+      if (mapped.box) setDeleteErr(mapped.box);
     } finally {
-      if (reqId === deleteReqSeq.current) setDeleteChecking(false);
+      if (reqId === preflightSeq.current) setDeleteChecking(false);
     }
   };
 
@@ -593,7 +628,8 @@ export function PricingChannelMetaModal({
     ) {
       return;
     }
-    const reqId = ++deleteReqSeq.current;
+    const execId = ++deleteExecSeq.current;
+    preflightSeq.current += 1;
     const reqGroup = group.name;
     setDeleting(true);
     setDeleteErr(null);
@@ -611,7 +647,7 @@ export function PricingChannelMetaModal({
           note: deleteNote.trim() || undefined,
         },
       });
-      if (reqId !== deleteReqSeq.current || !latestContextRef.current.open || latestContextRef.current.groupName !== reqGroup) {
+      if (execId !== deleteExecSeq.current || !latestContextRef.current.open || latestContextRef.current.groupName !== reqGroup) {
         if (res?.ok && res?.status === "applied" && res?.data) {
           onDeleted(res.data, res.revision ?? null, reqGroup, Boolean(res.localOnly));
         }
@@ -620,28 +656,18 @@ export function PricingChannelMetaModal({
       if (res?.ok && res?.status === "applied" && res?.data) {
         onDeleted(res.data, res.revision ?? null, reqGroup, Boolean(res.localOnly));
       } else {
+        syncAfterPartialRef.current = true;
         onStaleRefresh();
         setDeleteErr({ title: C.deleteChannelPartialTitle, desc: C.deleteChannelPartialDesc });
       }
     } catch (err: any) {
-      if (reqId !== deleteReqSeq.current || !latestContextRef.current.open || latestContextRef.current.groupName !== reqGroup) return;
+      if (execId !== deleteExecSeq.current || !latestContextRef.current.open || latestContextRef.current.groupName !== reqGroup) return;
       const e = err as ApiError;
       if (e.code === "PRICING_CHANNEL_GROUP_DELETE_BLOCKED" && Array.isArray(e.payload?.blockers)) {
         setDeleteBlockers(e.payload.blockers);
         setDeletePreview(null);
         setDeleteConfirmName("");
         setDeleteConfirmed(false);
-      } else if (e.code === "PRICING_STALE" || e.code === "PRICING_UNRESOLVED_PENDING") {
-        setStaleErr(e.code === "PRICING_UNRESOLVED_PENDING" ? C.pendingNoticeDesc : C.staleDesc);
-        setDeletePreview(null);
-        setDeleteConfirmName("");
-        setDeleteConfirmed(false);
-      } else if (e.code === "OWN_OPTION_WRITE_DENIED") {
-        setDeleteErr({ title: C.writeDeniedTitle, desc: C.writeDeniedDesc, raw: e.message });
-      } else if (e.code === "PRICING_CATALOGUE_UNAVAILABLE") {
-        setDeleteErr({ title: C.createCatalogueUnreadyTitle, desc: C.createCatalogueUnreadyDesc, raw: e.message });
-      } else if (e.code === "GROUP_RATIO_MALFORMED") {
-        setDeleteErr({ title: C.malformedTitle, desc: C.malformedDesc, raw: e.message });
       } else if (
         (e.code === "OWN_OPTION_PARTIAL_WRITE" || e.code === "OWN_OPTION_UNVERIFIED")
         && e.payload?.revision
@@ -650,13 +676,20 @@ export function PricingChannelMetaModal({
         setDeletePreview(null);
         setDeleteConfirmName("");
         setDeleteConfirmed(false);
+        syncAfterPartialRef.current = true;
         onStaleRefresh();
       } else {
-        const desc = describeError(e);
-        setDeleteErr({ title: desc.text, raw: e.message || desc.raw });
+        const mapped = mapChannelPricingError(e);
+        if (mapped.stale) {
+          setStaleErr(mapped.stale);
+          setDeletePreview(null);
+          setDeleteConfirmName("");
+          setDeleteConfirmed(false);
+        }
+        if (mapped.box) setDeleteErr(mapped.box);
       }
     } finally {
-      if (reqId === deleteReqSeq.current) setDeleting(false);
+      if (execId === deleteExecSeq.current) setDeleting(false);
     }
   };
 
@@ -721,7 +754,7 @@ export function PricingChannelMetaModal({
             <Switch
               size="small"
               checked={defaultUsable}
-              disabled={submitting || (!canEnableDefaultUsable && !defaultUsable)}
+              disabled={busy || (!canEnableDefaultUsable && !defaultUsable)}
               onChange={(checked) => {
                 setDefaultUsable(checked);
                 setConfirmed(false);
@@ -771,7 +804,7 @@ export function PricingChannelMetaModal({
             id="jy-gp-edit-cg-desc"
             placeholder={C.createChannelDescPlaceholder}
             value={descriptionText}
-            disabled={submitting}
+            disabled={busy}
             onChange={(e) => {
               setDescriptionText(e.target.value);
               setConfirmed(false);
@@ -796,14 +829,14 @@ export function PricingChannelMetaModal({
                 maxLength={128}
                 placeholder={C.editChannelMetaNotePlaceholder}
                 value={note}
-                disabled={submitting}
+                disabled={busy}
                 onChange={(e) => setNote(e.target.value)}
               />
             </div>
 
             <Checkbox
               checked={confirmed}
-              disabled={submitting || !!descErr}
+              disabled={busy || !!descErr}
               onChange={(e) => setConfirmed(e.target.checked)}
             >
               <span>{C.editChannelMetaConfirmCheck}</span>
@@ -832,21 +865,25 @@ export function PricingChannelMetaModal({
           <div className="jy-gp-danger-head">
             <div>
               <strong className="jy-gp-danger-title">{C.deleteChannelZoneTitle}</strong>
-              <p className="jy-caption" style={{ margin: "2px 0 0" }}>{C.deleteChannelZoneDesc}</p>
+              <p className="jy-caption" style={{ margin: "2px 0 0" }}>
+                {canInspectDelete ? C.deleteChannelZoneDesc : C.deleteChannelUnregisteredHint}
+              </p>
             </div>
-            <Button
-              size="small"
-              danger
-              loading={deleteChecking}
-              disabled={busy}
-              onClick={() => void runDeletePreflight()}
-            >
-              {deleteChecking
-                ? C.deleteChannelCheckingBtn
-                : deletePreview || deleteBlockers || deletePartialRev
-                  ? C.deleteChannelRecheckBtn
-                  : C.deleteChannelCheckBtn}
-            </Button>
+            {canInspectDelete && (
+              <Button
+                size="small"
+                danger
+                loading={deleteChecking}
+                disabled={busy}
+                onClick={() => void runDeletePreflight()}
+              >
+                {deleteChecking
+                  ? C.deleteChannelCheckingBtn
+                  : deletePreview || deleteBlockers || deletePartialRev
+                    ? C.deleteChannelRecheckBtn
+                    : C.deleteChannelCheckBtn}
+              </Button>
+            )}
           </div>
 
           {deleteErr && (

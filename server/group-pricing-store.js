@@ -1,6 +1,10 @@
 const parseJson = (value) => typeof value === "string" ? JSON.parse(value) : value;
 const unresolved = ["pending", "unverified"];
 const unsettledDeletes = [...unresolved, "partial"];
+const deleteRatioTarget = "channel_group_delete_ratio";
+const createRatioTarget = "channel_group_create";
+const appliedChange = target => JSON.stringify([{ target, applied: true }]);
+const isConfirmed = (row, target) => row.status === "applied" || row.changes.some(change => change.target === target && change.applied === true);
 
 const revisionFromRow = (row) => row ? {
   id: Number(row.id), stationId: row.station_id, namespaceKey: row.own_namespace_key,
@@ -81,8 +85,14 @@ export class GroupPricingStore {
   }
 
   async unsettledDeletedChannelGroups(stationId, namespaceKey) {
-    const [rows] = await this.pool.query(`SELECT DISTINCT channel_group FROM group_pricing_revisions
-      WHERE station_id = ? AND own_namespace_key = ? AND kind = 'delete_channel_group' AND status IN (?)`, [stationId, namespaceKey, unsettledDeletes]);
+    const [rows] = await this.pool.query(`SELECT channel_group FROM group_pricing_revisions
+      WHERE station_id = ? AND own_namespace_key = ? AND channel_group IS NOT NULL
+      AND kind IN ('delete_channel_group', 'create_channel_group')
+      GROUP BY channel_group
+      HAVING MAX(CASE WHEN kind = 'delete_channel_group' AND status IN (?) THEN id ELSE 0 END) >
+        MAX(CASE WHEN (kind = 'delete_channel_group' AND (status = 'applied' OR JSON_CONTAINS(changes_json, ?)))
+          OR (kind = 'create_channel_group' AND (status = 'applied' OR JSON_CONTAINS(changes_json, ?))) THEN id ELSE 0 END)`,
+    [stationId, namespaceKey, unsettledDeletes, appliedChange(deleteRatioTarget), appliedChange(createRatioTarget)]);
     return new Set(rows.map(row => row.channel_group));
   }
 
@@ -90,7 +100,7 @@ export class GroupPricingStore {
     const [rows] = await this.pool.query(`SELECT channel_group, MAX(id) AS id FROM group_pricing_revisions
       WHERE station_id = ? AND own_namespace_key = ? AND kind = 'delete_channel_group'
       AND (status = 'applied' OR JSON_CONTAINS(changes_json, ?))
-      GROUP BY channel_group`, [stationId, namespaceKey, JSON.stringify([{ target: "channel_group_delete_ratio", applied: true }])]);
+      GROUP BY channel_group`, [stationId, namespaceKey, appliedChange(deleteRatioTarget)]);
     return new Map(rows.map(row => [row.channel_group, Number(row.id)]));
   }
 
@@ -123,6 +133,7 @@ export class GroupPricingStore {
 
   async deleteChannelGroupMetaWithAudit(data) {
     const conn = await this.pool.getConnection();
+    let broken = false;
     try {
       await conn.beginTransaction();
       const store = new GroupPricingStore(conn);
@@ -131,10 +142,11 @@ export class GroupPricingStore {
       await conn.commit();
       return revision;
     } catch (error) {
-      await conn.rollback();
+      await conn.rollback().catch(() => { broken = true; });
+      if (broken && typeof conn.destroy === "function") conn.destroy();
       throw error;
     } finally {
-      conn.release();
+      if (!broken) conn.release();
     }
   }
 
@@ -224,15 +236,24 @@ export class MemoryGroupPricingStore {
   }
 
   async unsettledDeletedChannelGroups(stationId, namespaceKey) {
-    return new Set([...this.#rows.values()].filter(row => row.stationId === stationId && row.namespaceKey === namespaceKey &&
-      row.kind === "delete_channel_group" && unsettledDeletes.includes(row.status)).map(row => row.channelGroup));
+    const groups = new Set();
+    for (const row of this.#rows.values()) {
+      if (row.stationId !== stationId || row.namespaceKey !== namespaceKey || row.channelGroup == null) continue;
+      if (row.kind === "delete_channel_group") {
+        if (isConfirmed(row, deleteRatioTarget)) groups.delete(row.channelGroup);
+        else if (unsettledDeletes.includes(row.status)) groups.add(row.channelGroup);
+      } else if (row.kind === "create_channel_group" && isConfirmed(row, createRatioTarget)) {
+        groups.delete(row.channelGroup);
+      }
+    }
+    return groups;
   }
 
   async latestConfirmedDeleteRevisionIds(stationId, namespaceKey) {
     const ids = new Map();
     for (const row of this.#rows.values()) {
       if (row.stationId === stationId && row.namespaceKey === namespaceKey && row.kind === "delete_channel_group" &&
-        (row.status === "applied" || row.changes.some(change => change.target === "channel_group_delete_ratio" && change.applied === true))) {
+        isConfirmed(row, deleteRatioTarget)) {
         ids.set(row.channelGroup, row.id);
       }
     }

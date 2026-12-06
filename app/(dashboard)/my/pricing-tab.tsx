@@ -917,8 +917,18 @@ export function PricingTab({
                   </span>
                   {plan.publicChange && selectedGroup.publicPriceCny != null && plan.publicAfterPriceCny != null && (
                     <span className="jy-gp-delta-pill jy-num">
-                      {formatSignedPrice(plan.publicAfterPriceCny - selectedGroup.publicPriceCny)}
+                      {!selectedGroup.inGroupRatio
+                        ? C.initialPublicPill
+                        : formatSignedPrice(plan.publicAfterPriceCny - selectedGroup.publicPriceCny)}
                     </span>
+                  )}
+                  {!selectedGroup.inGroupRatio && !plan.publicChange && (
+                    <Button
+                      size="small"
+                      onClick={() => setDraft({ ...draft, commitInitialPublic: true })}
+                    >
+                      {C.saveInitialPublicBtn}
+                    </Button>
                   )}
                   {selectedGroup.overrides.length > 0 && (
                     <Tooltip title={C.followPublicTip}>

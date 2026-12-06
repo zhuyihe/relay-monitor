@@ -83,6 +83,13 @@ for (const [variant, afterVisibility, keepMeta] of [
     fixture.read = null;
     const page = await getGroupPricing(rt);
     const group = page.channelGroups.find(group => group.name === name);
+    if (variant === "partial_without_keys") {
+      assert.equal(group, undefined);
+      assert.equal(await store.getChannelGroupMeta("own", namespaceKey, name), null);
+      const [cleanup, partial] = await store.listRevisions({ stationId: "own", namespaceKey, channelGroup: name });
+      assert.deepEqual([cleanup.actor, cleanup.status, partial.status], ["system", "applied", "partial"]);
+      return;
+    }
     assert.deepEqual([group.defaultUsable, group.savedDescription], [false, meta.savedDescription]);
     assert.deepEqual(await store.getChannelGroupMeta("own", namespaceKey, name), meta);
     if (variant === "ratio_write_failed") {
@@ -172,6 +179,119 @@ test("定价页只清理主站四处都没有引用的本地说明，清理后�
   assert.deepEqual((await store.listChannelGroupMeta("own", namespaceKey)).map(row => row.groupName), ["visibility", "inner", "outer", "disabled"]);
   assert.equal(current.channelGroups.some(group => [name, "stale-compatible"].includes(group.name)), false);
   assert.equal((await getGroupPricing(rt)).baseHash, current.baseHash);
+});
+
+test("分组部分删除后重试成功，同名重建再由主站删除时可自动清理", async (t) => {
+  const fixture = groupPricingFixture(t), { rt } = fixture, name = "Reserve";
+  const store = rt._groupPricingStore, namespaceKey = rt._ownUsersCache.namespaceKey;
+  const create = baseHash => createGroupPricingChannelGroup(rt, { name, baseHash, publicRatio: 2, defaultUsable: true,
+    description: "备用说明", confirmed: true }, actor);
+  const remove = async baseHash => {
+    const { preview } = await deleteGroupPricingChannelGroup(rt, { name, baseHash, dryRun: true }, actor);
+    return deleteGroupPricingChannelGroup(rt, { name, confirmName: name, baseHash, confirmed: true, previewToken: preview.previewToken }, actor);
+  };
+  const created = await create((await getGroupPricing(rt)).baseHash);
+  fixture.put = (key, replace) => {
+    if (key === "GroupRatio") return Response.json({ success: false }, { status: 503 });
+    replace();
+    return Response.json({ success: true });
+  };
+  await assert.rejects(remove(created.data.baseHash), { code: "OWN_OPTION_PARTIAL_WRITE" });
+  assert.deepEqual(await store.unsettledDeletedChannelGroups("own", namespaceKey), new Set([name]));
+  fixture.put = null;
+  const retry = await remove((await getGroupPricing(rt)).baseHash);
+  assert.equal(retry.revision.status, "applied");
+  await create(retry.data.baseHash);
+  delete fixture.base[name];
+  delete fixture.usable[name];
+  const page = await getGroupPricing(rt);
+  assert.equal(page.channelGroups.some(group => group.name === name), false);
+  assert.equal(await store.getChannelGroupMeta("own", namespaceKey, name), null);
+  const [cleanup] = await store.listRevisions({ stationId: "own", namespaceKey, channelGroup: name });
+  assert.deepEqual([cleanup.kind, cleanup.actor, cleanup.status], ["delete_channel_group", "system", "applied"]);
+});
+
+test("普通说明编辑和失败的删除都保留先前部分删除的本地说明", async (t) => {
+  const { rt } = groupPricingFixture(t), name = "Reserve";
+  const store = rt._groupPricingStore, namespaceKey = rt._ownUsersCache.namespaceKey;
+  await store.upsertChannelGroupMeta({ stationId: "own", namespaceKey, groupName: name, savedDescription: "原说明", updatedAtMs: 1 });
+  const input = { stationId: "own", namespaceKey, channelGroup: name, actor: "tester", kind: "delete_channel_group",
+    sellRate: 1, sellRateConfigured: false, summary: "删除渠道分组", before: {}, target: {},
+    changes: [{ target: "channel_group_delete_ratio", applied: false }], createdAtMs: 1 };
+  await store.createRevision({ ...input, status: "partial" });
+  const page = await getGroupPricing(rt);
+  const edited = await updateGroupPricingChannelGroupVisibility(rt, { name, baseHash: page.baseHash, defaultUsable: false,
+    description: "改过的说明", confirmed: true }, actor);
+  assert.equal(edited.localOnly, true);
+  const failed = await store.createRevision({ ...input, status: "failed", createdAtMs: 2 });
+  const refreshed = await getGroupPricing(rt);
+  assert.equal(refreshed.channelGroups.find(group => group.name === name).savedDescription, "改过的说明");
+  assert.equal(await store.latestGroupRevisionId("own", namespaceKey, name), failed.id);
+});
+
+for (const [variant, prepare] of [
+  ["user_reference", fixture => { fixture.users.push({ id: 71, role: 100, username: "member", group: "RESERVE" }); }],
+  ["ratio_added_during_refresh", fixture => {
+    fixture.readChannels = () => {
+      fixture.base.Reserve = 2;
+      return Response.json({ success: true, data: { items: fixture.channels, total: fixture.channels.length } });
+    };
+  }],
+  ["user_catalogue_incomplete", fixture => {
+    fixture.readUsers = () => Response.json({ success: true, data: { items: fixture.users, total: fixture.users.length + 1 } });
+  }],
+  ["channel_catalogue_failed_without_cache", fixture => {
+    fixture.readChannels = () => Response.json({ success: false }, { status: 503 });
+  }],
+  ["subscription_catalogue_incomplete", fixture => {
+    fixture.readPlans = () => Response.json({ success: true, data: { items: [], total: 1 } });
+  }],
+  ["malformed_delete_references", fixture => {
+    fixture.extraOptions = [{ key: "TopupGroupRatio", value: "invalid" }];
+  }],
+]) {
+  test(`定价页在有引用、选项变化或目录没读全时保留本地说明（${variant}）`, async (t) => {
+    const fixture = groupPricingFixture(t), { rt } = fixture, name = "Reserve";
+    const store = rt._groupPricingStore, namespaceKey = rt._ownUsersCache.namespaceKey;
+    const meta = await store.upsertChannelGroupMeta({ stationId: "own", namespaceKey, groupName: name, savedDescription: "备用", updatedAtMs: 1 });
+    prepare(fixture);
+    const page = await getGroupPricing(rt);
+    const group = page.channelGroups.find(group => group.name === name);
+    assert.equal(group.savedDescription, meta.savedDescription);
+    assert.equal(group.inGroupRatio, variant === "ratio_added_during_refresh");
+    if (variant === "ratio_added_during_refresh") assert.equal(group.publicRatio, 2);
+    assert.deepEqual(await store.getChannelGroupMeta("own", namespaceKey, name), meta);
+    assert.deepEqual(await store.listRevisions({ stationId: "own", namespaceKey, channelGroup: name }), []);
+    assert.deepEqual(fixture.optionWrites, []);
+  });
+}
+
+for (const sellRate of [1000000, 1e-7]) {
+  test(`售价不在审计可记录范围时仍返回定价页和本地说明（${sellRate}）`, async (t) => {
+    const { rt, calls } = groupPricingFixture(t, { sellRate }), name = "Reserve";
+    const store = rt._groupPricingStore, namespaceKey = rt._ownUsersCache.namespaceKey;
+    await store.upsertChannelGroupMeta({ stationId: "own", namespaceKey, groupName: name, savedDescription: "备用", updatedAtMs: 1 });
+    const page = await getGroupPricing(rt);
+    assert.equal(page.own.sellRate, sellRate);
+    assert.equal(page.channelGroups.find(group => group.name === name).savedDescription, "备用");
+    assert.equal(await store.latestGroupRevisionId("own", namespaceKey, name), null);
+    assert.ok(calls.every(([, path]) => path !== "/api/user/" && path !== "/api/subscription/admin/plans"));
+    assert.equal(calls.filter(([, path]) => path === "/api/option/").length, 1);
+  });
+}
+
+test("仅本地说明或格式异常的默认可用组不能用于保存首次公开价", async (t) => {
+  const fixture = groupPricingFixture(t), { rt } = fixture, name = "Reserve";
+  const store = rt._groupPricingStore, namespaceKey = rt._ownUsersCache.namespaceKey;
+  await store.upsertChannelGroupMeta({ stationId: "own", namespaceKey, groupName: name, savedDescription: "备用", updatedAtMs: 1 });
+  fixture.readPlans = () => Response.json({ success: false }, { status: 503 });
+  for (const usable of [{}, { [name]: 1 }]) {
+    fixture.usable = usable;
+    const { baseHash } = await getGroupPricing(rt);
+    await assert.rejects(applyGroupPricing(rt, { baseHash, channelGroup: name, publicChange: { action: "set", ratio: 1 } }, actor),
+      { code: "PRICING_INVALID_INPUT", message: "找不到要修改的渠道分组" });
+  }
+  assert.deepEqual(fixture.optionWrites, []);
 });
 
 test("页面、写回与历史共用冻结的折算和字段，旧预览并发提交只写一次", async (t) => {
