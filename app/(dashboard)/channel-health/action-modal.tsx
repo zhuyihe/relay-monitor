@@ -507,7 +507,7 @@ export function ChannelHealthActionModal({
                       {item.eligible
                         ? actionKind === "restore"
                           ? COPY.actions.restoreModelPassed
-                          : COPY.actions.drainBtn
+                          : COPY.actions.drainEligibleTag
                         : COPY.actions.itemStateLabel.failed}
                     </StatusTag>
                   </div>
