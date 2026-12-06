@@ -14,12 +14,14 @@ import {
   reasonLabel,
 } from "./types";
 import type { ChannelHealthDetailResponse, ChannelHealthIncident, HealthAttemptRecord } from "./types";
+import type { ActionModalRequest } from "./action-modal";
 
 type Props = {
   open: boolean;
   ownStationId: string;
   channelId: number | null;
   initialModel?: string | null;
+  refreshTick: number;
   tz?: string;
   incident?: ChannelHealthIncident | null;
   probing: boolean;
@@ -27,6 +29,7 @@ type Props = {
   onClose: () => void;
   onProbe: (channelId: number, model?: string) => Promise<void>;
   onConfigSaved: () => void;
+  onRequestAction?: (req: ActionModalRequest) => void;
 };
 
 export function ChannelHealthDetailDrawer({
@@ -34,6 +37,7 @@ export function ChannelHealthDetailDrawer({
   ownStationId,
   channelId,
   initialModel,
+  refreshTick,
   tz,
   incident,
   probing,
@@ -41,6 +45,7 @@ export function ChannelHealthDetailDrawer({
   onClose,
   onProbe,
   onConfigSaved,
+  onRequestAction,
 }: Props) {
   const { message } = App.useApp();
   const screens = Grid.useBreakpoint();
@@ -76,7 +81,7 @@ export function ChannelHealthDetailDrawer({
         setLoadingMore(false);
       }
     },
-    [open, ownStationId, channelId, range, selectedModel],
+    [open, ownStationId, channelId, range, selectedModel, refreshTick],
   );
 
   useEffect(() => {
@@ -190,18 +195,51 @@ export function ChannelHealthDetailDrawer({
       }
       extra={
         summary ? (
-          <Button
-            type="primary"
-            size="small"
-            loading={probing && !probingModel}
-            disabled={probing}
-            onClick={async () => {
-              await onProbe(summary.channelId);
-              await loadDetail(null);
-            }}
-          >
-            {summary.effectiveModels.length > 1 ? COPY.probeAllBtn : COPY.probeSingleBtn}
-          </Button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {onRequestAction && summary.channelStatus === 1 && summary.healthState === "failing" && (
+              <Button
+                size="small"
+                danger
+                onClick={() =>
+                  onRequestAction({
+                    action: "drain",
+                    channelIds: [summary.channelId],
+                    titleHint: `${summary.name}（#${summary.channelId}）`,
+                  })
+                }
+              >
+                {COPY.actions.drainBtn}
+              </Button>
+            )}
+            {onRequestAction && summary.consoleDrained && (
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                onClick={() =>
+                  onRequestAction({
+                    action: "restore",
+                    channelId: summary.channelId,
+                    titleHint: `${summary.name}（#${summary.channelId}）`,
+                  })
+                }
+              >
+                {COPY.actions.restoreBtn}
+              </Button>
+            )}
+            <Button
+              type="primary"
+              size="small"
+              loading={probing && !probingModel}
+              disabled={probing}
+              onClick={async () => {
+                await onProbe(summary.channelId);
+                await loadDetail(null);
+              }}
+            >
+              {summary.effectiveModels.length > 1 ? COPY.probeAllBtn : COPY.probeSingleBtn}
+            </Button>
+          </div>
         ) : null
       }
     >

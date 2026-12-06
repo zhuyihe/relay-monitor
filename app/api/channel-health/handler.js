@@ -1,8 +1,9 @@
 import {
-  CHANNEL_HEALTH_DAY_MS, CHANNEL_HEALTH_MAX_MODELS, CHANNEL_HEALTH_MODEL_MAX, CHANNEL_HEALTH_STATE_GROUPS, CHANNEL_HEALTH_STATES,
+  CHANNEL_HEALTH_ACTION_ID, CHANNEL_HEALTH_DAY_MS, CHANNEL_HEALTH_MAX_MODELS, CHANNEL_HEALTH_MODEL_MAX, CHANNEL_HEALTH_STATE_GROUPS, CHANNEL_HEALTH_STATES,
   HEARTBEAT_STEP_MS,
 } from "../../../lib/channel-health.js";
 import { CHANNEL_HEALTH_RECORD_LIMIT } from "../../../server/channel-health-store.js";
+import { actionFailure } from "./actions/handler.js";
 import {
   aggregateChannelHealth, channelHealthAvailability, channelHealthHeartbeat, channelHealthMonitoring, channelHealthSlots,
   channelSummary, confirmedChannelAttribution,
@@ -66,15 +67,21 @@ export async function handleChannelHealth(request, rt, operation, params) {
     const asOf = service.now();
     const heartbeatStartMs = Math.floor(asOf / HEARTBEAT_STEP_MS) * HEARTBEAT_STEP_MS - 47 * HEARTBEAT_STEP_MS;
     const startMs = heartbeatStartMs;
-    const [states, attribution] = await Promise.all([service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx)]);
+    const [states, attribution, ownership] = await Promise.all([
+      service.store.states(ctx.sourceId), confirmedChannelAttribution(rt, ctx), service.actions.ownership(ctx),
+    ]);
     const monitoringByChannel = new Map();
     const items = [];
+    let drainableCount = 0;
     for (const channel of ctx.channels.values()) {
       const saved = states.get(channel.id);
       if (!saved?.monitored) continue;
       const monitoring = channelHealthMonitoring(channel, saved);
       monitoringByChannel.set(channel.id, monitoring);
-      items.push(channelSummary(channel, saved, attribution.get(channel.id), monitoring));
+      const summary = channelSummary(channel, saved, attribution.get(channel.id), monitoring);
+      if (channel.status === 1 && summary.healthState === "failing") drainableCount++;
+      const restoreActionId = ownership.get(channel.id) ?? null;
+      items.push({ ...summary, consoleDrained: restoreActionId !== null, restoreActionId });
     }
     const upstreams = [...new Map(items.filter(({ upstream }) => upstream).map(({ upstream }) => [upstream.id, upstream])).values()]
       .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
@@ -104,6 +111,7 @@ export async function handleChannelHealth(request, rt, operation, params) {
     const payload = {
       asOf, catalogueSyncedAt: ctx.catalogue.syncedAt, heartbeatStartMs, heartbeatStepMs: HEARTBEAT_STEP_MS, summary, incidents, upstreams,
       monitoredCount: items.length, totalCandidateCount: ctx.channels.size, items: [],
+      actionsSummary: { drainableCount, restorableCount: ownership.size },
       nextCursor: null,
     };
     // 模型名可含多字节字符。为最长游标预留空间，按实际字节缩短长字段的页。
@@ -129,14 +137,20 @@ export async function handleChannelHealth(request, rt, operation, params) {
   const channelId = idOf(params.id);
   if (!channelId) return invalid();
   const channel = ctx.channels.get(channelId);
-  if (!channel) return notFound();
 
   if (operation === "submit") {
+    if (!channel && !request.body) return notFound();
     const body = request.body ? await request.json().catch(() => null) : {};
     if (!body || typeof body !== "object" || Array.isArray(body)) return invalid();
-    const { model } = body;
-    if (model !== undefined && !modelName(model)) return invalid();
-    const { status, ...result } = await service.submit(ctx, channel, model);
+    const { model, restoreActionId } = body;
+    if (model !== undefined && !modelName(model) || restoreActionId !== undefined
+      && (model !== undefined || typeof restoreActionId !== "string" || !CHANNEL_HEALTH_ACTION_ID.test(restoreActionId))) return invalid();
+    if (!channel && !restoreActionId) return notFound();
+    const submission = restoreActionId
+      ? await service.submit(ctx, channel ?? { id: channelId }, model, restoreActionId).catch(actionFailure)
+      : await service.submit(ctx, channel, model);
+    if (submission instanceof Response) return submission;
+    const { status, ...result } = submission;
     if (result.jobId) return Response.json(result, { status: 202 });
     return Response.json({ ...result, code: result.reasonCode }, { status: status ?? (result.retryAt == null ? 409 : 429) });
   }
@@ -147,6 +161,8 @@ export async function handleChannelHealth(request, rt, operation, params) {
     const job = await service.getJob(ctx, channelId, jobId);
     return job ? Response.json(job) : notFound();
   }
+
+  if (!channel) return notFound();
 
   if (operation === "config") {
     const body = await request.json().catch(() => null);
@@ -172,17 +188,19 @@ export async function handleChannelHealth(request, rt, operation, params) {
   };
   if (before && (!modelName(before.model) || model != null && before.model !== model)) return invalid();
   const asOf = service.now(), startMs = asOf - (range === "24h" ? 1 : 7) * CHANNEL_HEALTH_DAY_MS;
-  const [states, attribution, rows, records] = await Promise.all([
+  const [states, attribution, rows, records, ownership] = await Promise.all([
     service.store.states(ctx.sourceId, channelId), confirmedChannelAttribution(rt, ctx),
     service.store.observations(ctx.sourceId, [channelId], startMs, asOf + 1),
     service.store.records(ctx.sourceId, channelId, startMs, before, model),
+    channel.status === 2 ? service.actions.ownership(ctx) : new Map(),
   ]);
   const saved = states.get(channelId), monitoring = channelHealthMonitoring(channel, saved);
   const slots = channelHealthSlots(rows.filter((row) => model == null ? monitoring.effectiveModels.includes(row.model) : row.model === model));
   const page = records.slice(0, CHANNEL_HEALTH_RECORD_LIMIT), last = page.at(-1);
   return Response.json({
     asOf, range, startMs,
-    summary: channelSummary(channel, saved, attribution.get(channelId), monitoring),
+    summary: { ...channelSummary(channel, saved, attribution.get(channelId), monitoring),
+      consoleDrained: ownership.has(channelId), restoreActionId: ownership.get(channelId) ?? null },
     supportedModels: (channel.models || []).filter(modelName).slice(0, SUPPORTED_MODELS_LIMIT), maxModels: CHANNEL_HEALTH_MAX_MODELS,
     modelSummaries: monitoring.modelStates.map(({ lastSuccessAt, ...state }) => ({
       ...state, availability: channelHealthAvailability(channelHealthSlots(rows.filter((row) => row.model === state.model))).availability,

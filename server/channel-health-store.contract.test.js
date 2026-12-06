@@ -6,6 +6,23 @@ import { memoryChannelHealthStore } from "./test-support/channel-health-fixture.
 
 defineChannelHealthStoreContract("内存夹具", async () => memoryChannelHealthStore());
 
+test("操作存储按同来源和稳定游标分页，清理按站点执行", async () => {
+  const calls = [], sourceId = channelHealthSourceId("own", "verified");
+  const store = new ChannelHealthStore({ query: async (sql, values) => {
+    calls.push([sql, values]);
+    return [[]];
+  } });
+  const cursor = { createdAtMs: 1234, id: "00000000-0000-0000-0000-000000000001" };
+  assert.deepEqual(await store.listActions(sourceId, { cursor, limit: 33 }), []);
+  assert.match(calls[0][0], /WHERE source_id = \?\s+AND \(created_at_ms, id\) < \(\?, \?\) ORDER BY created_at_ms DESC, id DESC LIMIT \?/);
+  assert.deepEqual(calls[0][1], [sourceId, cursor.createdAtMs, cursor.id, 33]);
+  assert.deepEqual(await store.listPendingActions(sourceId), []);
+  assert.match(calls[1][0], /WHERE source_id = \? AND status = 'pending'\s+ORDER BY created_at_ms DESC, id DESC$/);
+  assert.deepEqual(calls[1][1], [sourceId]);
+  await store.deleteActionsByStation("own");
+  assert.deepEqual(calls[2], ["DELETE FROM channel_health_actions WHERE station_id = ?", ["own"]]);
+});
+
 test("SQL 原子写入失败时回滚并释放，成功时先写尝试再写状态", async () => {
   const log = [];
   let fail = false;

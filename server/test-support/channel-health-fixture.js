@@ -8,7 +8,7 @@ export const FAIL = { success: false, latencyMs: null, reasonCode: "NO_USABLE_KE
 export const channel = (id, attrs) => ({ id, name: `渠道 ${id}`, status: 1, models: [MODEL], ...attrs });
 
 export function memoryChannelHealthStore(sourceId, monitoredIds = []) {
-  const saved = new Map(), attempts = new Map();
+  const saved = new Map(), attempts = new Map(), actions = new Map();
   const defaults = { monitored: false, autoEnabled: true, testModels: null, state: {} };
   function collection(target, source) {
     const key = source.toString("hex");
@@ -18,8 +18,36 @@ export function memoryChannelHealthStore(sourceId, monitoredIds = []) {
   const attemptKey = (a) => JSON.stringify([a.channelId, a.triggerKind, a.slotMs, a.model, a.attemptNo]);
   const compareModels = (a, b) => Buffer.compare(Buffer.from(a.model), Buffer.from(b.model));
   const ordered = (a, b) => b.slotMs - a.slotMs || b.triggerKind - a.triggerKind || compareModels(b, a) || b.attemptNo - a.attemptNo;
+  const actionOrder = (a, b) => b.createdAtMs - a.createdAtMs || b.id.localeCompare(a.id);
+  const copyAction = (row) => ({ ...structuredClone(row), sourceId: Buffer.from(row.sourceId) });
   if (sourceId) for (const id of monitoredIds) collection(saved, sourceId).set(id, { ...defaults, monitored: true });
   return {
+    async createAction(row) {
+      if (actions.has(row.id)) throw new Error("duplicate action");
+      actions.set(row.id, copyAction(row));
+    },
+    async updateAction(id, { status, items, updatedAtMs }) {
+      Object.assign(actions.get(id), { status, items: structuredClone(items), updatedAtMs });
+    },
+    async getAction(source, id) {
+      const row = actions.get(id);
+      return row?.sourceId.equals(source) ? copyAction(row) : null;
+    },
+    async listActions(source, { limit = CHANNEL_HEALTH_RECORD_LIMIT, cursor = null } = {}) {
+      return [...actions.values()].filter((row) => row.sourceId.equals(source) && (!cursor || actionOrder(row, cursor) > 0))
+        .sort(actionOrder).slice(0, limit).map(copyAction);
+    },
+    async listRecentActionsForOwnership(source) {
+      return [...actions.values()].filter((row) => row.sourceId.equals(source) && row.status !== "failed")
+        .sort(actionOrder).map(copyAction);
+    },
+    async listPendingActions(source) {
+      return [...actions.values()].filter((row) => row.sourceId.equals(source) && row.status === "pending")
+        .sort(actionOrder).map(copyAction);
+    },
+    async deleteActionsByStation(id) {
+      for (const [key, row] of actions) if (row.stationId === id) actions.delete(key);
+    },
     async states(source, id) {
       return structuredClone(new Map([...collection(saved, source)].filter(([key]) => id == null || key === id)));
     },
@@ -98,5 +126,6 @@ export function healthFixture(channels = [channel(1)], { monitoredIds = channels
     notifications.push(args);
     return args[0].map(({ id }) => ({ id, ok: true }));
   };
-  return { rt, catalogue, stations, store, notifications, alertRepository, notify };
+  const actionProviders = { readChannel: async (_, id) => catalogue.channels.find((channel) => channel.id === id) ?? null };
+  return { rt, catalogue, stations, store, notifications, alertRepository, notify, actionProviders };
 }

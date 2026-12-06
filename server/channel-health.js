@@ -1,21 +1,18 @@
 import { createHash } from "node:crypto";
-import { testOwnChannel } from "../lib/providers.js";
+import { ownChannelConfigHash, testOwnChannel } from "../lib/providers.js";
 import { ownProbeRestriction } from "../lib/own-request-budget.js";
 import { broadcast } from "../lib/notify.js";
-import { CHANNEL_HEALTH_DEFAULTS, CHANNEL_HEALTH_OUTCOME as OUTCOME, CHANNEL_HEALTH_TRIGGER as TRIGGER, channelHealthModelState } from "../lib/channel-health.js";
+import { CHANNEL_HEALTH_DEFAULTS, CHANNEL_HEALTH_FAILURE_CODES as CHANNEL_FAILURES, CHANNEL_HEALTH_OUTCOME as OUTCOME, CHANNEL_HEALTH_TRIGGER as TRIGGER, channelHealthModelState } from "../lib/channel-health.js";
 import { ChannelHealthStore, channelHealthSourceId, CHANNEL_HEALTH_RETENTION_MS } from "./channel-health-store.js";
 import { ReconciliationRepository } from "./reconciliation-repository.js";
 import { channelHealthGroupMembers, channelHealthMonitoring, channelSummary, confirmedChannelAttribution, effectiveTestModels } from "./channel-health-view.js";
 import { reconcileChannelHealthAlerts } from "./channel-health-alerts.js";
+import { createChannelHealthActions, sameChannelStop } from "./channel-health-actions.js";
 
 const CONCURRENCY = 4;
 const SCAN_INTERVAL_MS = 60000;
 const MANUAL_COOLDOWN_MS = 30000;
 const HOUR_MS = 3600000;
-const CHANNEL_FAILURES = new Set([
-  "TIMEOUT", "NO_USABLE_KEY", "UPSTREAM_REJECTED", "UPSTREAM_NO_CHANNEL", "UPSTREAM_RATE_LIMITED",
-  "UPSTREAM_AUTH_FAILED", "UPSTREAM_QUOTA_EXCEEDED", "UPSTREAM_SERVER_ERROR",
-]);
 const selector = (job) => job.triggerKind === TRIGGER.scheduled ? "s" : "m";
 const hashModel = (model) => createHash("sha256").update(model).digest("hex").slice(0, 16);
 const logScanFailure = () => console.error("渠道健康轮询未完成");
@@ -27,6 +24,7 @@ export function createChannelHealth(rt, {
   notify = broadcast,
   now = Date.now,
   retryDelay = () => 20000 + Math.floor(Math.random() * 10001),
+  actionProviders,
 } = {}) {
   const jobs = new Map(), transientJobs = new Map(), queued = [], manual = [], runningChannels = new Set();
   const removals = new Map();
@@ -49,6 +47,7 @@ export function createChannelHealth(rt, {
     }
     return { ...cachedContext, station, catalogue };
   }
+  const actions = createChannelHealthActions(rt, { context, store, now, ...actionProviders });
 
   const channelKeyOf = ({ sourceId }, channelId) => `${sourceId.toString("hex")}:${channelId}`;
   const activeJob = (ctx, channelId, model) => jobs.get(`${channelKeyOf(ctx, channelId)}:${hashModel(model)}`);
@@ -93,37 +92,46 @@ export function createChannelHealth(rt, {
 
   async function run(job) {
     const ctx = context(job.ownStationId);
-    const channel = ctx?.channels.get(job.channelId), config = settings();
-    if (!channel || !ctx.sourceId.equals(job.sourceId) || ctx.catalogue.stale
-        || job.triggerKind === TRIGGER.scheduled && (channel.status !== 1 || config.channelHealthEnabled !== true)) {
+    const cached = ctx?.channels.get(job.channelId), config = settings();
+    const scheduled = job.triggerKind === TRIGGER.scheduled;
+    if (!ctx || !ctx.sourceId.equals(job.sourceId) || !job.restore && (!cached || ctx.catalogue.stale)
+        || scheduled && (cached.status !== 1 || config.channelHealthEnabled !== true)) {
       job.state = "cancelled";
       return;
     }
     const saved = (await store.states(job.sourceId, job.channelId)).get(job.channelId);
-    if (!saved?.monitored) {
+    if (!saved?.monitored && !job.restore) {
       job.state = "cancelled";
       job.reasonCode = "CHANNEL_NOT_MONITORED";
       return;
     }
-    if (job.triggerKind === TRIGGER.scheduled
-        && (!saved.autoEnabled || !effectiveTestModels(channel, saved).effectiveModels.includes(job.model))) {
+    if (scheduled && (!saved.autoEnabled || !effectiveTestModels(cached, saved).effectiveModels.includes(job.model))) {
       job.state = "cancelled";
+      return;
+    }
+    const needsLiveRead = !!job.restore || cached.status === 2;
+    const channel = needsLiveRead ? await actions.read(ctx, job.channelId).catch(() => null) : cached;
+    const configHash = channel && (channel.configHash ?? ownChannelConfigHash(channel));
+    if (!channel || needsLiveRead && (channel.status !== 2 || job.restore && (
+      channel.revision !== job.restore.item.revision || configHash !== job.restore.item.configHash || !sameChannelStop(channel, job.restore.item)))
+      || job.attemptNo === 2 && (job.channelRevision !== channel.revision || job.configHash != null && job.configHash !== configHash)) {
+      Object.assign(job, { state: "cancelled", reasonCode: needsLiveRead ? "CHANNEL_CONFIG_CHANGED" : undefined });
       return;
     }
     const startRevision = channel.revision;
     job.channelRevision ??= startRevision;
-    if (job.attemptNo === 2 && job.channelRevision !== startRevision) {
-      job.state = "cancelled";
-      return;
-    }
+    job.configHash ??= configHash;
     const result = await probe(ctx.station, job.channelId, {
       model: job.model, timeoutMs: config.channelHealthTimeoutMs,
       probeToken: rt.store.channelHealthProbeToken,
       probeUserId: config.channelHealthProbeUserId ?? (ctx.station.userId || ctx.catalogue.ownSource.accountId),
     });
+    const current = needsLiveRead ? await actions.read(ctx, job.channelId).catch(() => null) : null;
     const afterCtx = context(job.ownStationId);
-    const afterChannel = afterCtx?.channels.get(job.channelId);
-    if (!afterChannel || !afterCtx.sourceId.equals(job.sourceId) || afterChannel.revision !== startRevision) {
+    const afterChannel = needsLiveRead ? current : afterCtx?.channels.get(job.channelId);
+    if (!afterChannel || !afterCtx?.sourceId.equals(job.sourceId) || afterChannel.revision !== startRevision
+        || (afterChannel.configHash ?? ownChannelConfigHash(afterChannel)) !== configHash
+        || needsLiveRead && (afterChannel.status !== 2 || !sameChannelStop(afterChannel, channel))) {
       job.state = "cancelled";
       return;
     }
@@ -140,12 +148,14 @@ export function createChannelHealth(rt, {
       channelId: job.channelId, triggerKind: job.triggerKind, slotMs: job.slotMs,
       attemptNo: job.attemptNo, observedAtMs, model: job.model, outcome, latencyMs: result.latencyMs, reasonCode: result.reasonCode, reasonDetail: result.reasonDetail ?? null,
     };
-    const scheduled = job.triggerKind === TRIGGER.scheduled;
     await store.record(job.sourceId, attempt, (prior) => ({
       ...prior,
+      ...(prior.channelRevision != null && prior.channelRevision !== startRevision || prior.configHash != null && prior.configHash !== configHash
+        ? { fault: false, faultReason: null, determined: null, lastSuccessAt: null } : {}),
       ...(scheduled ? { lastScheduledSlot: job.slotMs } : { lastManualSlot: job.slotMs }),
-      pending: retryAt == null ? null : { triggerKind: job.triggerKind, slotMs: job.slotMs, retryAt, channelRevision: startRevision },
+      pending: retryAt == null ? null : { triggerKind: job.triggerKind, slotMs: job.slotMs, retryAt, channelRevision: startRevision, configHash },
       observedAtMs, latencyMs: result.success ? attempt.latencyMs : null, reasonCode: attempt.reasonCode, reasonDetail: attempt.reasonDetail,
+      channelRevision: startRevision, configHash, channelStatus: channel.status, outcome, restoreActionId: job.restore?.id ?? null,
       ...(result.success ? { fault: false, lastSuccessAt: observedAtMs, determined: outcome === OUTCOME.slow ? "slow" : "healthy" } : {}),
       ...(outcome === OUTCOME.failing ? { fault: true, faultReason: attempt.reasonCode } : {}),
     }));
@@ -165,12 +175,12 @@ export function createChannelHealth(rt, {
     timer.unref?.();
   }
 
-  function enqueue(ctx, channelId, kind, slotMs, model, pending = null) {
+  function enqueue(ctx, channelId, kind, slotMs, model, pending = null, restore = null) {
     const channelKey = channelKeyOf(ctx, channelId), modelHash = hashModel(model);
     const job = {
       key: `${channelKey}:${modelHash}`, channelKey, sourceId: ctx.sourceId, ownStationId: ctx.station.id, channelId,
       triggerKind: kind, slotMs, model, attemptNo: pending ? 2 : 1, priority: kind === TRIGGER.manual,
-      channelRevision: pending?.channelRevision,
+      channelRevision: pending?.channelRevision, configHash: pending?.configHash, restore,
       state: "queued",
     };
     job.jobId = `${ctx.sourceId.toString("hex").slice(0, 16)}-${channelId}-${selector(job)}${slotMs}-${modelHash}`;
@@ -181,17 +191,21 @@ export function createChannelHealth(rt, {
     return job;
   }
 
-  async function submit(ctx, channel, model) {
-    if (ctx.catalogue.stale) return { reasonCode: "CATALOGUE_STALE" };
+  async function submit(ctx, channel, model, restoreActionId) {
+    const restore = restoreActionId ? await actions.restoreProbe(ctx, channel.id, restoreActionId) : null;
+    if (!restore && ctx.catalogue.stale) return { reasonCode: "CATALOGUE_STALE" };
     const saved = (await store.states(ctx.sourceId, channel.id)).get(channel.id);
-    if (!saved?.monitored) return { reasonCode: "CHANNEL_NOT_MONITORED" };
+    if (!restore && !saved?.monitored) return { reasonCode: "CHANNEL_NOT_MONITORED" };
     const { effectiveModels } = effectiveTestModels(channel, saved);
     if (model !== undefined && !channel.models?.includes(model) && !effectiveModels.includes(model)) {
       return { reasonCode: "MODEL_CONFIG_ERROR", status: 400 };
     }
-    const models = model === undefined ? effectiveModels : [model];
+    const models = restore ? restore.item.requiredModels : model === undefined ? effectiveModels : [model];
     if (!models.length) return { reasonCode: "MODEL_CONFIG_ERROR" };
     const time = now(), active = models.map((name) => activeJob(ctx, channel.id, name));
+    if (restore && active.some((job) => job && job.restore?.id !== restore.id)) {
+      return { reasonCode: "PROBE_COOLDOWN", retryAt: time + MANUAL_COOLDOWN_MS };
+    }
     if (active.some((job) => !job)) {
       const cooldownEnd = Math.max(...models.map((name, index) => {
         const slot = channelHealthModelState(saved?.state, name)?.lastManualSlot;
@@ -203,7 +217,7 @@ export function createChannelHealth(rt, {
     }
     const accepted = models.map((name, index) => {
       const job = active[index];
-      if (!job) return enqueue(ctx, channel.id, TRIGGER.manual, time, name);
+      if (!job) return enqueue(ctx, channel.id, TRIGGER.manual, time, name, null, restore);
       job.priority = true;
       const position = queued.indexOf(job);
       if (position !== -1) manual.push(...queued.splice(position, 1));
@@ -307,11 +321,22 @@ export function createChannelHealth(rt, {
     } else tick().catch(logScanFailure);
   }
 
-  return { context, store, submit, getJob, tick, wake, now };
+  return { context, store, actions, submit, getJob, tick, wake, now };
 }
 
-export function startChannelHealth(rt) {
-  const service = rt.channelHealth = createChannelHealth(rt);
+export function startChannelHealth(rt, dependencies) {
+  const service = rt.channelHealth = createChannelHealth(rt, dependencies);
+  const reconcileStartup = async () => {
+    const own = rt.store.list().find((station) => station.isOwn && station.type === "newapi");
+    if (!own) return;
+    let ctx = service.context(own.id);
+    if (!ctx && rt._channelOnboardingSync) {
+      await rt._channelOnboardingSync;
+      ctx = service.context(own.id);
+    }
+    if (ctx) await service.actions.reconcilePending(ctx);
+  };
+  reconcileStartup().catch(() => console.error("渠道操作记录未能更新"));
   const timer = setInterval(() => service.tick().catch(logScanFailure), 15000);
   timer.unref?.();
   return service;

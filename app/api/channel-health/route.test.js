@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import { setImmediate } from "node:timers/promises";
 import { COOKIE_NAME } from "../../../lib/auth.js";
 import { api } from "../../../lib/client.ts";
 import { NAV_GROUPS, navItemFor } from "../../../lib/nav.js";
-import { createChannelHealth } from "../../../server/channel-health.js";
+import { createChannelHealth, startChannelHealth } from "../../../server/channel-health.js";
 import { createChannelOnboardingModule } from "../../../server/channel-onboarding.js";
+import { resetOwnRequestBudget } from "../../../lib/own-request-budget.js";
 import { CHANNEL_HEALTH_DAY_MS as DAY, CHANNEL_HEALTH_MAX_MODELS, CHANNEL_HEALTH_MODEL_MAX, HEARTBEAT_STEP_MS as STEP } from "../../../lib/channel-health.js";
 import { HEALTH_NOW as NOW, MODEL, OK, channel, healthFixture } from "../../../server/test-support/channel-health-fixture.js";
 
@@ -19,10 +21,11 @@ const hook = registerHooks({
       source: "export const NextResponse = { json: (value, init) => Response.json(value, init) };" } : nextLoad(url, context);
   },
 });
-const [list, detail, probe, config, settings, sync, candidates, selection] = await Promise.all([
+const [list, detail, probe, config, settings, sync, candidates, selection, actions, preview, execute] = await Promise.all([
   import("./route.js"), import("./[id]/route.js"), import("./[id]/probe/route.js"), import("./[id]/config/route.js"),
   import("../settings/route.js"), import("../channel-onboarding/sync/route.js"),
   import("./candidates/route.js"), import("./selection/route.js"),
+  import("./actions/route.js"), import("./actions/preview/route.js"), import("./actions/execute/route.js"),
 ]);
 hook.deregister();
 
@@ -30,7 +33,8 @@ function session(t, fixture, options = {}) {
   const { rt } = fixture;
   rt.store.auth = { isDefault: false };
   rt.sessions = {
-    verify: (token) => token === "valid" ? { v: 1 } : token === "expired" ? { v: 0 } : null,
+    secret: "test-channel-actions-signing-key",
+    verify: (token) => token === "valid" ? { v: 1 } : token === "other" ? { v: 1, u: "其他用户" } : token === "expired" ? { v: 0 } : null,
     sessionVersion: () => 1,
   };
   rt.channelHealth = createChannelHealth(rt, { ...fixture, now: () => NOW, probe: async () => OK, ...options });
@@ -42,7 +46,8 @@ function session(t, fixture, options = {}) {
 function request(method = "GET", { id, query = "ownStationId=own", token = "valid", body } = {}) {
   return [
     new Request(`https://panel.test/api/channel-health${id ? `/${id}` : ""}?${query}`, {
-      method, headers: { cookie: `${COOKIE_NAME}=${token}` }, body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers: { cookie: `${COOKIE_NAME}=${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
     }),
     { params: Promise.resolve(id ? { id: String(id) } : {}) },
   ];
@@ -50,6 +55,585 @@ function request(method = "GET", { id, query = "ownStationId=own", token = "vali
 
 const attempt = (slotMs, attrs) => ({
   channelId: 1, triggerKind: 0, slotMs, attemptNo: 1, observedAtMs: slotMs + 1, model: MODEL, latencyMs: 300, reasonCode: null, outcome: 1, ...attrs,
+});
+
+async function actionFixture(t, { count = 2, backups = 1, models = [MODEL], configure } = {}) {
+  resetOwnRequestBudget();
+  const f = healthFixture([]), { rt } = f;
+  const remote = new Map(), links = [], rules = [], calls = [];
+  let time = NOW, totalValidated = true, hooks = {};
+  const clock = () => time;
+  const outcome = (data) => Response.json({ success: true, data });
+  for (let i = 1; i <= count + backups; i++) {
+    const stationId = i <= count ? "up" : `backup-${i}`;
+    const upstreamUrl = `https://${stationId}.test`;
+    f.stations.set(stationId, { id: stationId, type: "newapi", baseUrl: upstreamUrl,
+      verifiedIdentity: { provider: "newapi", accountId: String(10 + i), baseUrl: upstreamUrl } });
+    remote.set(i, { id: i, name: `渠道 ${i}`, type: 1, status: 1, base_url: upstreamUrl,
+      group: "售卖", models: models.join(","), priority: 1, weight: 1 });
+    links.push({ ownStationId: "own", channelId: i, stationId });
+  }
+  configure?.(remote, f.stations);
+  Object.assign(f.stations.get("own"), { accessToken: "main-token", userId: "12" });
+  rt.store.channelHealthProbeToken = "probe-token";
+  rt.store.settings.channelHealthEnabled = false;
+  rt.reconciliation = { listRules: async () => rules };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const parsed = new URL(url), path = parsed.pathname, id = Number(path.match(/(\d+)\/?(?:status)?$/)?.[1]);
+    calls.push([init.method, path, init.headers.Authorization, init.headers["New-Api-User"]]);
+    assert.equal(parsed.host, "own.test");
+    if (path.startsWith("/api/channel/test/")) {
+      assert.equal(init.headers.Authorization, "probe-token");
+      assert.equal(remote.get(id).status, 2);
+      return hooks.test?.(parsed.searchParams.get("model")) ?? Response.json({ success: true, time: 0.3 });
+    }
+    assert.equal(init.headers.Authorization, "main-token");
+    assert.equal(init.headers["New-Api-User"], "12");
+    if (path === "/api/channel/") {
+      return outcome({ ...(totalValidated ? { total: remote.size } : {}),
+        items: parsed.searchParams.get("p") === "0" ? [...remote.values()] : [] });
+    }
+    assert.equal(init.redirect, "manual");
+    assert.equal(init.cache, "no-store");
+    if (init.method === "POST") {
+      const status = JSON.parse(init.body).status;
+      const apply = () => {
+        Object.assign(remote.get(id), { status, other_info: { status_reason: "manual operation", status_time: Math.floor(time / 1000) } });
+        return outcome(true);
+      };
+      return hooks.write ? hooks.write(id, status, apply) : apply();
+    }
+    hooks.read?.(id);
+    return outcome(remote.get(id) ?? null);
+  });
+  session(t, f, { actionProviders: {}, now: clock, probe: undefined });
+  rt.channelOnboarding = await createChannelOnboardingModule(rt, {
+    repository: { getCatalogue: async () => null, listLinks: async () => links, saveCatalogue: async () => {} },
+    queryIdentity: async (station) => ({ provider: "newapi", baseUrl: station.baseUrl, accountId: station.userId }),
+    now: clock,
+  }).load();
+  await rt.channelOnboarding.sync();
+  const ctx = rt.channelHealth.context("own"), { sourceId } = ctx;
+  for (const link of links) link.channelRevision = ctx.channels.get(link.channelId).revision;
+  await f.store.setMonitored(sourceId, Array.from({ length: count }, (_, i) => i + 1));
+  for (let id = 1; id <= count; id++) {
+    const proof = ctx.channels.get(id);
+    await f.store.updateConfig(sourceId, id, { testModels: models.slice(0, CHANNEL_HEALTH_MAX_MODELS) });
+    for (const model of models.slice(0, CHANNEL_HEALTH_MAX_MODELS)) {
+      await f.store.record(sourceId, attempt(NOW - 500, { channelId: id, model }),
+        () => ({ fault: true, faultReason: "NO_USABLE_KEY", channelRevision: proof.revision, configHash: proof.configHash, observedAtMs: NOW - 499 }));
+    }
+  }
+  calls.length = 0;
+  const post = (route, body, token) => route.POST(...request("POST", { body: { ownStationId: "own", ...body }, token }));
+  return {
+    ...f, ctx, sourceId, calls, remote, links, rules, clock,
+    advance: (ms) => { time += ms; },
+    setHooks: (value) => { hooks = value; },
+    setTotalValidated: (value) => { totalValidated = value; },
+    writes: () => calls.filter(([method]) => method === "POST").map(([, path]) => path),
+    preview: (channelIds, action = "drain") => post(preview, { action, channelIds }),
+    previewIncident: (incidentId) => post(preview, { action: "drain", incidentId }),
+    execute: (previewHash, token) => post(execute, { previewHash, confirmed: true }, token),
+  };
+}
+
+test("实时模拟排除同一批故障渠道，通配符和缺少目录总数也无法摘流", async (t) => {
+  const f = await actionFixture(t, { backups: 0 });
+  const body = await (await f.preview([1, 2])).json();
+  assert.equal(body.previewHash, null);
+  assert.equal(body.blockedCode, "CHANNEL_UNCOVERED");
+  assert.deepEqual(body.coverage, [{ group: "售卖", model: MODEL, level: "uncovered", affectedChannelIds: [1, 2], backupChannelIds: [] }]);
+  assert.deepEqual(body.items.map(({ eligible }) => eligible), [false, false]);
+  f.remote.get(1).models += ",*";
+  assert.equal((await (await f.preview([1])).json()).blockedCode, "ROUTING_UNVERIFIED");
+  f.setTotalValidated(false);
+  const unverified = await f.preview([2]);
+  assert.equal(unverified.status, 409);
+  assert.equal((await unverified.json()).code, "CATALOGUE_UNVERIFIED");
+  assert.deepEqual(f.writes(), []);
+});
+
+test("同源不同路径、上游别名和相同 Key 指纹的渠道都不能计作独立备用", async (t) => {
+  await t.test("同源不同路径", async (t) => {
+    const f = await actionFixture(t, { configure: (remote) => {
+      remote.get(1).base_url = "https://gw.test/a";
+      remote.get(3).base_url = "https://gw.test:443/b";
+    } });
+    assert.equal((await (await f.preview([1])).json()).blockedCode, "CHANNEL_UNCOVERED");
+  });
+  await t.test("两边上游别名重合", async (t) => {
+    const f = await actionFixture(t, { configure: (_remote, stations) => {
+      stations.get("up").costAliases = ["https://relay.test/a"];
+      stations.get("backup-3").costAliases = ["https://relay.test/b"];
+    } });
+    assert.equal((await (await f.preview([1])).json()).blockedCode, "CHANNEL_UNCOVERED");
+  });
+  await t.test("相同 Key 指纹，只采信非旧、非无 Key 快照", async (t) => {
+    const f = await actionFixture(t);
+    const slot = Object.defineProperty({ index: 0 }, "fingerprint", { value: "the-same-private-fingerprint", enumerable: false });
+    const result = { ok: true, stale: false, channels: [
+      { channelId: 1, slots: [slot] }, { channelId: 3, slots: [slot] },
+    ] };
+    f.rt._keyAgentIdentifyCache.set("own", { at: Date.now(), result });
+    const blocked = await (await f.preview([1])).json();
+    assert.equal(blocked.blockedCode, "CHANNEL_UNCOVERED");
+    assert.equal(JSON.stringify(blocked).includes(slot.fingerprint), false);
+    result.stale = true;
+    assert.ok((await (await f.preview([1])).json()).previewHash);
+    result.stale = false;
+    result.channels[1].keyless = true;
+    assert.ok((await (await f.preview([1])).json()).previewHash);
+  });
+});
+
+test("带扩展插件绑定的渠道不提供普通路由备用", async (t) => {
+  const f = await actionFixture(t, { configure: (remote) => {
+    remote.get(3).setting = { task_extend_plugin_keys: ["plugin-p"] };
+  } });
+  assert.equal((await (await f.preview([1])).json()).blockedCode, "CHANNEL_UNCOVERED");
+});
+
+test("事件识别完整成员，按整批影响面默认选最多八条，区分实测和未逐模型验证的备用", async (t) => {
+  const models = Array.from({ length: 52 }, (_, i) => `模型-${i}`);
+  const f = await actionFixture(t, { count: 11, models });
+  const backup = f.ctx.channels.get(12);
+  await f.store.record(f.sourceId, attempt(NOW - 150, { channelId: 12, model: models[0] }), () => ({
+    fault: false, outcome: 1, observedAtMs: NOW - 149, channelRevision: backup.revision, configHash: backup.configHash,
+  }));
+  const listings = await (await list.GET(...request())).json();
+  assert.equal(listings.incidents[0].channelIds.length, 8);
+  const data = await (await f.previewIncident(listings.incidents[0].id)).json();
+  assert.equal(data.candidateCount, 11);
+  assert.deepEqual(data.selectedChannelIds, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(data.items.length, 11);
+  assert.equal(data.coverage.length, 52);
+  assert.deepEqual(data.coverage[0].affectedChannelIds, data.selectedChannelIds);
+  assert.equal(data.coverage.filter(({ level }) => level === "covered_verified").length, 1);
+  assert.equal(data.coverage.filter(({ level }) => level === "covered_unprobed").length, 51);
+  assert.equal(data.expiresAtMs, NOW + 120000);
+  const result = await (await f.execute(data.previewHash)).json();
+  assert.equal(result.action.status, "confirmed");
+  assert.equal(f.writes().length, 8);
+  assert.equal(f.remote.get(9).status, 1);
+});
+
+test("事件预览排除保留旧故障的未监测渠道，其空地址不影响同事件的摘流", async (t) => {
+  const f = await actionFixture(t, { count: 3, configure: (remote) => { remote.get(3).base_url = ""; } });
+  await f.store.setMonitored(f.sourceId, [1, 2]);
+  const former = (await f.store.states(f.sourceId, 3)).get(3);
+  assert.equal(former.monitored, false);
+  assert.equal(former.state.models[MODEL].fault, true);
+  const page = await (await list.GET(...request())).json();
+  const { id, channelCount } = page.incidents[0];
+  assert.equal(channelCount, 2);
+  const response = await f.previewIncident(id);
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.candidateCount, 2);
+  assert.deepEqual(data.items.map(({ channelId }) => channelId), [1, 2]);
+  assert.deepEqual(data.selectedChannelIds, [1, 2]);
+  assert.ok(data.previewHash);
+});
+
+test("显式选择的无备用明细超限会保留渠道条目及拦截原因", async (t) => {
+  const f = await actionFixture(t, { count: 1, backups: 0 });
+  f.remote.get(1).models += "," + Array.from({ length: 1800 }, (_, i) => `长${"模型".repeat(24)}${i}`).join(",");
+  // 现场目录与已保存的故障事实同一配置，只验证预览的传输限额。
+  await f.rt.channelOnboarding.sync();
+  const current = f.rt.channelHealth.context("own").channels.get(1);
+  await f.store.record(f.sourceId, attempt(NOW - 10), () => ({ fault: true, faultReason: "NO_USABLE_KEY",
+    channelRevision: current.revision, configHash: current.configHash }));
+  const response = await f.preview([1]);
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.blockedCode, "ACTION_BATCH_TOO_LARGE");
+  assert.equal(data.previewHash, null);
+  assert.equal(data.items[0].code, "CHANNEL_UNCOVERED");
+  assert.deepEqual(data.coverage, []);
+});
+
+test("大事件自动缩到容量内最大的默认子批，展示范围和签名范围相同", async (t) => {
+  const models = [MODEL, ...Array.from({ length: 850 }, (_, i) => `长${"模型".repeat(24)}${i}`)];
+  const f = await actionFixture(t, { models, configure: (remote) => {
+    remote.get(1).group = "甲";
+    remote.get(2).group = "乙";
+    remote.get(3).group = "甲,乙";
+  } });
+  const page = await (await list.GET(...request())).json();
+  const data = await (await f.previewIncident(page.incidents[0].id)).json();
+  assert.equal(data.candidateCount, 2);
+  assert.equal(data.items.length, 2);
+  assert.deepEqual(data.selectedChannelIds, [1]);
+  assert.ok(data.coverage.every(({ group, affectedChannelIds }) => group === "甲" && affectedChannelIds.join(",") === "1"));
+  assert.equal(data.coverage.length, models.length);
+  const { action } = await (await f.execute(data.previewHash)).json();
+  assert.deepEqual(action.items.map(({ channelId, state }) => [channelId, state]), [[1, "confirmed"]]);
+});
+
+test("大事件的默认首项仍超限时保留勾选列表，改选后可以签发预览", async (t) => {
+  const models = [MODEL, ...Array.from({ length: 1800 }, (_, i) => `长${"模型".repeat(24)}${i}`)];
+  const f = await actionFixture(t, { models, configure: (remote) => {
+    remote.get(1).group = "甲";
+    remote.get(2).group = "乙";
+    remote.get(2).models = MODEL;
+    remote.get(3).group = "甲,乙";
+  } });
+  const page = await (await list.GET(...request())).json();
+  const response = await f.previewIncident(page.incidents[0].id);
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.blockedCode, "ACTION_BATCH_TOO_LARGE");
+  assert.equal(data.previewHash, null);
+  assert.equal(data.expiresAtMs, null);
+  assert.deepEqual(data.selectedChannelIds, [1, 2]);
+  assert.deepEqual(data.items.map(({ channelId, eligible }) => [channelId, eligible]), [[1, true], [2, true]]);
+  assert.deepEqual(data.coverage, []);
+  const smaller = await (await f.preview([2])).json();
+  assert.ok(smaller.previewHash);
+  assert.deepEqual(smaller.coverage.map(({ affectedChannelIds }) => affectedChannelIds), [[2]]);
+});
+
+test("大事件的成员列表单独超限时保留已选渠道，并报告完整事件成员数", async (t) => {
+  const count = 680;
+  const f = await actionFixture(t, { count, configure: (remote) => {
+    for (const channel of remote.values()) channel.name = `渠${"名称".repeat(70)}${channel.id}`;
+  } });
+  const page = await (await list.GET(...request())).json();
+  const response = await f.previewIncident(page.incidents[0].id);
+  assert.equal(response.status, 200);
+  const raw = await response.text(), data = JSON.parse(raw);
+  assert.ok(Buffer.byteLength(raw) <= 256 * 1024);
+  assert.equal(data.blockedCode, "ACTION_BATCH_TOO_LARGE");
+  assert.equal(data.previewHash, null);
+  assert.equal(data.candidateCount, count);
+  assert.ok(data.items.length < count);
+  assert.deepEqual(data.items.slice(0, data.selectedChannelIds.length).map(({ channelId }) => channelId), data.selectedChannelIds);
+});
+
+test("预览签名绑定登录人、时效和实时目录，内容变化时不建单", async (t) => {
+  const f = await actionFixture(t);
+  const unsigned = await preview.POST(...request("POST", { token: "none", body: { ownStationId: "own", action: "drain", channelIds: [1] } }));
+  assert.equal(unsigned.status, 401);
+  const invalid = await execute.POST(...request("POST", { body: { ownStationId: "own", previewHash: "x", confirmed: false } }));
+  assert.equal(invalid.status, 400);
+  const first = await (await f.preview([1])).json();
+  assert.equal((await f.execute(first.previewHash, "other")).status, 409);
+  const mutated = (first.previewHash.startsWith("a") ? "b" : "a") + first.previewHash.slice(1);
+  assert.equal((await f.execute(mutated)).status, 409);
+  f.advance(120000);
+  assert.equal((await f.execute(first.previewHash)).status, 409);
+  const second = await (await f.preview([1])).json();
+  f.remote.get(3).status = 2;
+  assert.equal((await (await f.execute(second.previewHash)).json()).code, "ACTION_PREVIEW_STALE");
+  assert.deepEqual(await f.store.listActions(f.sourceId), []);
+  assert.deepEqual(f.writes(), []);
+});
+
+test("写前直读发现自动停用，零写入且后续项保留未执行", async (t) => {
+  const f = await actionFixture(t);
+  const data = await (await f.preview([2, 1])).json();
+  f.setHooks({ read: (id) => { if (id === 1) f.remote.get(id).status = 3; } });
+  const { action, catalogueRefreshed } = await (await f.execute(data.previewHash)).json();
+  assert.equal(catalogueRefreshed, false);
+  assert.equal(action.status, "failed");
+  assert.deepEqual(action.items.map(({ channelId, state, code, observedStatus }) => [channelId, state, code, observedStatus]),
+    [[1, "failed", "CHANNEL_STATUS_CHANGED", 3], [2, "not_sent", null, null]]);
+  assert.deepEqual(f.writes(), []);
+});
+
+test("单条拒绝或超时立即停止派发，超时即使回读为目标态也不给恢复资格", async (t) => {
+  const f = await actionFixture(t, { count: 3 });
+  const data = await (await f.preview([1, 2, 3])).json();
+  f.setHooks({ write: (id, _status, apply) => {
+    const response = apply();
+    if (id === 2) throw Object.assign(new Error("timeout"), { name: "AbortError" });
+    return response;
+  } });
+  const result = await (await f.execute(data.previewHash)).json();
+  assert.equal(result.action.status, "partial");
+  assert.equal(result.catalogueRefreshed, true);
+  assert.deepEqual(result.action.items.map(({ state, ack, code, observedStatus }) => [state, ack, code, observedStatus]), [
+    ["confirmed", "changed", null, 2], ["unconfirmed", "unknown", "CHANNEL_STATUS_UNCONFIRMED", 2], ["not_sent", null, null, null],
+  ]);
+  assert.deepEqual(f.writes(), ["/api/channel/1/status", "/api/channel/2/status"]);
+  const unclear = await (await f.preview([2], "restore")).json();
+  assert.equal(unclear.blockedCode, "RESTORE_NOT_OWNED", JSON.stringify(unclear));
+  const repeat = await (await f.execute(data.previewHash)).json();
+  assert.deepEqual(repeat.action, result.action);
+  assert.equal(f.writes().length, 2);
+  f.advance(1000);
+  const other = await (await f.preview([3])).json();
+  f.setHooks({ write: () => Response.json({ success: false, message: "Invalid parameters" }) });
+  const rejected = (await (await f.execute(other.previewHash)).json()).action;
+  assert.deepEqual([rejected.status, rejected.items[0].ack, rejected.items[0].code], ["failed", "rejected", "CHANNEL_STATUS_REJECTED"]);
+});
+
+test("重启后查看历史、单查或启动后台服务都会只读收口遗留项", async (t) => {
+  const f = await actionFixture(t, { count: 3 });
+  const historyReads = t.mock.method(f.store, "listRecentActionsForOwnership");
+  const item = { channelId: 1, name: "渠道 1", fromStatus: 1, toStatus: 2, state: "sending", ack: "changed", observedStatus: null,
+    code: null, requiredModels: [MODEL], probes: [], coverageCounts: null };
+  const seed = async () => {
+    const id = randomUUID();
+    await f.store.createAction({ id, stationId: "own", ownNamespaceKey: f.ctx.namespace, sourceId: f.sourceId, action: "drain",
+      actor: "admin", sourceActionId: null, status: "pending", createdAtMs: NOW - 100, updatedAtMs: NOW - 50,
+      items: [item, { ...item, channelId: 2, state: "not_sent", ack: null }] });
+    return id;
+  };
+  f.remote.get(1).status = 2;
+  const listId = await seed();
+  const history = await (await actions.GET(...request())).json();
+  assert.equal(history.items.find(({ id }) => id === listId).status, "unconfirmed");
+  const id = await seed();
+  const read = await actions.GET(...request("GET", { query: `ownStationId=own&actionId=${id}` }));
+  const replay = await read.json();
+  assert.equal(read.status, 200, JSON.stringify(replay));
+  const { action } = replay;
+  assert.equal(action.status, "unconfirmed");
+  assert.deepEqual(action.items.map(({ state, observedStatus }) => [state, observedStatus]), [["unconfirmed", 2], ["not_sent", null]]);
+  const startupId = await seed();
+  startChannelHealth(f.rt, { ...f, now: f.clock, actionProviders: {} });
+  await setImmediate();
+  assert.equal((await f.store.getAction(f.sourceId, startupId)).status, "unconfirmed");
+  assert.equal(historyReads.mock.callCount(), 0);
+  assert.deepEqual(f.writes(), []);
+  assert.equal((await (await f.preview([1], "restore")).json()).blockedCode, "RESTORE_NOT_OWNED");
+  assert.equal((await (await actions.GET(...request())).json()).items.length, 3);
+});
+
+test("渠道详情只为人工停用的目标读取摘流归属", async (t) => {
+  const f = await actionFixture(t, { count: 1 });
+  const drain = (await (await f.execute((await (await f.preview([1])).json()).previewHash)).json()).action;
+  const ownership = t.mock.method(f.rt.channelHealth.actions, "ownership");
+  const openDetail = async (id) => (await detail.GET(...request("GET", { id }))).json();
+  const enabled = await openDetail(2);
+  assert.equal(enabled.summary.consoleDrained, false);
+  assert.equal(enabled.summary.restoreActionId, null);
+  assert.equal(ownership.mock.callCount(), 0);
+  const stopped = await openDetail(1);
+  assert.equal(stopped.summary.consoleDrained, true);
+  assert.equal(stopped.summary.restoreActionId, drain.id);
+  assert.equal(ownership.mock.callCount(), 1);
+});
+
+test("同站点不同预览忙时立即拒绝，重复提交返回同一条发送中的记录", async (t) => {
+  const f = await actionFixture(t);
+  const first = await (await f.preview([1])).json(), second = await (await f.preview([2])).json();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.setHooks({ write: async (_id, _status, apply) => {
+    entered.resolve();
+    await release.promise;
+    return apply();
+  } });
+  const running = f.execute(first.previewHash);
+  await entered.promise;
+  try {
+    const duplicate = await (await f.execute(first.previewHash)).json();
+    assert.equal(duplicate.action.status, "pending");
+    assert.equal(duplicate.action.items[0].state, "sending");
+    const history = await (await actions.GET(...request())).json();
+    assert.equal(history.items[0].status, "pending", "查看历史也不会提前收口仍在执行的操作");
+    const busy = await f.execute(second.previewHash);
+    assert.equal(busy.status, 409);
+    assert.equal((await busy.json()).code, "CHANNEL_ACTION_BUSY");
+    assert.equal((await f.store.listActions(f.sourceId)).length, 1);
+  } finally {
+    release.resolve();
+    await running;
+  }
+  assert.deepEqual(f.writes(), ["/api/channel/1/status"]);
+});
+
+test("逐项权限拒绝保留校验后的缺失权限名，历史回执也可读取", async (t) => {
+  const f = await actionFixture(t);
+  const previewed = await (await f.preview([1, 2])).json();
+  f.setHooks({ write: () => Response.json({ success: false, code: "ACCESS_TOKEN_SCOPE_DENIED",
+    message: "The access token lacks the required permission: channel:operate" }, { status: 403 }) });
+  const result = (await (await f.execute(previewed.previewHash)).json()).action;
+  assert.deepEqual(result.items.map(({ state, code, scope }) => [state, code, scope]),
+    [["failed", "ACCESS_TOKEN_SCOPE_DENIED", "channel:operate"], ["not_sent", null, null]]);
+  const history = await (await actions.GET(...request())).json();
+  assert.deepEqual(history.items[0], result);
+  assert.deepEqual(f.writes(), ["/api/channel/1/status"]);
+});
+
+test("人工停用可测，全部原故障模型通过才恢复，移出监测也保留恢复入口和对账绑定", async (t) => {
+  const models = [MODEL, "高级模型"];
+  const f = await actionFixture(t, { count: 1, models });
+  const before = f.ctx.channels.get(1);
+  const binding = { id: "billing-1", enabled: true, ownStationId: "own", upstreamStationId: "up",
+    ownSource: f.ctx.catalogue.ownSource, sourceBinding: { 1: before.revision }, channels: [{ channelId: 1 }] };
+  f.rules.push(binding);
+  const linkBefore = f.rt.channelOnboarding.getMonitorLinks();
+  const sourceBefore = f.rt.channelOnboarding.getRuleSource(binding);
+  const drain = await (await f.preview([1])).json();
+  const drained = (await (await f.execute(drain.previewHash)).json()).action;
+  assert.equal(drained.status, "confirmed");
+  const stopped = await (await detail.GET(...request("GET", { id: 1 }))).json();
+  assert.equal(stopped.summary?.consoleDrained, true, JSON.stringify(stopped));
+  assert.equal(stopped.summary.restoreActionId, drained.id);
+  assert.equal(f.rt.channelOnboarding.getRuleSource(binding).status, "confirmed");
+  await f.store.setMonitored(f.sourceId, []);
+  assert.deepEqual((await (await list.GET(...request())).json()).actionsSummary, { drainableCount: 0, restorableCount: 1 });
+  const waiting = await (await f.preview([1], "restore")).json();
+  assert.equal(waiting.previewHash, null);
+  assert.equal(waiting.blockedCode, "RESTORE_RETEST_REQUIRED");
+  assert.deepEqual(waiting.items[0].requiredModels, models);
+  assert.equal(waiting.items[0].sourceActionId, drained.id);
+  f.advance(1000);
+  const retest = async () => {
+    const response = await probe.POST(...request("POST", { id: 1, body: { restoreActionId: drained.id } }));
+    assert.equal(response.status, 202, await response.clone().text());
+    const { jobs } = await response.json();
+    await setImmediate();
+    return Promise.all(jobs.map(async ({ jobId }) =>
+      (await probe.GET(...request("GET", { id: 1, query: `ownStationId=own&jobId=${jobId}` }))).json()));
+  };
+  f.setHooks({ test: (model) => model === models[1] ? Response.json({ success: false, error_code: "model_not_found", time: 0 }) : undefined });
+  assert.deepEqual((await retest()).map(({ result }) => result.outcome), [1, 0]);
+  const blocked = await (await f.preview([1], "restore")).json();
+  assert.equal(blocked.blockedCode, "RESTORE_RETEST_REQUIRED");
+  assert.deepEqual(blocked.items[0].passedModels, [MODEL]);
+  assert.equal(f.remote.get(1).status, 2);
+  f.advance(30001);
+  f.setHooks({});
+  assert.deepEqual((await retest()).map(({ result }) => result.outcome), [1, 1]);
+  const ready = await (await f.preview([1], "restore")).json();
+  assert.deepEqual(ready.items[0].passedModels, models);
+  const restored = (await (await f.execute(ready.previewHash)).json()).action;
+  assert.equal(restored.status, "confirmed");
+  assert.equal(restored.sourceActionId, drained.id);
+  assert.equal(f.remote.get(1).status, 1);
+  assert.equal((await (await list.GET(...request())).json()).actionsSummary.restorableCount, 0);
+  assert.deepEqual(f.rt.channelOnboarding.getMonitorLinks(), linkBefore);
+  assert.deepEqual(f.rt.channelOnboarding.getRuleSource(binding), sourceBefore);
+});
+
+test("已摘流渠道配置变化、外部停用标记变化和自动停用都阻止恢复", async (t) => {
+  const f = await actionFixture(t, { count: 1 });
+  const drain = (await (await f.execute((await (await f.preview([1])).json()).previewHash)).json()).action;
+  const channel = f.remote.get(1);
+  channel.priority++;
+  assert.equal((await (await f.preview([1], "restore")).json()).blockedCode, "CHANNEL_CONFIG_CHANGED");
+  const blocked = await probe.POST(...request("POST", { id: 1, body: { restoreActionId: drain.id } }));
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json()).code, "CHANNEL_CONFIG_CHANGED");
+  channel.priority--;
+  channel.other_info.status_time++;
+  assert.equal((await (await f.preview([1], "restore")).json()).blockedCode, "RESTORE_NOT_OWNED");
+  channel.status = 3;
+  assert.equal((await (await f.preview([1], "restore")).json()).blockedCode, "RESTORE_NOT_OWNED");
+  assert.equal(f.writes().length, 1);
+});
+
+test("恢复靠单条直读，目录总量未确认仍可执行，目标删除或漂移时拒绝", async (t) => {
+  const f = await actionFixture(t, { count: 1 });
+  const drain = (await (await f.execute((await (await f.preview([1])).json()).previewHash)).json()).action;
+  f.advance(1000);
+  const job = await probe.POST(...request("POST", { id: 1, body: { restoreActionId: drain.id } }));
+  assert.equal(job.status, 202);
+  await setImmediate();
+  f.setTotalValidated(false);
+  f.calls.length = 0;
+  const target = f.remote.get(1);
+  const restorePreview = async () => (await f.preview([1], "restore")).json();
+  f.remote.delete(1);
+  assert.equal((await restorePreview()).blockedCode, "RESTORE_NOT_OWNED");
+  f.remote.set(1, target);
+  target.status = 3;
+  assert.equal((await restorePreview()).blockedCode, "RESTORE_NOT_OWNED");
+  target.status = 2;
+  target.priority++;
+  assert.equal((await restorePreview()).blockedCode, "CHANNEL_CONFIG_CHANGED");
+  target.priority--;
+  const ready = await restorePreview();
+  assert.deepEqual(ready.items[0].passedModels, [MODEL]);
+  assert.ok(ready.previewHash);
+  assert.ok(f.calls.every(([, path]) => path === "/api/channel/1"));
+
+  const { action } = await (await f.execute(ready.previewHash)).json();
+  assert.equal(action.status, "confirmed");
+  assert.equal(target.status, 1);
+  const post = f.calls.findIndex(([method]) => method === "POST");
+  assert.notEqual(post, -1);
+  assert.equal(f.calls[post - 1][1], "/api/channel/1");
+  assert.equal(f.calls[post + 1][1], "/api/channel/1");
+  assert.equal(f.calls.slice(0, post).some(([, path]) => path === "/api/channel/"), false);
+});
+
+test("已摘流渠道在目录中标为缺失时，实时预览、恢复复测和任务轮询仍可完成", async (t) => {
+  const f = await actionFixture(t, { count: 1 });
+  const drain = (await (await f.execute((await (await f.preview([1])).json()).previewHash)).json()).action;
+  const target = f.remote.get(1);
+  f.remote.delete(1);
+  await f.rt.channelOnboarding.sync();
+  assert.equal(f.rt.channelHealth.context("own").channels.has(1), false);
+  f.remote.set(1, target);
+  const waiting = await (await f.preview([1], "restore")).json();
+  assert.equal(waiting.blockedCode, "RESTORE_RETEST_REQUIRED");
+  f.advance(1000);
+  const submitted = await probe.POST(...request("POST", { id: 1, body: { restoreActionId: drain.id } }));
+  assert.equal(submitted.status, 202, await submitted.clone().text());
+  const { jobId } = await submitted.json();
+  await setImmediate();
+  const job = await probe.GET(...request("GET", { id: 1, query: `ownStationId=own&jobId=${jobId}` }));
+  assert.equal(job.status, 200);
+  assert.equal((await job.json()).result.outcome, 1);
+  const ready = await (await f.preview([1], "restore")).json();
+  assert.equal(ready.items[0].sourceActionId, drain.id);
+  assert.ok(ready.previewHash);
+});
+
+test("停用渠道复测通过后，代理或请求头改动会使旧复测结果失效", async (t) => {
+  const f = await actionFixture(t, { count: 1, configure: (remote) => {
+    remote.get(1).setting = { proxy: "https://first.test" };
+    remote.get(1).header_override = '{"X-Route":"initial"}';
+  } });
+  const drain = (await (await f.execute((await (await f.preview([1])).json()).previewHash)).json()).action;
+  f.advance(1000);
+  const submitted = await probe.POST(...request("POST", { id: 1, body: { restoreActionId: drain.id } }));
+  assert.equal(submitted.status, 202);
+  await setImmediate();
+  const ready = await (await f.preview([1], "restore")).json();
+  assert.ok(ready.previewHash);
+  const target = f.remote.get(1);
+  target.setting.proxy = "https://second.test";
+  const proxyChanged = await (await f.preview([1], "restore")).json();
+  assert.equal(proxyChanged.blockedCode, "CHANNEL_CONFIG_CHANGED");
+  assert.deepEqual(proxyChanged.items[0].passedModels, []);
+  target.setting.proxy = "https://first.test";
+  target.header_override = '{"X-Route":"changed"}';
+  assert.equal((await (await f.preview([1], "restore")).json()).blockedCode, "CHANNEL_CONFIG_CHANGED");
+  assert.equal((await (await f.execute(ready.previewHash)).json()).code, "ACTION_PREVIEW_STALE");
+  assert.deepEqual(f.writes(), ["/api/channel/1/status"]);
+});
+
+test("普通手动测活可解锁恢复，旧结果和复测期间漂移的结果不能放行", async (t) => {
+  const f = await actionFixture(t, { count: 1 });
+  const drain = (await (await f.execute((await (await f.preview([1])).json()).previewHash)).json()).action;
+  f.advance(1000);
+  const readJob = async () => {
+    const submitted = await probe.POST(...request("POST", { id: 1, body: { model: MODEL } }));
+    const { jobId } = await submitted.json();
+    assert.equal(submitted.status, 202);
+    await setImmediate();
+    return (await probe.GET(...request("GET", { id: 1, query: `ownStationId=own&jobId=${jobId}` }))).json();
+  };
+  const target = f.remote.get(1);
+  f.setHooks({ test: () => { target.weight++; } });
+  assert.equal((await readJob()).state, "cancelled");
+  target.weight--;
+  assert.equal((await (await f.preview([1], "restore")).json()).blockedCode, "RESTORE_RETEST_REQUIRED");
+  f.advance(30001);
+  f.setHooks({});
+  assert.equal((await readJob()).result.outcome, 1);
+  const ready = await (await f.preview([1], "restore")).json();
+  assert.equal(ready.items[0].sourceActionId, drain.id);
+  assert.ok(ready.previewHash);
+  f.advance(600001);
+  assert.equal((await (await f.preview([1], "restore")).json()).blockedCode, "RESTORE_RETEST_REQUIRED");
+  assert.equal(f.writes().length, 1);
 });
 
 test("全部路由使用真实会话验证，拒绝冒用上游、缺少目录核验或跨渠道访问", async (t) => {
@@ -103,8 +687,9 @@ test("列表分页、筛选、聚合提示、48 格编码和压缩前大小", as
   assert.deepEqual(Object.keys(item).sort(), [
     "channelId", "name", "channelStatus", "statusTime", "autoBan", "healthState", "reasonCode", "models", "effectiveModel", "modelSource", "autoEnabled",
     "customTestModels", "effectiveModels", "failedModels", "modelCount", "failedModelCount",
-    "latencyMs", "observedAtMs", "availability24h", "heartbeat", "upstream", "runway", "attribution",
+    "latencyMs", "observedAtMs", "availability24h", "heartbeat", "upstream", "runway", "attribution", "consoleDrained", "restoreActionId",
   ].sort());
+  assert.deepEqual(data.actionsSummary, { drainableCount: 41, restorableCount: 0 });
   assert.deepEqual(item.effectiveModels, models);
   assert.deepEqual(item.failedModels, [model]);
   assert.equal(item.modelCount, 5);

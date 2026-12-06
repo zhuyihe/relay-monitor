@@ -5,6 +5,41 @@ import { channelHealthSourceId } from "../channel-health-store.js";
 import { CHANNEL_HEALTH_DAY_MS as DAY, HEARTBEAT_STEP_MS as STEP } from "../../lib/channel-health.js";
 
 export function defineChannelHealthStoreContract(name, create, cleanup = async () => {}) {
+  test(`${name} 渠道操作合同：写入意图、逐项确认、分页、来源隔离和清站`, async (t) => {
+    const store = await create(), stationId = randomUUID(), otherStationId = randomUUID();
+    const ownNamespaceKey = "1".repeat(64), otherNamespaceKey = "2".repeat(64);
+    const sourceId = channelHealthSourceId(stationId, ownNamespaceKey);
+    const nextSource = channelHealthSourceId(stationId, otherNamespaceKey);
+    const unrelated = channelHealthSourceId(otherStationId, ownNamespaceKey);
+    t.after(() => cleanup([sourceId, nextSource, unrelated]));
+    const row = { id: "00000000-0000-4000-8000-000000000001", stationId, ownNamespaceKey, sourceId,
+      action: "drain", actor: "测试员", sourceActionId: null, status: "pending", createdAtMs: 1760000000000,
+      updatedAtMs: 1760000000000, items: [{ channelId: 7, state: "sending", requiredModels: ["mini", "大模型"] }] };
+    const second = { ...row, id: "00000000-0000-4000-8000-000000000002", status: "failed" };
+    const next = { ...row, id: "00000000-0000-4000-8000-000000000003", ownNamespaceKey: otherNamespaceKey, sourceId: nextSource };
+    const other = { ...row, id: "00000000-0000-4000-8000-000000000004", stationId: otherStationId, sourceId: unrelated };
+    const earlier = { ...row, id: "00000000-0000-4000-8000-000000000005", createdAtMs: row.createdAtMs - 1 };
+    for (const action of [row, second, next, other, earlier]) await store.createAction(action);
+    await assert.rejects(store.createAction(row));
+    assert.deepEqual(await store.getAction(sourceId, row.id), row);
+    assert.equal(await store.getAction(unrelated, row.id), null);
+    const [first] = await store.listActions(sourceId, { limit: 1 });
+    assert.deepEqual(first, second);
+    assert.deepEqual(await store.listActions(sourceId, { cursor: first }), [row, earlier]);
+    assert.deepEqual(await store.listRecentActionsForOwnership(sourceId), [row, earlier]);
+    assert.deepEqual(await store.listPendingActions(sourceId), [row, earlier]);
+    const result = { status: "confirmed", items: [{ ...row.items[0], state: "confirmed" }], updatedAtMs: row.updatedAtMs + 1 };
+    await store.updateAction(row.id, result);
+    assert.deepEqual(await store.getAction(sourceId, row.id), { ...row, ...result });
+    assert.deepEqual(await store.listPendingActions(sourceId), [earlier]);
+    assert.deepEqual(await store.listPendingActions(nextSource), [next]);
+    await store.deleteActionsByStation(stationId);
+    assert.deepEqual(await store.listActions(sourceId), []);
+    assert.deepEqual(await store.listActions(nextSource), []);
+    assert.deepEqual(await store.listPendingActions(sourceId), []);
+    assert.deepEqual(await store.listActions(unrelated), [other]);
+  });
+
   test(`${name} 渠道健康 Store 合同：配置、原子尝试、去重、查询分页与来源隔离`, async (t) => {
     const store = await create();
     const station = randomUUID();

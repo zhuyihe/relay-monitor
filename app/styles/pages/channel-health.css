@@ -42,6 +42,7 @@
 }
 .jy-ch-pill:hover { border-color: var(--jy-cobalt); color: var(--jy-cobalt); }
 .jy-ch-pill.is-active { background: var(--jy-cobalt-tint); border-color: var(--jy-cobalt); color: var(--jy-cobalt); font-weight: 600; }
+.jy-ch-incident-group { display: inline-flex; align-items: center; gap: 4px; }
 .jy-ch-incident-chip {
   display: inline-flex; align-items: center; gap: 5px;
   border: 1px solid transparent; background: var(--jy-crit-tint); color: var(--jy-crit-ink);
@@ -50,6 +51,12 @@
 }
 .jy-ch-incident-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--jy-crit); flex: none; }
 .jy-ch-incident-chip:hover, .jy-ch-incident-chip.is-active { border-color: var(--jy-crit); }
+.jy-ch-incident-drain {
+  border: 1px solid var(--jy-crit); background: transparent; color: var(--jy-crit);
+  padding: 2px 8px; border-radius: 99px; font-size: 11px; line-height: 18px; font-weight: 600;
+  cursor: pointer; font-family: inherit; transition: background .15s, color .15s;
+}
+.jy-ch-incident-drain:hover { background: var(--jy-crit); color: #fff; }
 .jy-ch-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .jy-ch-controls .ant-select { width: 156px; }
 .jy-ch-controls .ant-input-affix-wrapper { width: 204px; }
@@ -126,6 +133,7 @@
 .jy-ch-m-item { padding: 12px 14px; border-bottom: 1px solid var(--jy-rule-soft); cursor: pointer; }
 .jy-ch-m-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .jy-ch-m-bot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+.jy-ch-m-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 
 /* 详情抽屉 */
 .jy-ch-drawer-sec { margin-top: 18px; }
@@ -182,6 +190,34 @@
 .jy-ch-manage-item.is-selected { background: color-mix(in srgb, var(--jy-cobalt-tint) 45%, var(--jy-sheet)); }
 .jy-ch-manage-info { flex: 1 1 0; min-width: 0; }
 .jy-ch-manage-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+/* 故障摘流与恢复弹窗 + 处置记录抽屉 */
+.jy-ch-act-body { display: flex; flex-direction: column; gap: 14px; }
+.jy-ch-act-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.jy-ch-act-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13px; font-weight: 600; color: var(--jy-ink); margin-bottom: 8px; }
+.jy-ch-act-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.jy-ch-act-res-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 600; color: var(--jy-ink); }
+.jy-ch-act-notice { padding: 8px 12px; border-radius: var(--jy-r2); font-size: 12px; line-height: 18px; }
+.jy-ch-act-notice--warn { background: var(--jy-warn-tint); color: var(--jy-warn-ink); }
+.jy-ch-act-notice--crit { background: var(--jy-crit-tint); color: var(--jy-crit-ink); }
+.jy-ch-act-list { border: 1px solid var(--jy-rule); border-radius: var(--jy-r2); overflow: hidden; background: var(--jy-sheet); }
+.jy-ch-act-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--jy-rule-soft); }
+.jy-ch-act-item:last-child { border-bottom: 0; }
+.jy-ch-act-item-main { flex: 1 1 0; min-width: 0; }
+.jy-ch-act-item-err { font-size: 12px; line-height: 17px; color: var(--jy-crit); margin-top: 2px; }
+.jy-ch-act-cov-wrap { border: 1px solid var(--jy-rule); border-radius: var(--jy-r2); max-height: 240px; overflow: auto; background: var(--jy-sheet); }
+.jy-ch-act-cov-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.jy-ch-act-cov-table th { position: sticky; top: 0; z-index: 1; text-align: left; padding: 7px 10px; font-weight: 500; color: var(--jy-ink-3); background: var(--jy-sunken); border-bottom: 1px solid var(--jy-rule); white-space: nowrap; }
+.jy-ch-act-cov-table td { padding: 6px 10px; border-bottom: 1px solid var(--jy-rule-soft); vertical-align: middle; }
+.jy-ch-act-cov-table tr:last-child td { border-bottom: 0; }
+.jy-ch-act-backups { color: var(--jy-ink-2); max-width: 200px; word-break: break-word; }
+.jy-ch-act-confirm { padding: 10px 12px; border-radius: var(--jy-r2); background: var(--jy-sunken); border: 1px solid var(--jy-rule-soft); }
+.jy-ch-act-history { display: flex; flex-direction: column; gap: 10px; }
+.jy-ch-act-card { border: 1px solid var(--jy-rule); border-radius: var(--jy-r2); background: var(--jy-sheet); overflow: hidden; }
+.jy-ch-act-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: var(--jy-sunken); border-bottom: 1px solid var(--jy-rule-soft); }
+.jy-ch-act-card-items { display: flex; flex-direction: column; }
+.jy-ch-act-card-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--jy-rule-soft); }
+.jy-ch-act-card-row:last-child { border-bottom: 0; }
 
 @media (max-width: 767px) {
   .jy-ch-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }

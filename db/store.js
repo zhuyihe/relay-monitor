@@ -859,14 +859,16 @@ export class Store {
     });
   }
 
-  async remove(id) {
+  async remove(id, { within } = {}) {
     return this.withStationLocks([id], () => this._saveChange(() => {
       const n = this.data.stations.length;
       const stations = this.data.stations.filter((s) => s.id !== id);
+      if (stations.length === n) return { value: false };
       return {
         data: { ...this.data, stations },
+        within,
         publish: () => { this.data.stations = stations; },
-        value: stations.length < n,
+        value: true,
       };
     }));
   }

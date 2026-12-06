@@ -50,6 +50,8 @@ export type ChannelHealthItem = {
   upstream: ChannelUpstream | null;
   runway: ChannelRunway;
   attribution: { upstreamAccountId: string; sharedKeyId: string | null } | null;
+  consoleDrained?: boolean;
+  restoreActionId?: string | null;
 };
 
 export type ChannelHealthIncident = {
@@ -69,6 +71,7 @@ export type ChannelHealthListResponse = {
   monitoredCount?: number;
   totalCandidateCount?: number;
   upstreams?: ChannelUpstream[];
+  actionsSummary?: { drainableCount: number; restorableCount: number };
   summary: Record<string, number>;
   incidents: ChannelHealthIncident[];
   items: ChannelHealthItem[];
@@ -144,6 +147,88 @@ export type ChannelHealthSettings = {
   channelHealthTimeoutMs: number;
   channelHealthSlowMs: number;
   channelHealthProbeUserId: string | null;
+};
+
+export type ChannelActionKind = "drain" | "restore";
+export type ChannelCoverageLevel = "covered_verified" | "covered_unprobed" | "uncovered";
+
+export type ChannelActionPreviewItem = {
+  channelId: number;
+  name: string;
+  channelStatus: number | null;
+  eligible: boolean;
+  code: string | null;
+  sourceActionId: string | null;
+  requiredModels: string[];
+  passedModels: string[];
+};
+
+export type ChannelActionCoverageRow = {
+  group: string;
+  model: string;
+  level: ChannelCoverageLevel;
+  affectedChannelIds: number[];
+  backupChannelIds: number[];
+};
+
+export type ChannelActionPreviewResponse = {
+  action: ChannelActionKind;
+  previewHash: string | null;
+  expiresAtMs: number | null;
+  selectedChannelIds: number[];
+  candidateCount: number;
+  blockedCode: string | null;
+  items: ChannelActionPreviewItem[];
+  coverage: ChannelActionCoverageRow[];
+};
+
+export type ChannelActionProbeReceipt = {
+  model: string;
+  observedAtMs: number;
+  outcome: number;
+};
+
+export type ChannelActionCoverageCounts = {
+  covered_verified: number;
+  covered_unprobed: number;
+  uncovered: number;
+};
+
+export type ChannelActionItemRecord = {
+  channelId: number;
+  name: string;
+  fromStatus: number;
+  toStatus: number;
+  observedStatus: number | null;
+  state: "not_sent" | "sending" | "confirmed" | "failed" | "unconfirmed";
+  ack: "changed" | "unchanged" | "rejected" | "unknown" | null;
+  code: string | null;
+  scope?: string | null;
+  requiredModels: string[];
+  probes: ChannelActionProbeReceipt[];
+  coverageCounts: ChannelActionCoverageCounts | null;
+};
+
+export type ChannelActionRecord = {
+  id: string;
+  ownStationId: string;
+  action: ChannelActionKind;
+  actor: string;
+  sourceActionId: string | null;
+  status: "pending" | "confirmed" | "partial" | "unconfirmed" | "failed";
+  createdAtMs: number;
+  updatedAtMs: number;
+  items: ChannelActionItemRecord[];
+};
+
+export type ChannelActionExecuteResponse = {
+  action: ChannelActionRecord;
+  catalogueRefreshed: boolean;
+};
+
+export type ChannelActionListResponse = {
+  items: ChannelActionRecord[];
+  nextCursor: string | null;
 };
 
 export function levelOfHealthState(state: string): Level {

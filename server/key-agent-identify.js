@@ -237,6 +237,15 @@ export const UNRESOLVED_RECHECK_MS = 15 * 60 * 1000;
 const hasUnresolved = (result) => (result?.revealIssues?.length ?? 0) > 0
   || (result?.channels || []).some((channel) => !channel.keyless && (channel.slots || []).some((slot) => slot.state !== "identified"));
 const unresolvedCount = (result) => (result?.channels || []).reduce((total, channel) => total + (channel.slots || []).filter((slot) => slot.state === "unresolved").length, 0);
+
+// 保留快照新旧状态供调用方判断。slot 上的指纹保持不可枚举，不能随渠道信息返回给界面。
+export async function identifiedKeysByChannel(rt, station) {
+  if (!station) return new Map();
+  const identified = await identifyChannelsCached(rt, station);
+  return new Map((identified.ok ? identified.channels ?? [] : []).map((entry) =>
+    [entry.channelId, { ...entry, stale: identified.stale === true || entry.stale === true, staleReason: identified.staleReason ?? entry.staleReason ?? null }]));
+}
+
 // 缓存分两份：result 是最近一次问的结果（失败了也记，4 分钟内不重复问）；lastGood 是最近一次读成功的结果、etag、原始渠道列表，
 // 失败结果不会覆盖它——一次 503 之后恢复回 304 时，沿用的还是失败之前认出的 channels，不是 null
 export async function identifyChannelsCached(rt, ownStation, options = {}) {

@@ -31,9 +31,65 @@ const attemptOf = (row) => ({
   reasonDetail: row.reason_detail ?? null,
 });
 
+const actionOf = (row) => ({
+  id: row.id, sourceId: row.source_id, stationId: row.station_id, ownNamespaceKey: row.own_namespace_key,
+  action: row.action, actor: row.actor, sourceActionId: row.source_action_id, status: row.status,
+  items: asJson(row.items_json), createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
+});
+
 export class ChannelHealthStore {
   constructor(pool) {
     this.pool = pool;
+  }
+
+  async createAction(row) {
+    await this.pool.query(
+      `INSERT INTO channel_health_actions
+       (id, source_id, station_id, own_namespace_key, action, actor, source_action_id, status, items_json, created_at_ms, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [row.id, row.sourceId, row.stationId, row.ownNamespaceKey, row.action, row.actor, row.sourceActionId,
+        row.status, JSON.stringify(row.items), row.createdAtMs, row.updatedAtMs],
+    );
+  }
+
+  async updateAction(id, { status, items, updatedAtMs }) {
+    await this.pool.query("UPDATE channel_health_actions SET status = ?, items_json = ?, updated_at_ms = ? WHERE id = ?",
+      [status, JSON.stringify(items), updatedAtMs, id]);
+  }
+
+  async getAction(sourceId, id) {
+    const [[row]] = await this.pool.query("SELECT * FROM channel_health_actions WHERE source_id = ? AND id = ?", [sourceId, id]);
+    return row ? actionOf(row) : null;
+  }
+
+  async listActions(sourceId, { limit = CHANNEL_HEALTH_RECORD_LIMIT, cursor = null } = {}) {
+    const [rows] = await this.pool.query(
+      `SELECT * FROM channel_health_actions WHERE source_id = ?
+       ${cursor ? "AND (created_at_ms, id) < (?, ?)" : ""} ORDER BY created_at_ms DESC, id DESC LIMIT ?`,
+      [sourceId, ...(cursor ? [cursor.createdAtMs, cursor.id] : []), limit],
+    );
+    return rows.map(actionOf);
+  }
+
+  async listPendingActions(sourceId) {
+    const [rows] = await this.pool.query(
+      `SELECT * FROM channel_health_actions WHERE source_id = ? AND status = 'pending'
+       ORDER BY created_at_ms DESC, id DESC`, [sourceId],
+    );
+    return rows.map(actionOf);
+  }
+
+  // shortcut: 按单实例中低频处置量全量读取非失败动作以保老摘流归属不丢，积累到数千条且查询变慢时再拆渠道最新状态表
+  async listRecentActionsForOwnership(sourceId) {
+    const [rows] = await this.pool.query(
+      `SELECT * FROM channel_health_actions WHERE source_id = ? AND status <> 'failed'
+       ORDER BY created_at_ms DESC, id DESC`, [sourceId],
+    );
+    return rows.map(actionOf);
+  }
+
+  async deleteActionsByStation(stationId, conn = this.pool) {
+    await conn.query("DELETE FROM channel_health_actions WHERE station_id = ?", [stationId]);
   }
 
   async states(sourceId, channelId) {

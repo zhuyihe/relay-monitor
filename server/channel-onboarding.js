@@ -16,21 +16,10 @@ import { reconciliationKeyName } from "../lib/reconciliation-view.js";
 import { businessTimeZone, canonicalTimeZone } from "../lib/business-time.js";
 import { refreshStation } from "./refresh.js";
 import { normalizeReconciliationScopeIntent, ruleTimezoneFor } from "./reconciliation.js";
-import { identifyChannelsCached } from "./key-agent-identify.js";
+import { identifiedKeysByChannel } from "./key-agent-identify.js";
 
 export const CATALOGUE_SYNC_INTERVAL_MS = 5 * 60000;
 export const CATALOGUE_STALE_MS = 10 * 60000;
-
-// 渠道 Key 读取服务认出的「现在用的 Key」（K2a，只认只显示，这里只带出来，页面暂不画）：按渠道编号查。
-// 没有自营站点、没装读取服务时 identifyChannelsCached 很快回 KEY_AGENT_NOT_CONFIGURED，不会每次查询都去问候选上游。
-// stale/staleReason（读取服务自己读库失败、给的是上一份旧结果，K1b 定的协议）带到每个渠道的条目上：
-// 审核 #131 M2——这一版页面还没画这两个字段，但接的人（K2b/K2d）不该因为这里丢了而忘记带
-async function identifiedKeysByChannel(rt, station) {
-  if (!station) return new Map();
-  const identified = await identifyChannelsCached(rt, station);
-  return new Map((identified.ok && identified.channels ? identified.channels : [])
-    .map((entry) => [entry.channelId, { ...entry, stale: identified.stale ?? false, staleReason: identified.staleReason ?? null }]));
-}
 
 // 验证后才保存。重试和同进程并发接入按上游地址 + 账号身份复用，避免重复监控同一余额。
 export async function connectNewApiUpstream(rt, input, queryMetadata = queryNewApiReconciliationMetadata, queryIdentity = queryAccountIdentity) {
@@ -93,7 +82,7 @@ const hash = (value) => createHash("sha256").update(JSON.stringify(value)).diges
 const authFields = ["type", "baseUrl", "accessToken", "userId", "apiKey", "email", "password"];
 const authVersion = (station) => hash([station?.authVersion || 1, ...authFields.map((field) => station?.[field] || "")]);
 const ownVersion = (station, source) => station ? hash([stationBusinessVersion(station), source?.namespaceKey || null]) : null;
-const revisionOf = (namespaceKey, channel) => hash([namespaceKey, Number(channel.id), channel.type, onboardingBaseUrl(channel.baseUrl) || channel.baseUrl]);
+export const channelRevisionOf = (namespaceKey, channel) => hash([namespaceKey, Number(channel.id), channel.type, onboardingBaseUrl(channel.baseUrl) || channel.baseUrl]);
 
 function frozen(value) {
   if (value && typeof value === "object") {
@@ -779,7 +768,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
     if (!value) return null;
     const { syncedAt, channels, ...content } = value;
     // 测活配置和结果时间不影响对账的来源判断。
-    return JSON.stringify([content, channels.map(({ models, testModel, autoBan, statusTime, ...channel }) => channel)]);
+    return JSON.stringify([content, channels.map(({ models, testModel, autoBan, statusTime, statusReason, configHash, ...channel }) => channel)]);
   }
 
   async function sync() {
@@ -795,8 +784,9 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
         const nextChannels = channels.map((channel) => ({
           id: Number(channel.id), name: String(channel.name || ""), type: channel.type, status: channel.status,
           models: channel.models || [], testModel: channel.testModel ?? null, autoBan: channel.autoBan ?? null,
-          statusTime: channel.statusTime ?? null,
-          baseUrl: channel.baseUrl, groups: channel.groups || [], revision: revisionOf(ownSource.namespaceKey, channel), missing: false,
+          statusTime: channel.statusTime ?? null, statusReason: channel.status === 2 ? channel.statusReason ?? null : null,
+          configHash: channel.configHash ?? null,
+          baseUrl: channel.baseUrl, groups: channel.groups || [], revision: channelRevisionOf(ownSource.namespaceKey, channel), missing: false,
         }));
         await withSourceLock(null, () => stationLock([station.id], async () => {
           if (stationBusinessVersion(own()) !== resourceVersion) throw previewFailure("OWN_STATION_CHANGED", "刷新渠道列表期间自营站点改过，请再刷新一次");

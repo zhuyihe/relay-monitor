@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { purgeStation } from "./purge.js";
 import { registerHooks } from "node:module";
 import { Store, stationBusinessVersion } from "../../../../db/store.js";
@@ -12,6 +13,9 @@ import { ERROR_SPEC } from "../../../../server/own-log-store.js";
 import { MemoryUserOpsStore } from "../../../../server/test-support/user-ops-memory-store.js";
 import { MemoryOwnLogStore } from "../../../../server/test-support/own-log-memory-store.js";
 import { MemoryGroupPricingStore } from "../../../../server/group-pricing-store.js";
+import { channelHealthSourceId } from "../../../../server/channel-health-store.js";
+import { memoryChannelHealthStore } from "../../../../server/test-support/channel-health-fixture.js";
+import { withChannelHealthActionLock } from "../../../../server/channel-health-actions.js";
 
 async function stationRoute() {
   // Replace only the Next/runtime authentication adapter; execute the actual PUT handler and Store.
@@ -526,6 +530,96 @@ test("彻底删除清完采集表到移除站点之间，用户运营和整站�
   assert.deepEqual(await users.listUsageHours(stationId, 0), []);
   assert.equal(await logs.getCursor(stationId), null);
   assert.equal(await errors.getCursor(stationId), null);
+});
+
+test("清站等待在途渠道操作，并物理删除该站所有命名空间的操作记录", async () => {
+  const store = await new Store(fakePool()).load();
+  const station = await store.add({ type: "newapi", name: "自营", isOwn: true, baseUrl: "https://purge-own.test", accessToken: "test", userId: "1" });
+  const healthStore = memoryChannelHealthStore();
+  const rt = { store, history: { purge: async () => {} }, channelHealth: { store: healthStore } };
+  const seed = async (stationId, ownNamespaceKey) => {
+    const sourceId = channelHealthSourceId(stationId, ownNamespaceKey);
+    await healthStore.createAction({ id: randomUUID(), stationId, sourceId, ownNamespaceKey, action: "drain", actor: "管理员",
+      sourceActionId: null, status: "confirmed", items: [], createdAtMs: 100, updatedAtMs: 101 });
+    return sourceId;
+  };
+  const first = await seed(station.id, "1".repeat(64));
+  const untouched = await seed("other-station", "1".repeat(64));
+  const writing = Promise.withResolvers(), release = Promise.withResolvers();
+  const active = withChannelHealthActionLock(rt, station.id, async () => {
+    writing.resolve();
+    await release.promise;
+    return seed(station.id, "2".repeat(64));
+  });
+  await writing.promise;
+  const purge = purgeStation(rt, station.id);
+  try {
+    assert.ok(store.get(station.id));
+    assert.equal((await healthStore.listActions(first)).length, 1);
+  } finally {
+    release.resolve();
+  }
+  const late = await active;
+  assert.deepEqual(await purge, { ok: true, alreadyPurged: false });
+  assert.deepEqual(await healthStore.listActions(first), []);
+  assert.deepEqual(await healthStore.listActions(late), []);
+  assert.equal((await healthStore.listActions(untouched)).length, 1);
+});
+
+test("内存清站在移除站点失败后保留操作历史", async () => {
+  const stationId = "own", ownNamespaceKey = "1".repeat(64);
+  const sourceId = channelHealthSourceId(stationId, ownNamespaceKey);
+  const healthStore = memoryChannelHealthStore();
+  const id = randomUUID();
+  await healthStore.createAction({ id, stationId, sourceId, ownNamespaceKey, action: "drain", actor: "管理员",
+    sourceActionId: null, status: "confirmed", items: [], createdAtMs: 100, updatedAtMs: 101 });
+  const rt = { store: { get: () => ({ id: stationId, isOwn: true }), async remove() {
+    throw Object.assign(new Error("save failed"), { code: "SAVE_FAILED" });
+  } }, history: { purge: async () => {} }, channelHealth: { store: healthStore } };
+  await assert.rejects(purgeStation(rt, stationId), { code: "SAVE_FAILED" });
+  assert.equal((await healthStore.getAction(sourceId, id)).status, "confirmed");
+});
+
+test("删站和渠道操作历史共用 SQL 连接，提交失败一起回滚", async (t) => {
+  const pool = fakePool();
+  const store = await new Store(pool).load();
+  const { id } = await store.add({ type: "newapi", isOwn: true, baseUrl: "https://purge-own.test", accessToken: "test", userId: "1" });
+  const conn = await pool.getConnection(), events = [];
+  let hasActions = true, deleteActions = false, rejectCommit = true;
+  t.mock.method(conn, "query", async (sql, params) => {
+    if (sql.startsWith("DELETE FROM stations")) events.push("station");
+    if (sql.startsWith("DELETE FROM channel_health_actions")) {
+      assert.deepEqual(params, [id]);
+      events.push("actions");
+      deleteActions = true;
+    }
+    return [[]];
+  });
+  t.mock.method(conn, "commit", async () => {
+    if (!deleteActions) return;
+    events.push("commit");
+    if (rejectCommit) throw new Error("commit failed");
+    hasActions = false;
+  });
+  t.mock.method(conn, "rollback", async () => {
+    events.push("rollback");
+    deleteActions = false;
+  });
+  const poolQuery = pool.query;
+  t.mock.method(pool, "query", async (sql, params) => {
+    assert.ok(!sql.startsWith("DELETE FROM channel_health_actions"), "动作记录必须通过事务连接删除");
+    return poolQuery(sql, params);
+  });
+  const rt = { store, pool, history: { purge: async () => {}, setDailySpend() {} } };
+  await assert.rejects(purgeStation(rt, id), { code: "SAVE_FAILED" });
+  assert.ok(store.get(id));
+  assert.equal(hasActions, true);
+  assert.deepEqual(events.splice(0), ["station", "actions", "commit", "rollback"]);
+  rejectCommit = false;
+  assert.deepEqual(await purgeStation(rt, id), { ok: true, alreadyPurged: false });
+  assert.equal(store.get(id), undefined);
+  assert.equal(hasActions, false);
+  assert.deepEqual(events, ["station", "actions", "commit"]);
 });
 
 test("PUT 渠道 Key 读取服务配置（K2a）：令牌太弱报 400，响应里不回传令牌、只回 hasKeyAgentSecret 和地址", async () => {

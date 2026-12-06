@@ -13,6 +13,9 @@ import { Panel } from "../../components/panel";
 import { useShellPage } from "../../components/shell-context";
 import { StatusTag } from "../../components/status";
 import { COPY } from "./copy";
+import { ChannelHealthActionModal } from "./action-modal";
+import type { ActionModalRequest } from "./action-modal";
+import { ChannelHealthActionsDrawer } from "./actions-drawer";
 import { ChannelHealthDetailDrawer } from "./detail-drawer";
 import { ChannelHealthManageDrawer } from "./manage-drawer";
 import { ChannelHealthSettingsDrawer } from "./settings-drawer";
@@ -27,6 +30,7 @@ import type {
 const POLL_MS = 60_000;
 const JOB_POLL_MS = 1200;
 const JOB_POLL_MAX_MS = 5 * 60_000;
+const DRAIN_BATCH_MAX = 8;
 
 type OwnStation = { id: string; name?: string; baseUrl?: string; isOwn?: boolean; type?: string; archivedAt?: number | null; monitorEnabled?: boolean };
 
@@ -90,8 +94,12 @@ export default function ChannelHealthPage() {
   // 默认全部折叠，一屏可扫读更多渠道；按需点箭头单独展开或工具栏一键展开
   const [expandedMap, setExpandedMap] = useState<Record<number, boolean>>({});
   const [detailTarget, setDetailTarget] = useState<{ channelId: number; model?: string | null } | null>(null);
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
   const [manageOpen, setManageOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [actionModalReq, setActionModalReq] = useState<ActionModalRequest | null>(null);
+  const [actionsHistoryOpen, setActionsHistoryOpen] = useState(false);
+  const [loadingDrainTargets, setLoadingDrainTargets] = useState(false);
   const aliveRef = useRef(true);
   const requestSeqRef = useRef(0);
   const loadedPagesRef = useRef(1);
@@ -319,9 +327,47 @@ export default function ChannelHealthPage() {
     [ownStationId, loadList, message],
   );
 
+  const drainableCount = data?.actionsSummary?.drainableCount ?? 0;
+  const restorableCount = data?.actionsSummary?.restorableCount ?? 0;
+
+  const channelNameById = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const item of items) map.set(item.channelId, item.name);
+    return map;
+  }, [items]);
+
+  const handleOpenDrainFromToolbar = useCallback(async () => {
+    if (!ownStationId || loadingDrainTargets) return;
+    setLoadingDrainTargets(true);
+    try {
+      const qs = new URLSearchParams({ ownStationId, state: "failing" });
+      const fetchedIds = new Set<number>();
+      let cursor: string | null = null;
+      do {
+        if (cursor) qs.set("cursor", cursor);
+        const res = (await api(`/api/channel-health?${qs}`)) as ChannelHealthListResponse;
+        if (!aliveRef.current) return;
+        for (const item of res.items) {
+          if (item.channelStatus === 1 && item.healthState === "failing") fetchedIds.add(item.channelId);
+          if (fetchedIds.size === DRAIN_BATCH_MAX) break;
+        }
+        cursor = res.nextCursor;
+      } while (cursor && fetchedIds.size < DRAIN_BATCH_MAX);
+      if (!fetchedIds.size) {
+        message.info(COPY.reasonText.CHANNEL_NOT_FAILING);
+        return;
+      }
+      setActionModalReq({ action: "drain", channelIds: [...fetchedIds] });
+    } catch {
+      if (aliveRef.current) message.error(COPY.actions.previewFailed);
+    } finally {
+      if (aliveRef.current) setLoadingDrainTargets(false);
+    }
+  }, [ownStationId, loadingDrainTargets, message]);
+
   const headingExtra = useMemo(
     () => (
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         {ownStations.length > 1 && (
           <Select
             size="small"
@@ -334,6 +380,14 @@ export default function ChannelHealthPage() {
             }}
           />
         )}
+        {drainableCount > 0 && (
+          <Button size="small" danger loading={loadingDrainTargets} onClick={() => void handleOpenDrainFromToolbar()}>
+            {COPY.actions.drainToolbarBtn(drainableCount)}
+          </Button>
+        )}
+        <Button size="small" onClick={() => setActionsHistoryOpen(true)}>
+          {restorableCount > 0 ? COPY.actions.historyBtnWithCount(restorableCount) : COPY.actions.historyBtn}
+        </Button>
         <Button type="primary" size="small" icon={<Icon name="plus" />} onClick={() => setManageOpen(true)}>
           {COPY.manageChannels}
         </Button>
@@ -347,7 +401,16 @@ export default function ChannelHealthPage() {
         </Button>
       </div>
     ),
-    [ownStations, ownStationId, settings.channelHealthEnabled, handleEnableNow],
+    [
+      ownStations,
+      ownStationId,
+      drainableCount,
+      restorableCount,
+      loadingDrainTargets,
+      handleOpenDrainFromToolbar,
+      settings.channelHealthEnabled,
+      handleEnableNow,
+    ],
   );
 
   const handleRefresh = useCallback(async () => {
@@ -486,17 +549,34 @@ export default function ChannelHealthPage() {
                 const upName = inc.upstream?.name || COPY.unboundUpstream;
                 const active = Boolean(inc.upstream?.id && upstreamFilter === inc.upstream.id);
                 return (
-                  <Tooltip key={inc.id} title={COPY.incidentText(upName, inc.channelCount, inc.healthState)}>
-                    <button
-                      type="button"
-                      className={`jy-ch-incident-chip${active ? " is-active" : ""}`}
-                      onClick={() =>
-                        inc.upstream?.id && setUpstreamFilter((prev) => (prev === inc.upstream?.id ? "" : inc.upstream?.id || ""))
-                      }
-                    >
-                      {COPY.incidentChip(upName, inc.channelCount)}
-                    </button>
-                  </Tooltip>
+                  <span key={inc.id} className="jy-ch-incident-group">
+                    <Tooltip title={COPY.incidentText(upName, inc.channelCount, inc.healthState)}>
+                      <button
+                        type="button"
+                        className={`jy-ch-incident-chip${active ? " is-active" : ""}`}
+                        onClick={() =>
+                          inc.upstream?.id && setUpstreamFilter((prev) => (prev === inc.upstream?.id ? "" : inc.upstream?.id || ""))
+                        }
+                      >
+                        {COPY.incidentChip(upName, inc.channelCount)}
+                      </button>
+                    </Tooltip>
+                    {inc.healthState === "failing" && (
+                      <button
+                        type="button"
+                        className="jy-ch-incident-drain"
+                        onClick={() =>
+                          setActionModalReq({
+                            action: "drain",
+                            incidentId: inc.id,
+                            titleHint: COPY.incidentText(upName, inc.channelCount, inc.healthState),
+                          })
+                        }
+                      >
+                        {COPY.actions.drainBtn}
+                      </button>
+                    )}
+                  </span>
                 );
               })}
             </div>
@@ -643,6 +723,37 @@ export default function ChannelHealthPage() {
                             </td>
                             <td className="jy-ch-num" onClick={(e) => e.stopPropagation()}>
                               <div className="jy-ch-row-actions">
+                                {item.channelStatus === 1 && item.healthState === "failing" && (
+                                  <Button
+                                    size="small"
+                                    danger
+                                    onClick={() =>
+                                      setActionModalReq({
+                                        action: "drain",
+                                        channelIds: [item.channelId],
+                                        titleHint: `${item.name}（#${item.channelId}）`,
+                                      })
+                                    }
+                                  >
+                                    {COPY.actions.drainBtn}
+                                  </Button>
+                                )}
+                                {item.consoleDrained && (
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    ghost
+                                    onClick={() =>
+                                      setActionModalReq({
+                                        action: "restore",
+                                        channelId: item.channelId,
+                                        titleHint: `${item.name}（#${item.channelId}）`,
+                                      })
+                                    }
+                                  >
+                                    {COPY.actions.restoreBtn}
+                                  </Button>
+                                )}
                                 <Button
                                   size="small"
                                   loading={isProbing && !probingModel}
@@ -741,6 +852,7 @@ export default function ChannelHealthPage() {
                   const isProbing = item.channelId in probingMap;
                   const modelRows = item.models && item.models.length ? item.models : [];
                   const isMulti = modelRows.length > 1;
+                  const canDrain = item.channelStatus === 1 && item.healthState === "failing";
                   return (
                     <div key={item.channelId} className="jy-ch-m-item" onClick={() => setDetailTarget({ channelId: item.channelId })}>
                       <div className="jy-ch-m-top">
@@ -816,6 +928,43 @@ export default function ChannelHealthPage() {
                           </Button>
                         </div>
                       )}
+                      {(canDrain || item.consoleDrained) && (
+                        <div className="jy-ch-m-actions">
+                          {canDrain && (
+                            <Button
+                              size="small"
+                              danger
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActionModalReq({
+                                  action: "drain",
+                                  channelIds: [item.channelId],
+                                  titleHint: `${item.name}（#${item.channelId}）`,
+                                });
+                              }}
+                            >
+                              {COPY.actions.drainBtn}
+                            </Button>
+                          )}
+                          {item.consoleDrained && (
+                            <Button
+                              size="small"
+                              type="primary"
+                              ghost
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActionModalReq({
+                                  action: "restore",
+                                  channelId: item.channelId,
+                                  titleHint: `${item.name}（#${item.channelId}）`,
+                                });
+                              }}
+                            >
+                              {COPY.actions.restoreBtn}
+                            </Button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -837,6 +986,7 @@ export default function ChannelHealthPage() {
         ownStationId={ownStationId}
         channelId={detailTarget?.channelId ?? null}
         initialModel={detailTarget?.model ?? null}
+        refreshTick={detailRefreshTick}
         tz={tz}
         incident={detailTarget != null ? incidentForChannel(detailTarget.channelId) : null}
         probing={detailTarget != null && detailTarget.channelId in probingMap}
@@ -844,6 +994,31 @@ export default function ChannelHealthPage() {
         onClose={() => setDetailTarget(null)}
         onProbe={handleProbe}
         onConfigSaved={() => loadList(null, true, true)}
+        onRequestAction={(req) => setActionModalReq(req)}
+      />
+
+      <ChannelHealthActionModal
+        open={actionModalReq != null}
+        ownStationId={ownStationId}
+        request={actionModalReq}
+        channelNameById={channelNameById}
+        tz={tz}
+        onClose={() => setActionModalReq(null)}
+        onCompleted={() => {
+          setDetailRefreshTick((tick) => tick + 1);
+          void loadList(null, true, true);
+        }}
+      />
+
+      <ChannelHealthActionsDrawer
+        open={actionsHistoryOpen}
+        ownStationId={ownStationId}
+        tz={tz}
+        onClose={() => setActionsHistoryOpen(false)}
+        onRequestRestore={(channelId, channelName) => {
+          setActionsHistoryOpen(false);
+          setActionModalReq({ action: "restore", channelId, titleHint: `${channelName}（#${channelId}）` });
+        }}
       />
 
       <ChannelHealthManageDrawer

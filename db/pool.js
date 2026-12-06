@@ -300,6 +300,21 @@ export async function ensureSchema(pool) {
     KEY idx_channel_health_expiry (slot_ms)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await addColumnIfMissing(pool, "channel_health_attempts", "reason_detail", "VARCHAR(200) NULL");
+  await pool.query(`CREATE TABLE IF NOT EXISTS channel_health_actions (
+    id CHAR(36) PRIMARY KEY,
+    source_id BINARY(32) NOT NULL,
+    station_id VARCHAR(64) NOT NULL,
+    own_namespace_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    action VARCHAR(8) NOT NULL,
+    actor VARCHAR(128) NOT NULL,
+    source_action_id CHAR(36) NULL,
+    status VARCHAR(16) NOT NULL,
+    items_json JSON NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    KEY idx_cha_source (source_id, created_at_ms, id),
+    KEY idx_cha_station (station_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await pool.query(`CREATE TABLE IF NOT EXISTS group_pricing_revisions (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     station_id VARCHAR(64) NOT NULL,

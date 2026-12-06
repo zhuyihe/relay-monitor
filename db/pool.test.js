@@ -55,6 +55,21 @@ test("渠道组说明新建用 TEXT，旧 VARCHAR 只升级一次", async () => 
   }
 });
 
+test("渠道操作以独立表存意图，建表可重跑并索引来源历史和清站", async () => {
+  const pool = schemaPool();
+  await ensureSchema(pool);
+  await ensureSchema(pool);
+  const statements = pool.calls.filter(({ sql }) => sql.includes("channel_health_actions")).map(({ sql }) => sql);
+  assert.equal(statements.length, 2);
+  assert.equal(statements[0], statements[1]);
+  assert.match(statements[0], /^CREATE TABLE IF NOT EXISTS channel_health_actions/);
+  assert.match(statements[0], /id CHAR\(36\) PRIMARY KEY/);
+  assert.match(statements[0], /source_id BINARY\(32\) NOT NULL/);
+  assert.match(statements[0], /items_json JSON NOT NULL/);
+  assert.match(statements[0], /KEY idx_cha_source \(source_id, created_at_ms, id\)/);
+  assert.match(statements[0], /KEY idx_cha_station \(station_id\)/);
+});
+
 test("重点用户只建独立配置表，空库启动不写新的 meta 标记或名单", async () => {
   const meta = [];
   const pool = schemaPool({ meta });

@@ -58,6 +58,7 @@ const FILES = [
   ...["", "/test", "/[id]", "/[id]/history", "/[id]/refresh"].map((dir) => `app/api/stations${dir}/route.js`),
   "app/api/stations/[id]/purge.js",
   ...walk("app/api/auth"),
+  ...walk("app/api/channel-health"),
   ...walk("app/api/notifications"),
   ...walk("app/api/report"),
 ];
