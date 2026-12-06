@@ -19,7 +19,7 @@ async function updateStation(request, rt, params) {
     return json({ error: "请选上游类型", code: "UNSUPPORTED_UPSTREAM_TYPE" }, 400);
   // 保存时原地改的是同一个对象，比较地址要先把旧地址记下来（审核 #123 第二轮中-2）
   const previous = rt.store.get(params.id);
-  const before = previous ? { isOwn: !!previous.isOwn, baseUrl: previous.baseUrl } : null;
+  const before = previous ? { isOwn: !!previous.isOwn, baseUrl: previous.baseUrl, type: previous.type, authVersion: previous.authVersion } : null;
   let s;
   try {
     consumeTestedSub2Session(rt, b, { type: b.type ?? previous?.type, baseUrl: b.baseUrl ?? previous?.baseUrl, stationId: params.id });
@@ -31,6 +31,9 @@ async function updateStation(request, rt, params) {
     throw error;
   }
   if (!s) return json({ error: "找不到这个上游", code: "UPSTREAM_NOT_FOUND" }, 404);
+  if (before && (before.baseUrl !== s.baseUrl || before.type !== s.type || before.authVersion !== s.authVersion)) {
+    rt._upstreamPricing?.invalidate?.(params.id);
+  }
   rt._ownAuditCache?.clear();
   // 自营站点换了地址：整站日志的进度和桶是旧站的，清掉从头读（应付成本 V1）
   if (before?.isOwn && s.isOwn && !sameEndpoint(before.baseUrl, s.baseUrl)) { await forgetOwnLog(rt, s.id); await forgetUserOps(rt, s.id); }
@@ -57,6 +60,7 @@ export const DELETE = withAuth(async (request, rt, params) => {
   if (purge) {
     const result = await purgeStation(rt, params.id);
     if (result.ok) {
+      rt._upstreamPricing?.invalidate?.(params.id);
       rt._ownCache?.clear();
       rt._ownAuditCache?.clear();
       delete rt._ownChannelsCache;

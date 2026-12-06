@@ -5,6 +5,41 @@ import { PRICING_RETRY_MS, PRICING_TTL_MS, createUpstreamPricing } from "./upstr
 const upstream = { id: "up", type: "newapi", baseUrl: "https://up.test", accessToken: "pat" };
 const body = { success: true, data: [{ model_name: "gpt", quota_type: 0, model_ratio: 2, completion_ratio: 4 }], group_ratio: { default: 1 } };
 
+test("换地址后绕过缓存，旧地址的在途结果不能覆盖新价目", async () => {
+  const oldResponse = Promise.withResolvers(), reads = [];
+  let now = 0;
+  const pricing = createUpstreamPricing({}, { now: () => now, read: async ({ baseUrl }) => {
+    reads.push(baseUrl);
+    return baseUrl === upstream.baseUrl && reads.length > 1 ? oldResponse.promise : body;
+  } });
+  await pricing.pricingFor(upstream);
+  const moved = { ...upstream, baseUrl: "https://new-up.test" };
+  await pricing.pricingFor(moved);
+  assert.deepEqual(reads, [upstream.baseUrl, moved.baseUrl], "旧价未过期时也读取新地址");
+
+  const delayed = pricing.pricingFor(upstream);
+  now += PRICING_TTL_MS + 1;
+  const fresh = await pricing.pricingFor(moved);
+  oldResponse.resolve({ data: [{ model_name: "gpt", quota_type: 0, model_ratio: 99 }] });
+  assert.equal((await delayed).models.get("gpt").model_ratio, 99);
+  assert.equal(await pricing.pricingFor(moved), fresh);
+  assert.equal(fresh.models.get("gpt").model_ratio, 2);
+  assert.equal(reads.length, 4);
+});
+
+test("地址不变的显式失效也能阻止旧在途读取回填", async () => {
+  const oldResponse = Promise.withResolvers();
+  let reads = 0;
+  const pricing = createUpstreamPricing({}, { read: async () => (++reads === 1 ? oldResponse.promise : body) });
+  const delayed = pricing.pricingFor(upstream);
+  pricing.invalidate(upstream.id);
+  const fresh = await pricing.pricingFor(upstream);
+  oldResponse.resolve({ data: [] });
+  await delayed;
+  assert.equal(await pricing.pricingFor(upstream), fresh);
+  assert.equal(reads, 2);
+});
+
 test("价目表每个上游每小时读一次：一小时内都用缓存，并发的合成一次；Sub2API、自营站点不读（UPSTREAM_PRICE_UNSUPPORTED）", async () => {
   let now = 0, reads = 0;
   const pricing = createUpstreamPricing({}, { now: () => now, read: async () => { reads += 1; return body; } });

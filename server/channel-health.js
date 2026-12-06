@@ -110,11 +110,23 @@ export function createChannelHealth(rt, {
       job.state = "cancelled";
       return;
     }
+    const startRevision = channel.revision;
+    job.channelRevision ??= startRevision;
+    if (job.attemptNo === 2 && job.channelRevision !== startRevision) {
+      job.state = "cancelled";
+      return;
+    }
     const result = await probe(ctx.station, job.channelId, {
       model: job.model, timeoutMs: config.channelHealthTimeoutMs,
       probeToken: rt.store.channelHealthProbeToken,
       probeUserId: config.channelHealthProbeUserId ?? (ctx.station.userId || ctx.catalogue.ownSource.accountId),
     });
+    const afterCtx = context(job.ownStationId);
+    const afterChannel = afterCtx?.channels.get(job.channelId);
+    if (!afterChannel || !afterCtx.sourceId.equals(job.sourceId) || afterChannel.revision !== startRevision) {
+      job.state = "cancelled";
+      return;
+    }
     if (result.retryAt != null) {
       Object.assign(job, { state: "restricted", retryAt: result.retryAt, reasonCode: result.reasonCode });
       return;
@@ -132,7 +144,7 @@ export function createChannelHealth(rt, {
     await store.record(job.sourceId, attempt, (prior) => ({
       ...prior,
       ...(scheduled ? { lastScheduledSlot: job.slotMs } : { lastManualSlot: job.slotMs }),
-      pending: retryAt == null ? null : { triggerKind: job.triggerKind, slotMs: job.slotMs, retryAt },
+      pending: retryAt == null ? null : { triggerKind: job.triggerKind, slotMs: job.slotMs, retryAt, channelRevision: startRevision },
       observedAtMs, latencyMs: result.success ? attempt.latencyMs : null, reasonCode: attempt.reasonCode, reasonDetail: attempt.reasonDetail,
       ...(result.success ? { fault: false, lastSuccessAt: observedAtMs, determined: outcome === OUTCOME.slow ? "slow" : "healthy" } : {}),
       ...(outcome === OUTCOME.failing ? { fault: true, faultReason: attempt.reasonCode } : {}),
@@ -158,6 +170,7 @@ export function createChannelHealth(rt, {
     const job = {
       key: `${channelKey}:${modelHash}`, channelKey, sourceId: ctx.sourceId, ownStationId: ctx.station.id, channelId,
       triggerKind: kind, slotMs, model, attemptNo: pending ? 2 : 1, priority: kind === TRIGGER.manual,
+      channelRevision: pending?.channelRevision,
       state: "queued",
     };
     job.jobId = `${ctx.sourceId.toString("hex").slice(0, 16)}-${channelId}-${selector(job)}${slotMs}-${modelHash}`;

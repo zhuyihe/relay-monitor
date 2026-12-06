@@ -9,7 +9,7 @@ import { userOpsOf } from "./user-ops.js";
 // ---------------------------------------------------------------------------
 // 余额刷新 + 历史 + 告警
 // ---------------------------------------------------------------------------
-// 同一站点同时只允许一个刷新在途：定时器、手动刷新、保存后刷新可能重叠，
+// 同一站点同一授权版本只允许一个刷新在途：定时器、手动刷新、保存后刷新可能重叠，
 // 并发会重复发告警、并让 Sub2API 轮换的 refresh_token 相互作废
 // options.background：后台定时轮询（自营站点按 OWN_LOAD.STATION_POLL_MS 才轮询一次，并和渠道目录同步、账号身份共用 /api/user/self 的读取）
 export function refreshStation(rt, station, options = {}) {
@@ -17,11 +17,14 @@ export function refreshStation(rt, station, options = {}) {
   if (!station || station.archivedAt || station.monitorEnabled === false) return Promise.resolve(null);
   if (station.type === "fixed") return Promise.resolve(null); // 固定成本渠道不访问任何接口
   const inflight = rt._inflightRefresh || (rt._inflightRefresh = new Map());
+  const authVersion = station.authVersion || 1;
   const running = inflight.get(station.id);
-  if (running) return running;
-  const p = doRefreshOne(rt, station, options).finally(() => inflight.delete(station.id));
-  inflight.set(station.id, p);
-  return p;
+  if (running?.authVersion === authVersion) return running.promise;
+  const refresh = { authVersion, promise: doRefreshOne(rt, { ...station }, authVersion, options).finally(() => {
+    if (inflight.get(station.id) === refresh) inflight.delete(station.id);
+  }) };
+  inflight.set(station.id, refresh);
+  return refresh.promise;
 }
 
 // 查询失败后的快速重试：不等下一次轮询（可能是几分钟），隔 errorRetrySec 秒再探一次，
@@ -50,31 +53,41 @@ function scheduleErrorRetry(rt, station) {
   timers.set(station.id, t);
 }
 
-async function doRefreshOne(rt, station, options = {}) {
-  const { result } = await queryStation(station, options.background && station.isOwn ? { shareOwnSelf: "write" } : undefined);
-  // 查询在途期间站点可能已被删除：丢弃结果，避免复活历史记录或发幽灵告警
-  const current = rt.store.get(station.id);
-  if (!current || current.archivedAt || current.monitorEnabled === false) return result;
-  station.balance = result;
-  if (result.ok) {
-    rt.history.append(station.id, result.remaining, result.used);
-    rt.upstreamSpend?.noteBalanceOk(station); // 新上游第一次读余额成功：尽快读过去 30 天每天的花费（server/upstream-spend.js）
-  }
+async function doRefreshOne(rt, station, authVersion, options) {
+  const currentStation = () => {
+    const current = rt.store.get(station.id);
+    return current && !current.archivedAt && current.monitorEnabled !== false && (current.authVersion || 1) === authVersion ? current : null;
+  };
+  const tokensBefore = station.s2Tokens;
+  const { result } = await queryStation(station, {
+    shareOwnSelf: options.background && station.isOwn ? "write" : undefined,
+    isCurrent: () => !!currentStation(),
+  });
+  const current = currentStation();
+  if (!current) return result;
 
   // 告警评估（异步失败不影响主流程）
+  let next;
   try {
     const prediction = rt.history.predict(station.id);
-    const next = await evaluateStation(
-      station, prediction, rt.store.rules, rt.store.channels, rt.store.settings.lowBalanceUsd
+    next = await evaluateStation(
+      { ...current, balance: result }, prediction, rt.store.rules, rt.store.channels, rt.store.settings.lowBalanceUsd
     );
-    const latest = rt.store.get(station.id);
-    if (next && latest && !latest.archivedAt && latest.monitorEnabled !== false) latest.alertState = next;
   } catch (err) {
     console.error("告警评估失败:", err?.message);
   }
 
-  await rt.store.save(station.id); // balance / s2Tokens / alertState 一并落盘
-  scheduleErrorRetry(rt, station); // 失败未达阈值则安排一次快速重试
+  const latest = currentStation();
+  if (!latest) return result;
+  latest.balance = result;
+  if (station.s2Tokens !== tokensBefore) latest.s2Tokens = station.s2Tokens;
+  if (next) latest.alertState = next;
+  if (result.ok) {
+    rt.history.append(latest.id, result.remaining, result.used);
+    rt.upstreamSpend?.noteBalanceOk(latest);
+  }
+  await rt.store.save(latest.id); // balance / s2Tokens / alertState 一并落盘
+  if (currentStation()) scheduleErrorRetry(rt, latest);
   return result;
 }
 

@@ -39,7 +39,10 @@ export async function confirmedChannelAttribution(rt, context) {
   }
   const onboarding = rt.channelOnboarding;
   for (const link of onboarding.getMonitorLinks?.() || []) {
-    if (link.ownStationId === context.station.id) add(Number(link.channelId), rt.store.get(link.stationId));
+    if (link.ownStationId !== context.station.id) continue;
+    const channelId = Number(link.channelId);
+    if (link.channelRevision != null && context.channels.get(channelId)?.revision !== link.channelRevision) continue;
+    add(channelId, rt.store.get(link.stationId));
   }
   for (const rule of await (rt.reconciliation?.listRules?.() || [])) {
     if (!rule.enabled || rule.archivedAt || rule.ownStationId !== context.station.id

@@ -29,6 +29,29 @@ async function stationRoute() {
   } finally { hook.deregister(); }
 }
 
+test("编辑地址、授权、类型及彻底删除时使价目缓存失效", async (t) => {
+  const { PUT, DELETE } = await stationRoute();
+  const store = new Store(fakePool());
+  const station = await store.add({ type: "newapi", baseUrl: "https://old.test", monitorEnabled: false, accessToken: "old-token" });
+  const invalidate = t.mock.fn();
+  const rt = { store, _upstreamPricing: { invalidate },
+    history: { purge: async () => {}, predict: () => null, sparkline: () => [],
+      dailySpendView: () => ({ state: "pending", days: [] }) } };
+  const request = (method, body) => new Request(`https://local.test/api/stations/${station.id}?purge=true`, { method, body: JSON.stringify(body) });
+  const edit = (body) => PUT(request("PUT", body), rt, { id: station.id });
+  assert.equal((await edit({ name: "只改名" })).status, 200);
+  assert.equal(invalidate.mock.callCount(), 0);
+  for (const [index, patch] of [
+    { baseUrl: "https://new.test", accessToken: "new-token" }, { accessToken: "rotated-token" }, { type: "fixed" },
+  ].entries()) {
+    assert.equal((await edit(patch)).status, 200);
+    assert.equal(invalidate.mock.callCount(), index + 1);
+  }
+  const response = await DELETE(request("DELETE", { confirm: "DELETE" }), rt, { id: station.id });
+  assert.equal((await response.json()).purged, true);
+  assert.deepEqual(invalidate.mock.calls.map(({ arguments: args }) => args), Array.from({ length: 4 }, () => [station.id]));
+});
+
 test("日志精算按站、地址、授权、汇率和业务日缓存，换站后丢弃在途结果", async (t) => {
   const { audit } = await stationRoute();
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-01T03:00:00+08:00") });

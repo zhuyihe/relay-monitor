@@ -3724,10 +3724,13 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
   async function settleFixedCostDays(now) {
     const tz = businessTimeZone();
     const lastDay = shiftDayLabel(dayKeyInTz(now, tz), -1);
-    if (fixedCostFilledThrough === lastDay) return;
     const own = usageUpstreams()?.own;
-    const stations = own ? rt.store.list().filter((station) => !station.archivedAt && station.id !== own.id) : [];
-    if (!stations.length) { fixedCostFilledThrough = lastDay; return; }
+    const stations = own ? rt.store.list({ includeUnmonitored: true }).filter((station) => !station.archivedAt && station.id !== own.id && !station.isOwn) : [];
+    const signature = JSON.stringify([`${tz}:${lastDay}`, stations.map((station) => [
+      station.id, station.monitorEnabled, station.updatedAt, station.type, station.includeInProfit, station.cnyPerUsd, purchasesOf(station),
+    ])]);
+    if (fixedCostFilledThrough === signature) return;
+    if (!stations.length) { fixedCostFilledThrough = signature; return; }
     let deferred = false; // 昨天的账还没结的上游这一轮先不写昨天，下一轮再写（零点写昨天时账还没结，不能一律走「没有账本行」）
     let earliest = null; // 没写过的上游才要：账本最早的一天（用到才读，每天最多一次）
     const allRules = await repository.listRules({ includeArchived: true });
@@ -3770,11 +3773,12 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
         });
       };
       for (let day = from; day <= lastDay; day = shiftDayLabel(day, 1)) {
+        if (station.monitorEnabled === false) { rows.push({ stationId: station.id, billDate: day, basis: "excluded", costCny: 0, costRate: null, note: null }); continue; }
         if (pendingDays.has(day)) { deferred = true; break; }
         const fact = dayFact.get(day);
-        // 上游现在不算进利润（关了「算进利润」、没在监控）：每一天都记 excluded、0 元
+        // 不算进利润的日子记 excluded、0 元。
         const included = fact?.includedInProfit ?? profitInclusionOn(station, day, tz, dayKeyInTz(now, tz));
-        if (included === false || station.monitorEnabled === false) { rows.push({ stationId: station.id, billDate: day, basis: "excluded", costCny: 0, costRate: null, note: null }); continue; }
+        if (included === false) { rows.push({ stationId: station.id, billDate: day, basis: "excluded", costCny: 0, costRate: null, note: null }); continue; }
         if (createdDay && day < createdDay && !fact) { rows.push({ stationId: station.id, billDate: day, basis: "excluded", costCny: 0, costRate: null, note: null }); continue; }
         if (fact?.costBasis) carry = fact.costBasis === "fixed" ? "fixed" : "usage";
         // 昨天：有账本行按账本；没有账本行但还有在跑的绑定（账多半还没结）这一轮先不写，往后的日子也先不写；没有绑定的按现在的设置
@@ -3789,7 +3793,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       }
       if (rows.length) await repository.recordFixedCostDays(rows);
     }
-    if (!deferred) fixedCostFilledThrough = lastDay;
+    if (!deferred) fixedCostFilledThrough = signature;
   }
 
   // 一条绑定一天的应付成本（V1-b）：桶（整站日志，只读、不发请求）、这一天各段的上游分组倍率、价目表（每小时一次的缓存）、
@@ -4623,7 +4627,8 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const todayLabel = dayKeyInTz(now, tz);
       const currentIncomeRate = rateSnapshotOf(ownStation()).cnyPerUsd;
       const incomeRateOfDay = (day) => {
-        const fact = day < todayLabel ? allDayFacts.find((item) => item.billDate === day) : null;
+        const fact = day < todayLabel ? allDayFacts.find((item) => item.billDate === day && item.revenueRate != null)
+          ?? allDayFacts.find((item) => item.billDate === day) : null;
         return fact ? fact.revenueRate ?? 1 : currentIncomeRate;
       };
       const { usd: fixedCostUsd, cny: fixedCostCny, main: fixedCostMain, items: fixedCosts } = fixedCostOfRange({ stations: fixedStations, includedOn, nameOf: (id) => upstreamStation(id)?.name, results, labels, window, now, tz, dayFacts, fixedDays, stickyDays,
@@ -5034,6 +5039,7 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
     },
     // 本站授权或渠道目录同步后，Key 目录、账号身份和结果缓存都要重新取；正在算的旧结果也作废。
     invalidateSources() {
+      fixedCostFilledThrough = null;
       metadataCache.clear();
       identityCache.clear();
       metadataFailures.clear();

@@ -11,6 +11,51 @@ import { HEALTH_NOW, MODEL, OK, FAIL, channel, healthFixture } from "./test-supp
 const halfHour = 1800000;
 const setupClock = (t) => t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: HEALTH_NOW });
 
+test("监控关联只为目录中同一版本的渠道归因，旧记录兼容无版本链接", async () => {
+  const f = healthFixture([channel(1, { revision: "new" }), channel(2, { revision: "same" }), channel(3)]);
+  f.rt.channelOnboarding.getMonitorLinks = () => [
+    { ownStationId: "own", stationId: "up", channelId: 1, channelRevision: "old" },
+    { ownStationId: "own", stationId: "up", channelId: 2, channelRevision: "same" },
+    { ownStationId: "own", stationId: "up", channelId: 3 },
+  ];
+  const ctx = createChannelHealth(f.rt, f).context("own");
+  assert.deepEqual([...await confirmedChannelAttribution(f.rt, ctx)].map(([id, match]) => [id, match.upstream.id]), [[2, "up"], [3, "up"]]);
+});
+
+test("在途测活遇到渠道版本变更时取消，不写入结果也不启动复测", async (t) => {
+  setupClock(t);
+  const f = healthFixture([channel(1, { revision: "old" })]);
+  const started = Promise.withResolvers(), response = Promise.withResolvers();
+  const probe = t.mock.fn(() => {
+    started.resolve();
+    return response.promise;
+  });
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000, probe });
+  const ctx = service.context("own"), run = service.tick();
+  await started.promise;
+  f.catalogue.channels = [channel(1, { revision: "new" })];
+  response.resolve(FAIL);
+  await setImmediate();
+  t.mock.timers.tick(25000);
+  await run;
+  assert.deepEqual(await f.store.jobAttempts(ctx.sourceId, 1, 0, HEALTH_NOW), []);
+  assert.equal(probe.mock.callCount(), 1);
+});
+
+test("首次失败后渠道变更，取消旧版本排队中的复测", async (t) => {
+  setupClock(t);
+  const f = healthFixture([channel(1, { revision: "old" })]);
+  const probe = t.mock.fn(async () => FAIL);
+  const service = createChannelHealth(f.rt, { ...f, retryDelay: () => 25000, probe });
+  const { sourceId } = service.context("own"), run = service.tick();
+  await setImmediate();
+  f.catalogue.channels = [channel(1, { revision: "new" })];
+  t.mock.timers.tick(25000);
+  await run;
+  assert.deepEqual((await f.store.jobAttempts(sourceId, 1, 0, HEALTH_NOW)).map(({ attemptNo }) => attemptNo), [1]);
+  assert.equal(probe.mock.callCount(), 1);
+});
+
 test("同一个半小时心跳格保留 15 分钟定时测活中最严重的结果", () => {
   const slots = [
     { slotMs: HEALTH_NOW, outcome: 3 },

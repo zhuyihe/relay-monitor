@@ -2,7 +2,7 @@
 // 手动刷新、保存后的刷新所有站点都读；自营站点的后台读取和渠道目录同步、账号身份共用 /api/user/self
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { refreshAll } from "./refresh.js";
+import { refreshAll, refreshStation } from "./refresh.js";
 import { queryAccountIdentity, resetOwnSelfShare } from "../lib/providers.js";
 import { OWN_LOAD } from "../lib/own-load.js";
 
@@ -28,6 +28,87 @@ function makeRt(t, { ownFails = false } = {}) {
   return { rt, calls, stations };
 }
 const hits = (calls, host) => calls.filter((call) => call.startsWith(host)).length;
+
+test("授权变化时新刷新独立执行，旧请求退出不写数据也不删除新版在途项", async (t) => {
+  const { rt, stations } = makeRt(t);
+  const station = stations[1], oldResponse = Promise.withResolvers(), newResponse = Promise.withResolvers();
+  station.authVersion = 1;
+  const balance = (quota) => Response.json({ success: true, data: { id: 2, quota, used_quota: 0 } });
+  const requests = t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (new URL(input).pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    return init.headers.Authorization === "old" ? oldResponse.promise : newResponse.promise;
+  });
+  t.mock.method(rt.history, "append");
+  t.mock.method(rt.store, "save");
+  station.accessToken = "old";
+  const old = refreshStation(rt, station);
+  Object.assign(station, { accessToken: "new", authVersion: 2 });
+  const fresh = refreshStation(rt, station);
+  assert.notEqual(fresh, old);
+  oldResponse.resolve(balance(500000));
+  await old;
+  assert.equal(rt.store.save.mock.callCount(), 0);
+  assert.equal(rt.history.append.mock.callCount(), 0);
+  assert.equal(station.balance, undefined);
+  assert.equal(station.alertState, undefined);
+  assert.equal(refreshStation(rt, station), fresh);
+  newResponse.resolve(balance(5000000));
+  await fresh;
+  assert.equal(station.balance.remaining, 10);
+  assert.equal(station.alertState.state, "ok");
+  assert.deepEqual(rt.history.append.mock.calls.map(({ arguments: args }) => args), [[station.id, 10, 0]]);
+  assert.equal(rt.store.save.mock.callCount(), 1);
+  assert.equal(requests.mock.calls.filter(({ arguments: [url] }) => new URL(url).pathname === "/api/user/self").length, 2);
+});
+
+test("告警投递在途时修改授权，旧评估结果和余额历史均不提交", async (t) => {
+  const { rt, stations } = makeRt(t);
+  const station = stations[1], started = Promise.withResolvers(), delivered = Promise.withResolvers();
+  station.authVersion = 1;
+  rt.store.rules = { onLow: true, channelsFor: { low: ["hook"] } };
+  rt.store.channels = [{ id: "hook", type: "webhook", enabled: true, config: { url: "https://hook.test" } }];
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    if (url.host === "hook.test") {
+      started.resolve();
+      return delivered.promise;
+    }
+    if (url.pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    return Response.json({ success: true, data: { id: 2, quota: 500000, used_quota: 0 } });
+  });
+  t.mock.method(rt.history, "append");
+  t.mock.method(rt.store, "save");
+  const old = refreshStation(rt, station);
+  await started.promise;
+  const currentBalance = { ok: true, remaining: 30 }, currentAlertState = { state: "ok" };
+  Object.assign(station, { authVersion: 2, balance: currentBalance, alertState: currentAlertState });
+  delivered.resolve(Response.json({}));
+  await old;
+  assert.equal(station.balance, currentBalance);
+  assert.equal(station.alertState, currentAlertState);
+  assert.equal(rt.history.append.mock.callCount(), 0);
+  assert.equal(rt.store.save.mock.callCount(), 0);
+  assert.equal(rt._errorRetryTimers, undefined);
+});
+
+test("同授权版本刷新时新建的 Sub2API 会话写回当前站点再保存", async (t) => {
+  const station = { id: "sub2", type: "sub2api-password", baseUrl: "https://sub2-refresh.test",
+    email: "user@example.test", password: "password-fixture", authVersion: 1 };
+  const save = t.mock.fn(async () => {
+    assert.equal(station.s2Tokens.refreshToken, "fresh-refresh");
+  });
+  const rt = { store: { get: () => station, rules: {}, channels: [], settings: {}, save },
+    history: { append() {}, predict: () => null } };
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const path = new URL(input).pathname;
+    if (path.endsWith("/auth/login")) {
+      return Response.json({ code: 0, data: { access_token: "fresh-jwt", refresh_token: "fresh-refresh", expires_in: 3600 } });
+    }
+    return Response.json({ code: 0, data: { balance: 12 } });
+  });
+  assert.equal((await refreshStation(rt, station)).ok, true);
+  assert.deepEqual([station.s2Tokens.accessToken, station.balance.remaining, save.mock.callCount()], ["fresh-jwt", 12, 1]);
+});
 
 test("用户余额共用供应商刷新节拍，历史回补在途时供应商刷新照常完成", async (t) => {
   const { rt, calls } = makeRt(t);

@@ -5,7 +5,7 @@
 > 文档从[总目录](design/README.md)进：想知道什么，看哪一份的哪一节。给开发的规矩见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 监控 **sub2api** 与 **new-api** 类中转站余额的自托管面板。
-**v2 技术栈**：Next.js 16 全栈（App Router + Route Handlers）+ Ant Design Pro（antd 6 + pro-components）+ MySQL 持久化，浅色 / 深色双主题。
+**v2 技术栈**：Next.js 16 全栈（App Router + Route Handlers）+ Ant Design 6 + MySQL 持久化，浅色 / 深色双主题。
 
 界面上叫「炬元控制台」。接上自营的 New API 站点以后，还能按天算每个渠道赚了多少（每日利润）。
 

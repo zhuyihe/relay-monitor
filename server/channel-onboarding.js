@@ -18,6 +18,9 @@ import { refreshStation } from "./refresh.js";
 import { normalizeReconciliationScopeIntent, ruleTimezoneFor } from "./reconciliation.js";
 import { identifyChannelsCached } from "./key-agent-identify.js";
 
+export const CATALOGUE_SYNC_INTERVAL_MS = 5 * 60000;
+export const CATALOGUE_STALE_MS = 10 * 60000;
+
 // 渠道 Key 读取服务认出的「现在用的 Key」（K2a，只认只显示，这里只带出来，页面暂不画）：按渠道编号查。
 // 没有自营站点、没装读取服务时 identifyChannelsCached 很快回 KEY_AGENT_NOT_CONFIGURED，不会每次查询都去问候选上游。
 // stale/staleReason（读取服务自己读库失败、给的是上一份旧结果，K1b 定的协议）带到每个渠道的条目上：
@@ -185,7 +188,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
   // 对账模块晚于接入模块创建，所以用到时再取它的账单能力存储；没有对账模块时只用进程内缓存。
   const capabilityStore = () => rt.reconciliation?.billingCapabilityStore || null;
   const stale = () => !catalogue?.ownSource || catalogue.ownStationId !== own()?.id || catalogue.sourceVersion !== sourceVersion()
-    || !!syncError || now() - catalogue.syncedAt > 5 * 60000;
+    || !!syncError || now() - catalogue.syncedAt > CATALOGUE_STALE_MS;
 
   function withSourceLock(_rule, write) {
     const pending = (rt._channelSourceChain || Promise.resolve()).then(write);
@@ -1777,7 +1780,7 @@ export async function startChannelOnboarding(rt, dependencies = {}) {
     rt.channelOnboarding = module;
     rt.onboardingSource = module;
     if (!rt._channelOnboardingTimer) {
-      rt._channelOnboardingTimer = setInterval(() => module.sync().catch(() => {}), 5 * 60000);
+      rt._channelOnboardingTimer = setInterval(() => module.sync().catch(() => {}), CATALOGUE_SYNC_INTERVAL_MS);
       rt._channelOnboardingTimer.unref?.();
     }
     module.sync().catch(() => {});

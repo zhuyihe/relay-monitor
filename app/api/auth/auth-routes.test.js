@@ -44,7 +44,7 @@ const sessions = (locked = false, { siteLimited = false, trustedDevice = false, 
       if (locked) return null;
       if (!exemptSiteLimit && siteLimited) return null;
       calls.push(["reserve", ip]);
-      return () => calls.push(["release", ip]);
+      return (...options) => calls.push(["release", ip, ...options]);
     },
     issue: () => "token", issueDevice: () => "device-token", sessionVersion: () => 1,
     cookieHeader: () => "sid=token", deviceCookieHeader: () => "dev=device-token", clearCookieHeader: () => "sid=",
@@ -99,7 +99,7 @@ test("登录：verifyPassword 校验途中（真正进队列那一刻）才发�
     const res = await POST(post("/api/auth/login", { username: "admin", password: "right" }), rt);
     assert.equal(res.status, 429);
     assert.deepEqual(await res.json(), { error: errorText({ code: "LOGIN_RATE_LIMITED" }), code: "LOGIN_RATE_LIMITED" });
-    assert.deepEqual(rt.sessions.calls, [["reserve", "1.2.3.4"], ["release", "1.2.3.4"]], "占了位又退回，不计入失败——超负荷不是密码错");
+    assert.deepEqual(rt.sessions.calls, [["reserve", "1.2.3.4"], ["release", "1.2.3.4", { clearHistory: false }]]);
   } finally {
     globalThis.__authTestScryptBusy = false;
   }

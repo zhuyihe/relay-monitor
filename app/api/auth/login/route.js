@@ -28,7 +28,7 @@ export const POST = withRuntime(async (request, rt) => {
     passOk = await verifyPassword(password || "", auth.salt, auth.hash);
   } catch (err) {
     if (!(err instanceof ScryptOverloadedError)) throw err;
-    release(); // 超负荷不算一次登录失败，退回占位
+    release({ clearHistory: false }); // 超负荷只退回本次占位
     return fail("LOGIN_RATE_LIMITED", 429);
   }
   if (!userOk || !passOk) {

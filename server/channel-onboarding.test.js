@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { connectNewApiUpstream, createChannelOnboardingModule, startChannelOnboarding } from "./channel-onboarding.js";
+import { CATALOGUE_STALE_MS, CATALOGUE_SYNC_INTERVAL_MS, connectNewApiUpstream, createChannelOnboardingModule, startChannelOnboarding } from "./channel-onboarding.js";
 import { Store, stationBusinessVersion } from "../db/store.js";
 import { applyScopePolicy, nextBillingEffectiveFrom, canonicalBillingKey, reconciliationBillingSchedule } from "../lib/reconciliation-scope-policy.js";
 import { queryAccountIdentity, queryOwnChannels, queryReconciliationMetadata } from "../lib/providers.js";
@@ -1226,7 +1226,7 @@ test("F07 directory reads reevaluate rule source after missing channels, restore
   await check("configured"); f.state.channels = f.state.channels.filter((id) => id !== 1);
   await f.rt.channelOnboarding.sync(); await check("review_required");
   f.state.channels.unshift(1); await f.rt.channelOnboarding.sync(); await check("configured");
-  f.state.now += 6 * 60000; await check("review_required");
+  f.state.now += CATALOGUE_STALE_MS + 1; await check("review_required");
   await f.rt.channelOnboarding.sync(); await check("configured");
   assert.equal(f.state.ruleWrites, 1, "source observations do not rewrite financial scope");
 });
@@ -2608,7 +2608,10 @@ test("未验证 total 的缺项保留原目录状态，TTL过期阻断新精确�
   assert.equal(retained.channels[0].missing, false);
   assert.equal(retained.channels[0].monitor.status, "linked");
   assert.equal(f.module.inspectSource(f.state.rules[0]).status, "confirmed");
-  f.state.now += 5 * 60000 + 1;
+  f.state.now += CATALOGUE_SYNC_INTERVAL_MS + 1;
+  assert.equal(f.module.getSourceCatalogue().stale, false);
+  assert.equal(f.module.inspectSource(f.state.rules[0]).status, "confirmed");
+  f.state.now += CATALOGUE_STALE_MS - CATALOGUE_SYNC_INTERVAL_MS;
   assert.equal(f.module.inspectSource(f.state.rules[0]).status, "unavailable");
   await assert.rejects(f.module.probe({ ...f.request(), stationId: f.state.links[0].stationId, newStation: undefined }), { code: "CHANNEL_CATALOGUE_STALE" });
 });

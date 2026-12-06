@@ -7,14 +7,9 @@ const nextConfig = {
   // 运行时数据（站点凭证/会话密钥）绝不进构建产物：
   // 文件追踪会因代码引用 ./data 路径把整个目录拷进 standalone，必须显式排除
   outputFileTracingExcludes: { "*": ["./data/**", "data/**"] },
-  // antd/pro-components ESM 转译
+  // antd 及图表依赖的 ESM 转译
   transpilePackages: [
     "antd",
-    "@ant-design/pro-components",
-    "@ant-design/pro-layout",
-    "@ant-design/pro-table",
-    "@ant-design/pro-form",
-    "@ant-design/pro-card",
     "@ant-design/icons",
     "@ant-design/plots",
     "rc-util",

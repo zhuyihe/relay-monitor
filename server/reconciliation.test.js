@@ -6265,6 +6265,57 @@ test("固定成本重结不改已固定的那天（G 审核中-4）：已固定�
   assert.deepEqual(rows(), [["2026-10-07", 10], ["2026-10-08", 10]], "固定成本表不变、不多行");
 });
 
+test("固定成本已结完后，同日新增站点也立即冻结该站点的历史日期", async (t) => {
+  const f = await completedDayFixture(t);
+  await f.module.refreshDue(Date.now());
+  assert.ok(f.repository.tables.fixedCostDays.length > 0);
+  f.stations.push({ id: "new-rent", name: "新租金", type: "fixed", createdAt: new Date(Date.now()).toISOString(),
+    fixedPurchases: [{ amount: 600, days: 30 }], cnyPerUsd: 4 });
+  await f.module.refreshDue(Date.now());
+  const rows = f.repository.tables.fixedCostDays.filter((row) => row.station_id === "new-rent");
+  assert.ok(rows.length > 0);
+  assert.equal(rows.find((row) => row.bill_date === "2026-10-08")?.basis, "excluded");
+  assert.ok(rows.every((row) => Number(row.cost_cny) === 0), "创建前的日子不摊销");
+});
+
+test("暂停监控的已结束日期固定为 excluded，恢复后不追扣暂停期间的固定成本", async (t) => {
+  let now = Date.parse("2026-10-09T03:00:00Z");
+  const f = await completedDayFixture(t, { clock: () => now });
+  const rent = { id: "rent", name: "服务器租金", type: "fixed", monitorEnabled: true,
+    fixedPurchases: [{ amount: 600, days: 30 }], cnyPerUsd: 4 };
+  f.stations.push(rent);
+  f.rt.store.list = ({ includeUnmonitored = false } = {}) => f.stations.filter((station) => includeUnmonitored || station.monitorEnabled !== false);
+  const rowFor = (day) => f.repository.tables.fixedCostDays.find((row) => row.station_id === rent.id && row.bill_date === day);
+  await f.module.refreshDue(now);
+  assert.equal(rowFor("2026-10-08").basis, "fixed");
+  rent.monitorEnabled = false;
+  now += 86400000;
+  await f.module.refreshDue(now);
+  const paused = rowFor("2026-10-09");
+  assert.deepEqual([paused?.basis, Number(paused?.cost_cny)], ["excluded", 0]);
+  rent.monitorEnabled = true;
+  now += 86400000;
+  await f.module.refreshDue(now);
+  assert.deepEqual(rowFor("2026-10-09"), paused);
+  assert.deepEqual([rowFor("2026-10-10").basis, Number(rowFor("2026-10-10").cost_cny)], ["fixed", 20]);
+});
+
+test("旧账汇率为空时，同日用其他结账行已记录的汇率换算固定成本主站额度", async (t) => {
+  const f = await completedDayFixture(t);
+  f.stations.push({ id: "rent", name: "服务器租金", type: "fixed", fixedPurchases: [{ amount: 2160, days: 30 }], cnyPerUsd: 4 });
+  await f.module.refreshDue(Date.now());
+  const day = "2026-10-08";
+  const rows = f.repository.tables.ledger.filter((row) => row.bill_date === day).sort((a, b) => a.rule_id.localeCompare(b.rule_id));
+  assert.ok(rows.length >= 2);
+  rows[0].source = "migrated";
+  rows[0].revenue_rate = null;
+  for (const row of rows.slice(1)) row.revenue_rate = "7.2";
+  const facts = await f.repository.listLedgerDayFacts(rows.map((row) => row.rule_id), day, day);
+  assert.deepEqual(facts.map((fact) => fact.revenueRate), [null, ...rows.slice(1).map(() => 7.2)]);
+  const page = await f.module.profitPage({ preset: "yesterday" });
+  assert.deepEqual([page.fixedCostCny, page.fixedCostMain], [72, 10]);
+});
+
 test("固定成本补数（G 审核第三轮）：新加的上游，它建立以前的日子记 excluded 0 元；停机几天以后中间的日子也补上", async (t) => {
   let now = Date.parse("2026-10-09T03:00:00Z");
   const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
@@ -7442,10 +7493,9 @@ test("V1-b 结账时算应付成本写进账本：这条绑定的渠道的桶 ×
   f.state.pricing = { success: true, data: [{ model_name: "m", quota_type: 0, model_ratio: 2, completion_ratio: 3, cache_ratio: 0.1 }], group_ratio: { g1: 1 } };
   await f.module.refreshDue(Date.now());
   const rows = f.state.ledger.filter((row) => row.bill_date === "2026-10-08");
-  // rr_live（渠道 1）：桶 1 = (100 + 50×3) × 2 ÷ 100 = 5；桶 2 = (0 + 100×0.1) × 2 ÷ 100 = 0.2（prompt 100 全是缓存读，anthropic 口径 prompt 不含缓存：100 未缓存 + 100 缓存读）
-  // anthropic 口径：promptTokens 100 是未缓存输入，cacheRead 100 另算 → (100 + 100×0.1) × 2 ÷ 100 = 2.2；合计 7.2；Token = 100+50 + 100+0 + 0 = 250
+  // rr_live（渠道 1）：桶 1 成本 5，桶 2 成本 2.2，合计 7.2。Anthropic 的缓存读另计，Token 共 100 + 50 + 100 + 100 = 350。
   const live = rows.find((row) => row.rule_id === "rr_live");
-  assert.deepEqual([live.expected_cost_usd, live.gap_reason, live.tokens], [7.2, null, 250]);
+  assert.deepEqual([live.expected_cost_usd, live.gap_reason, live.tokens], [7.2, null, 350]);
   assert.deepEqual([live.revenue_usd, live.cost_usd], [2.5, 1], "原有金额不变");
   const detail = JSON.parse(live.detail_json ?? "null") ?? live.detail;
   assert.deepEqual([detail.expected.usd, detail.expected.reason, detail.expected.byModel.length, detail.expected.byChannel, detail.expected.segments.length, detail.expected.quotaPerUnit],
@@ -7456,7 +7506,7 @@ test("V1-b 结账时算应付成本写进账本：这条绑定的渠道的桶 ×
   assert.deepEqual(rows.find((row) => row.rule_id === "rr_three").expected_cost_usd, 0, "rr_three 的渠道这天没用量：应付 0");
   const { results } = await f.module.queryRules({ preset: "yesterday" }, { mode: "evaluate", origin: "page" });
   const shown = results.find((row) => row.rule.id === "rr_live");
-  assert.deepEqual([shown.ledger.expectedCostUsd, shown.ledger.gapReason, shown.ledger.tokens], [7.2, null, 250], "读回来的 ledgerReference 带新列");
+  assert.deepEqual([shown.ledger.expectedCostUsd, shown.ledger.gapReason, shown.ledger.tokens], [7.2, null, 350], "读回来的 ledgerReference 带新列");
   // 每日利润页 A（#118 §9）：看这一天的整页和一行一天的计算明细
   const page = await f.module.profitPage({ preset: "custom", startMs: dayStart, endMs: dayEnd });
   assert.deepEqual([page.dayCounts, page.range.preset, page.gapThreshold], [{ fixed: 1, reading: 0, today: 0 }, "custom", { usd: 0.05, rate: 0.02 }]);
