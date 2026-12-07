@@ -1,6 +1,7 @@
 // GET/PUT /api/settings —— 更新全局设置；历史留存变更可能需要不可逆删除确认。
 // 返回带业务时区 tz：页面上历史记录的日期时间按它写（design/ui-copy-spec.md §6）；
 // secretsEncrypted：登录信息是否加密保存（没配 RELAY_SECRET_KEY 时为 false，页顶提示一条，§8.1）
+import { selectOwnStation } from "../../../server/stations.js";
 import { CHANNEL_HEALTH_LIMITS } from "../../../lib/channel-health.js";
 import { withAuth, json } from "../../../lib/api.js";
 import { ScryptOverloadedError, verifyPassword } from "../../../lib/auth.js";
@@ -22,7 +23,7 @@ function parseRetentionDays(value) {
 // incompleteDays 哪几天还没读全（业务时区，从读到的那天到昨天）；设置页「算应付成本」开关下面那一行和每日利润表下面的提示用。没有自营站点、没有进度、读不到都是 null
 async function ownLogProgress(rt, now = Date.now()) {
   try {
-    const own = rt.store.list?.().find((station) => station.isOwn && station.type === "newapi");
+    const own = selectOwnStation(rt).station;
     if (!own || !rt.pool) return null;
     const cursor = await (rt._ownLogStore ||= new OwnLogStore(rt.pool)).getCursor(own.id);
     if (!cursor) return null;
@@ -38,7 +39,7 @@ async function ownLogProgress(rt, now = Date.now()) {
 // 「读取错误日志」下面那句提示用：连续 24 小时一条错误都没读到（可能自营站点没开 ERROR_LOG_ENABLED）；没有自营站点、没有进度、读不到是 false
 async function ownErrorLogQuiet(rt) {
   try {
-    const own = rt.store.list?.().find((station) => station.isOwn && station.type === "newapi");
+    const own = selectOwnStation(rt).station;
     // 模块隐藏中不查库（lib/features.js）
     if (!modelsModuleEnabled() || !own || !rt.pool || rt.store.settings?.ownErrorLog === false) return false;
     return await errorLogQuiet(rt._ownErrorStore ||= new OwnLogStore(rt.pool, ERROR_SPEC), own.id);

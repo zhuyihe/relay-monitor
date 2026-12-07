@@ -155,7 +155,7 @@ export function matchCostStations(upstreams, channelUrl) {
 
 // 成本纳入与 New API 渠道匹配解耦：列表中的监控上游默认全部计入。
 export function selectCostUpstreams(stations, ownId) {
-  const candidates = stations.filter((s) => s.id !== ownId && s.monitorEnabled !== false);
+  const candidates = stations.filter((s) => s.id !== ownId && !s.isOwn && s.monitorEnabled !== false);
   return {
     included: candidates.filter((s) => s.includeInProfit !== false),
     excluded: candidates.filter((s) => s.includeInProfit === false),
@@ -241,7 +241,7 @@ export async function ownChannelList(rt, own, { beforeRead = null, refresh = fal
 export async function computeProfit(rt, own, { preset, startMs, now, refreshToday = false }) {
   try {
     const input = preset ? { preset } : { preset: "custom", startMs, endMs: now, noCap: true };
-    const page = await rt.reconciliation.profitPage(input, { cacheOnly: true, refreshToday, ...(preset ? { nowMs: now } : {}) });
+    const page = await rt.reconciliation.profitPage(input, { cacheOnly: true, refreshToday, ownStationId: own?.id, ...(preset ? { nowMs: now } : {}) });
     return page.financialSummary;
   } catch (err) {
     return ownStationError(err);

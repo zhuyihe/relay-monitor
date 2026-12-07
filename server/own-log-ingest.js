@@ -111,7 +111,10 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
 
   async function ingestOnce(own, { justTurnedOn = false } = {}) {
     if (!own?.isOwn || own.type !== "newapi") return { skipped: "not-own" };
-    const unavailable = () => rt._purgingStations?.has(own.id) || (rt.store?.get && !rt.store.get(own.id));
+    const unavailable = () => {
+      const current = rt.store?.get ? rt.store.get(own.id) : own;
+      return !current || current.archivedAt || rt._purgingStations?.has(own.id);
+    };
     if (unavailable()) return { skipped: "station-removed" };
     // 只让已发起的落库操作先结束。读源站期间不持站点锁。
     const write = (apply) => {
@@ -203,6 +206,7 @@ export function createOwnLogIngest(rt, { store, kind = CONSUME_KIND, now = () =>
         budget -= 1; pages += 1;
         try { response = await queryOwnLogWindow(own, { startMs: fromMs, endMs: toMs, page, type: kind.type }); }
         catch (error) { log(kind.tag, own.id, "read failed", error?.code || "read"); return result({ error: error?.code || "read" }); }
+      if (unavailable()) break;
         const { items } = response;
         const total = response.total;
         const needPages = total == null ? (items.length < INGEST.PAGE_SIZE ? 1 : INGEST.PAGES_PER_WINDOW + 1) : Math.ceil(total / INGEST.PAGE_SIZE);

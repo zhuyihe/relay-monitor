@@ -14,7 +14,10 @@ function fixture({ channels, identified, rules = [], optouts = [], stations = [o
   const calls = { probe: [], connect: [], archived: [], optoutAdded: [], optoutRemoved: [] };
   const state = { rules: [...rules], optouts: [...optouts] };
   const rt = {
-    store: { get: (id) => (id === "own" && !configured ? { ...own, keyAgentUrl: "", keyAgentSecret: "" } : stations.find((station) => station.id === id) || null) },
+    store: {
+      list: () => stations.map((station) => station.id === "own" && !configured ? { ...station, keyAgentUrl: "", keyAgentSecret: "" } : station),
+      get: (id) => rt.store.list().find((station) => station.id === id) || null,
+    },
     channelOnboarding: {
       getSourceCatalogue: () => ({ ownSource: { stationId: "own" }, stale: false, channels: channels.map((id) => ({ id, name: `渠道${id}`, revision: `r${id}`, missing: false })) }),
       probeBatch: async (input) => { calls.probe.push(structuredClone(input)); return { previewId: "preview-1", groups: input.groups.map((group) => ({ groupId: group.groupId, status: "ready" })) }; },
@@ -37,6 +40,19 @@ function fixture({ channels, identified, rules = [], optouts = [], stations = [o
 }
 
 const running = (id, channelIds) => ({ id, enabled: true, archivedAt: null, ownStationId: "own", channels: channelIds.map((channelId) => ({ channelId })) });
+
+test("渠道利润只使用本站目录，仍可按本站既有规则停止", async () => {
+  const f = fixture({ channels: [1, 2], identified: [], rules: [running("rule-1", [1])] });
+  const original = f.rt.channelOnboarding.getSourceCatalogue();
+  f.rt.channelOnboarding.getSourceCatalogue = () => ({ ...original, ownSource: { stationId: "other" } });
+  assert.equal((await f.module.status("own")).code, "CHANNEL_CATALOGUE_STALE");
+  assert.equal((await f.module.options("own")).code, "CHANNEL_CATALOGUE_STALE");
+  await assert.rejects(f.module.selectKey({ ownStationId: "own", channelId: 1, tokenId: 5 }), { code: "CHANNEL_SOURCE_CHANGED" });
+  await assert.rejects(f.module.stop({ ownStationId: "own", channelIds: [2] }), { code: "CHANNEL_SOURCE_CHANGED" });
+  const stopped = await f.module.stop({ ownStationId: "own", channelIds: [1] });
+  assert.deepEqual(stopped.stopped, [{ ruleId: "rule-1", channelIds: [1] }]);
+  assert.deepEqual(f.calls.optoutAdded, []);
+});
 
 test("status：没装读取服务不能开始；每个渠道是在算 / 能开始 / 不能开始（写明原因）；同一把 Key 的渠道连成一组", async () => {
   const f = fixture({ channels: [1, 2, 3, 4, 5, 6, 7, 8], configured: false, identified: [] });
@@ -218,7 +234,7 @@ test("autoStart：失败的组退避（10 分钟起、每次翻倍、最多 1 �
     connectResult: (input) => (failing
       ? { complete: false, groups: input.groups.map((group) => ({ groupId: group.groupId, requestedGroupIds: [group.groupId], code: "PREVIEW_BASIS_CHANGED", reconciliation: { status: "unavailable" } })) }
       : { complete: true, groups: input.groups.map((group) => ({ groupId: group.groupId, requestedGroupIds: [group.groupId], reconciliation: { status: "configured", ruleId: "rule-x" } })) }) });
-  const rtLike = { store: { get: (id) => (id === "own" ? own : id === "up1" ? mine : null) }, channelOnboarding: f.rt.channelOnboarding, reconciliation: f.rt.reconciliation };
+  const rtLike = { store: f.rt.store, channelOnboarding: f.rt.channelOnboarding, reconciliation: f.rt.reconciliation };
   const module = createChannelProfitModule(rtLike, { identify: async () => ({ ok: true, stale: false, channels: [{ channelId: 1, keyless: false, slots: [slot("up1", 11)] }], revealIssues: [] }), randomId: () => "r", now: () => clock });
   await module.autoStart("own");
   assert.equal(f.calls.probe.length, 1);
@@ -295,4 +311,11 @@ test("options：渠道带自己的地址；绑了的带上游、Key（名、分�
   assert.deepEqual([by[3].ruleId, by[3].address, by[3].suggestedUpstreamId], [null, "a.test", "up1"], "没绑的：带地址和对得上的上游");
   assert.deepEqual([by[1].enabled, by[2].enabled, by[3].enabled], [true, false, false], "启用 / 禁用来自渠道目录的 status：1 是启用，别的算禁用");
   assert.deepEqual(out.upstreams, [{ id: "up1", name: undefined }].map((item) => ({ id: item.id, name: all[1].name })));
+});
+
+test("归档自营站不再读取渠道利润或停止原有规则", async () => {
+  const f = fixture({ channels: [1], identified: [], stations: [{ ...own, archivedAt: "2026-10-09" }], rules: [running("rr_old", [1])] });
+  await assert.rejects(f.module.options("own"), { code: "OWN_STATION_UNSET" });
+  await assert.rejects(f.module.stop({ ownStationId: "own", channelIds: [1] }), { code: "OWN_STATION_UNSET" });
+  assert.deepEqual(f.calls.archived, []);
 });

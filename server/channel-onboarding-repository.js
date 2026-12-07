@@ -126,11 +126,35 @@ export class ChannelOnboardingRepository {
     return rows.length ? asJson(rows[0].v) : null;
   }
 
-  async saveCatalogue(catalogue) {
-    await this.pool.query(
+  async saveCatalogue(catalogue, conn = this.pool) {
+    await conn.query(
       "INSERT INTO meta (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)",
       [CATALOGUE_KEY, JSON.stringify(catalogue)]
     );
     return catalogue;
+  }
+
+  async listOwnSourceEvidence(stationId) {
+    const [[rules], [pricing]] = await Promise.all([
+      this.pool.query("SELECT source_binding FROM reconciliation_rules WHERE own_station_id = ?", [stationId]),
+      this.pool.query(`SELECT CONVERT(own_namespace_key USING utf8mb4) COLLATE utf8mb4_0900_bin AS own_namespace_key FROM group_pricing_revisions WHERE station_id = ?
+        UNION SELECT CONVERT(own_namespace_key USING utf8mb4) COLLATE utf8mb4_0900_bin AS own_namespace_key FROM group_pricing_channel_groups WHERE station_id = ?
+        UNION SELECT CONVERT(own_namespace_key USING utf8mb4) COLLATE utf8mb4_0900_bin AS own_namespace_key FROM group_pricing_user_assignments WHERE station_id = ?
+        UNION SELECT CONVERT(own_namespace_key USING utf8mb4) COLLATE utf8mb4_0900_bin AS own_namespace_key FROM channel_health_actions WHERE station_id = ?`, Array(4).fill(stationId)),
+    ]);
+    return { rules: rules.map((row) => row.source_binding), pricingNamespaces: pricing.map((row) => row.own_namespace_key) };
+  }
+
+  async hasOwnHistory(stationId) {
+    const [[row]] = await this.pool.query(`SELECT (
+      EXISTS (SELECT 1 FROM channel_monitor_links WHERE own_station_id = ?)
+      OR EXISTS (SELECT 1 FROM history_points WHERE station_id = ?)
+      OR EXISTS (SELECT 1 FROM own_log_buckets WHERE station_id = ?)
+      OR EXISTS (SELECT 1 FROM own_error_buckets WHERE station_id = ?)
+      OR EXISTS (SELECT 1 FROM user_usage_hours WHERE station_id = ?)
+      OR EXISTS (SELECT 1 FROM user_balance_points WHERE station_id = ?)
+      OR EXISTS (SELECT 1 FROM channel_health_actions WHERE station_id = ?)
+    ) AS has_history`, Array(7).fill(stationId));
+    return Number(row?.has_history) === 1;
   }
 }

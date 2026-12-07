@@ -43,6 +43,7 @@ import { MergeNotice, useMergeUpstreams } from "../../components/merge-upstreams
 import type { MergeCounts } from "../../components/merge-upstreams";
 import { MERGE_TEXT } from "../../../lib/upstream-merge-view.js";
 import { StationDrawer } from "./station-drawer";
+import { classifyOwnStations, formatOwnStationError } from "./own-station-state";
 import { BindChannelModal, ChannelsDrawer, SwapKeyModal, UnbindModal, useChannelOptions } from "./channel-binding";
 import type { ChannelOption, Upstream } from "./channel-binding";
 import { BINDABLE_UPSTREAM_TYPES } from "../../../lib/channel-binding.js";
@@ -79,6 +80,12 @@ const COPY = Object.freeze({
   archiveTitle: (name: string) => `归档「${name}」？`,
   archiveWhat: "不再刷新和提醒，历史数据保留。",
   archiveWhere: "归档后不出现在运营总览里，可以在「已归档」里恢复。",
+  archiveOwnWhat: "归档自营站点会暂停全部渠道绑定、渠道健康监测、定价管理与日志同步。",
+  archiveOwnWhere: "原历史数据会保留在「已归档」里，不会丢失。如果只是访问令牌过期，请直接点「去更新令牌」，不要归档后重新添加。",
+  archiveOwnConfirm: "仍要归档",
+  updateOwnTokenBtn: "去更新令牌",
+  ownConflictTitle: "同时存在多个在用的自营站点",
+  ownConflictDesc: (names: string) => `当前有多个自营站点在用（${names}），会导致渠道目录和历史记录错位。请先在下方列表把多余的自营站点归档，只保留原来那一个。`,
   archiveDone: (name: string) => `已归档「${name}」`,
   archiveGone: "这个上游已经归档或删除了",
   archiveFailed: "归档失败",
@@ -177,6 +184,7 @@ export default function StationsPage() {
   const [rules, setRules] = useState<any>({});
   const [loaded, setLoaded] = useState(false);
   const [mergeCounts, setMergeCounts] = useState<MergeCounts>(null);
+  const [ownConflictIds, setOwnConflictIds] = useState<string[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   // 每次读取资源后递增，上游账单随之重读
   const [accountsToken, setAccountsToken] = useState(0);
@@ -208,7 +216,7 @@ export default function StationsPage() {
   const [typeFilter, setTypeFilter] = useUrlState<string>("type", "");
   const [sort, setSort] = useUrlState<Sort>("sort", "", SORTS);
   const [params, setParams] = useUrlParams();
-  const editParam = params.get("edit"), focusParam = params.get("focus");
+  const editParam = params.get("edit"), focusParam = params.get("focus"), restoreParam = params.get("restore");
 
   // 写地址栏是异步的：记住自己写进去的值，回声到达时不回填输入框，否则会吞掉这期间新打的字
   const lastWrittenQuery = useRef(queryParam);
@@ -230,7 +238,8 @@ export default function StationsPage() {
 
   const drawerRef = useRef<StationDrawerHandle>(null);
   // 上游下面的渠道：右边抽屉 + 「绑定渠道」「解绑」小窗口；只管绑定、解绑，和利润没有关系；数据只有 /api/reconciliation/channels/options 一个读
-  const ownStation = stations.find((item: any) => item.isOwn && !item.archivedAt);
+  const ownState = useMemo(() => classifyOwnStations(stations), [stations]);
+  const ownStation = ownState.status === "active" ? ownState.station : null;
   const channelOptions = useChannelOptions(ownStation?.id, accountsToken);
   // 绑定、解绑以后重读渠道，也刷新需处理（解绑的渠道那条「Key 没用量」要跟着消失）
   const afterChannelChange = async () => { await channelOptions.reload(); void loadWorkflowActions(true, ["bills"]); };
@@ -267,6 +276,7 @@ export default function StationsPage() {
       setTestedIds({});
       setSettings(r.settings);
       setMergeCounts(r.merge ?? null);
+      setOwnConflictIds(Array.isArray(r.ownStationConflict?.stationIds) ? r.ownStationConflict.stationIds : []);
       if (r.tz) setTz(r.tz);
       setLoaded(true);
       setLoadError(null);
@@ -324,17 +334,18 @@ export default function StationsPage() {
     tz,
   });
 
-  const openEditor = (s: any | null, trigger?: HTMLElement | null, options?: { focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => drawerRef.current?.open(s, trigger, options);
+  const openEditor = (s: any | null, trigger?: HTMLElement | null, options?: { own?: boolean; restore?: boolean; focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => drawerRef.current?.open(s, trigger, options);
 
   // /stations?edit=<id>：数据和类型都到齐后打开对应上游的抽屉，然后把参数从地址栏去掉；找不到就静默忽略。
   // edit=new 打开「新增上游」（运营总览的空状态用）
   useEffect(() => {
-    if (!editParam || !loaded || loadingMeta) return;
+    if (!editParam || !loaded || loadingMeta || !types.length) return;
     const target = editParam === "new" ? null : stations.find((x) => String(x.id) === editParam);
-    const focus = focusParam === "keyAgentUrl" || focusParam === "keyAgentSecret" ? focusParam : undefined;
-    if (target || (editParam === "new" && types.length)) openEditor(target || null, null, { focus });
-    setParams({ edit: null, focus: null });
-  }, [editParam, loaded, loadingMeta]); // eslint-disable-line react-hooks/exhaustive-deps
+    const focus = focusParam === "keyAgentUrl" || focusParam === "keyAgentSecret" || focusParam === "accessToken" || focusParam === "apiKey" || focusParam === "password" ? focusParam : undefined;
+    const restore = restoreParam === "1" || (!!target?.isOwn && !!target?.archivedAt);
+    if (target || editParam === "new") openEditor(target || null, null, { own: !!target?.isOwn, restore, focus });
+    setParams({ edit: null, focus: null, restore: null });
+  }, [editParam, loaded, loadingMeta, types.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // /stations?action=channels&stationId=<id>（运营总览的「去上游资源」）：数据到齐后打开这个上游的渠道抽屉，然后把参数从地址栏去掉；带 &bind=1 时连「绑定渠道」小窗口一起打开
   const actionParam = params.get("action");
@@ -481,8 +492,13 @@ export default function StationsPage() {
       message.success(COPY.restoreDone(stationDisplayName(s)));
       setTimeout(() => reload().catch(() => {}), 800);
       await reload();
-    } catch (e) {
-      message.error(failureText(COPY.restoreFailed, e));
+    } catch (e: any) {
+      const detail = formatOwnStationError(e);
+      const text = failureText(COPY.restoreFailed, e);
+      message.error(detail ? `${text}（${detail}）` : text);
+      if (s.isOwn && ["OWN_TOKEN_REJECTED", "OWN_USER_ID_MISMATCH", "OWN_CHANNEL_READ_DENIED", "OWN_ACCOUNT_MISMATCH", "OWN_IDENTITY_UNVERIFIED", "ACCESS_TOKEN_REQUIRED"].includes(String(e?.code || ""))) {
+        openEditor(s, null, { own: true, restore: true, focus: "accessToken" });
+      }
     } finally {
       setRestoringIds((m) => ({ ...m, [s.id]: false }));
     }
@@ -621,7 +637,7 @@ export default function StationsPage() {
     loadError,
     reload: reloadAfterAccountChange,
     reloadToken: accountsToken,
-    openEditor: (station) => openEditor(station, null),
+    openEditor: (station, options) => openEditor(station, null, options),
     openTrend: setTrendStation,
     openSwapKey,
   });
@@ -630,9 +646,18 @@ export default function StationsPage() {
   const router = useRouter();
   const openTodo = (href: string) => {
     // 「去上游资源」：打开这个上游的渠道抽屉，在那里解绑再绑
-    const channelsOfStation = href.startsWith("/stations") ? new URL(href, "https://workflow.invalid").searchParams : null;
-    if (channelsOfStation?.get("action") === "channels") { openChannelsOf(channelsOfStation.get("stationId")); return; }
-    if (channelsOfStation?.get("action") === "swap-key") { openSwapKey(channelsOfStation.toString()); return; }
+    const search = href.startsWith("/stations") ? new URL(href, "https://workflow.invalid").searchParams : null;
+    if (search?.get("action") === "channels") { openChannelsOf(search.get("stationId")); return; }
+    if (search?.get("action") === "swap-key") { openSwapKey(search.toString()); return; }
+    // 自营授权、连接检查与读取服务修复等 ?edit= 链接复用现有 editParam 打开抽屉
+    if (search?.get("edit")) {
+      setParams({
+        edit: search.get("edit"),
+        focus: search.get("focus"),
+        restore: search.get("restore"),
+      });
+      return;
+    }
     if (!href.startsWith("/stations")) {
       router.push(href);
       return;
@@ -1132,6 +1157,24 @@ export default function StationsPage() {
 
       <div>
         <div>
+          {ownConflictIds.length > 1 ? (
+            <div className="jy-banner jy-banner--warn" role="alert" style={{ marginBottom: 12 }}>
+              <Sym kind="warn" />
+              <div className="jy-banner__body">
+                <b>{COPY.ownConflictTitle}</b>
+                <p className="jy-caption">
+                  {COPY.ownConflictDesc(
+                    ownConflictIds
+                      .map((id) => {
+                        const hit = stations.find((s) => s.id === id);
+                        return hit ? stationDisplayName(hit) : id;
+                      })
+                      .join("、"),
+                  )}
+                </p>
+              </div>
+            </div>
+          ) : null}
           <MergeNotice counts={mergeCounts} onOpen={merge.open} />
           <Panel body={false} title={STATION_TABS.list} label={STATION_TABS.list} className="jy-stations-panel">
           <div className="jy-toolbar jy-stations-toolbar">
@@ -1185,16 +1228,35 @@ export default function StationsPage() {
         open={!!archiveTarget}
         onCancel={() => setArchiveTarget(null)}
         onOk={onArchive}
-        okText={COPY.archive}
+        okText={archiveTarget?.isOwn ? COPY.archiveOwnConfirm : COPY.archive}
         cancelText={COPY.cancel}
         confirmLoading={archiving}
         width={480}
+        footer={
+          archiveTarget?.isOwn ? (
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <Button onClick={() => setArchiveTarget(null)} disabled={archiving}>{COPY.cancel}</Button>
+              <Button danger loading={archiving} onClick={onArchive}>{COPY.archiveOwnConfirm}</Button>
+              <Button
+                type="primary"
+                disabled={archiving}
+                onClick={() => {
+                  const target = archiveTarget;
+                  setArchiveTarget(null);
+                  openEditor(target, null, { own: true, focus: "accessToken" });
+                }}
+              >
+                {COPY.updateOwnTokenBtn}
+              </Button>
+            </div>
+          ) : undefined
+        }
       >
-        <div className="jy-banner jy-banner--info">
-          <Sym kind="info" />
+        <div className={archiveTarget?.isOwn ? "jy-banner jy-banner--warn" : "jy-banner jy-banner--info"}>
+          <Sym kind={archiveTarget?.isOwn ? "warn" : "info"} />
           <div className="jy-banner__body">
-            <b>{COPY.archiveWhat}</b>
-            <p className="jy-caption">{COPY.archiveWhere}</p>
+            <b>{archiveTarget?.isOwn ? COPY.archiveOwnWhat : COPY.archiveWhat}</b>
+            <p className="jy-caption">{archiveTarget?.isOwn ? COPY.archiveOwnWhere : COPY.archiveWhere}</p>
           </div>
         </div>
         <Button

@@ -4,11 +4,11 @@ import { businessTimeZone, dayKeyInTz, dayStartInTz, shiftDayLabel } from "../li
 import { rateSnapshotOf } from "../lib/profit.js";
 import { consumeLogOffOverlap } from "../lib/consume-log.js";
 import { OWN_LOG_SLOT_MS, hasCurrentAdminClassification } from "../lib/own-log-bucket.js";
-import { ownStationOf, userOpsOf } from "./user-ops.js";
+import { userOpsOf } from "./user-ops.js";
 import { localUsersPage } from "./user-ops-page.js";
 import { OwnLogStore } from "./own-log-store.js";
 import { createReconciliationModule } from "./reconciliation.js";
-import { redact } from "./stations.js";
+import { redact, selectOwnStation } from "./stations.js";
 
 export async function readOverviewIncome(store, own, window, quotaPerUnit) {
   const unread = { amount: null, asOf: null, channels: [], reason: "尚未同步完整的主站消费账单" };
@@ -33,7 +33,8 @@ export async function readOverviewIncome(store, own, window, quotaPerUnit) {
 }
 
 export async function overviewPage(rt, { preset = "today", now = Date.now() } = {}) {
-  const own = ownStationOf(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return { conflict };
   if (!own) return { unset: true };
   const tz = businessTimeZone(), today = dayKeyInTz(now, tz), yesterday = shiftDayLabel(today, -1);
   const day = preset === "yesterday" ? yesterday : today;
@@ -45,8 +46,8 @@ export async function overviewPage(rt, { preset = "today", now = Date.now() } = 
   const yesterdayWindow = { startMs: dayStartInTz(yesterday, tz), endMs: dayStartInTz(today, tz), closed: true };
   const reads = await Promise.allSettled([
     localUsersPage(rt, ops, store, { now }),
-    reconciliation.profitPage({ preset }, { cacheOnly: true, passive: true, nowMs: now }),
-    preset === "yesterday" ? null : reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true, passive: true, nowMs: now }),
+    reconciliation.profitPage({ preset }, { cacheOnly: true, passive: true, ownStationId: own.id, nowMs: now }),
+    preset === "yesterday" ? null : reconciliation.profitPage({ preset: "yesterday" }, { cacheOnly: true, passive: true, ownStationId: own.id, nowMs: now }),
     readOverviewIncome(localLog, own, window, quotaPerUnit),
     preset === "yesterday" ? null : readOverviewIncome(localLog, own, yesterdayWindow, quotaPerUnit),
   ]);

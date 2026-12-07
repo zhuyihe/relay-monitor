@@ -35,7 +35,9 @@ function tokenFixture(t, { stations, rules }) {
     clearActiveAlerts: async (key) => { cleared.push(key); for (const k of [...states.keys()]) if (k.startsWith(`${key}|`)) states.delete(k); },
     listRules: async () => rules,
   };
-  const rt = { store: { channels: [{ id: "c", type: "webhook", name: "运维群", enabled: true, config: { url: "https://hooks.example.com/x" } }], get: (id) => stations[id] || null } };
+  if (stations.own) Object.assign(stations.own, { type: "newapi", isOwn: true });
+  const rt = { store: { channels: [{ id: "c", type: "webhook", name: "运维群", enabled: true, config: { url: "https://hooks.example.com/x" } }],
+    list: () => Object.values(stations), get: (id) => stations[id] || null } };
   return { sent, states, cleared, repo, rt };
 }
 const ruleOf = (id, extra = {}) => ({ id, enabled: true, upstreamStationId: "up", ownStationId: "own", tokenName: `key-${id}`, fixedGroup: "default", channels: [{ name: `渠道 ${id}` }, { name: `渠道 ${id}b` }], ...extra });
@@ -130,12 +132,12 @@ test("自营站点的设置一直读不到（R2）：同一个自营站点下 3 
 test("markOptionUnreadableSeen：一检测到就记 first_seen_at，不等满 24 小时才推那一刻；同一段里重复调用不会把时刻往后挪（审核 R2 第二轮 中-E）", async (t) => {
   const f = tokenFixture(t, { stations: { own: { id: "own", name: "My Site" } }, rules: [ruleOf("r1")] });
   const T0 = Date.parse("2026-10-09T00:00:00Z");
-  await markOptionUnreadableSeen(f.repo, "own", T0);
+  await markOptionUnreadableSeen(f.rt, f.repo, "own", T0);
   const row = f.states.get("opt:own|OWN_OPTION_UNREADABLE");
   assert.deepEqual([row.active, row.first_seen_at, row.last_notified_at], [true, T0, null], "一发现就记行，还没推送时 last_notified_at 是空的");
   assert.equal(f.sent.length, 0, "只记行，不推送");
   // 这一段还在继续：再调用不把 first_seen_at 往后挪
-  await markOptionUnreadableSeen(f.repo, "own", T0 + 3600000);
+  await markOptionUnreadableSeen(f.rt, f.repo, "own", T0 + 3600000);
   assert.equal(f.states.get("opt:own|OWN_OPTION_UNREADABLE").first_seen_at, T0, "同一段里 first_seen_at 不变");
   // 满 24 小时才推，推的时候用的是 T0（不是满 24 小时这一刻），只推一次
   await notifyOptionUnreadable(f.rt, f.repo, "own");

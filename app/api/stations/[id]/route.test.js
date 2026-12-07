@@ -16,6 +16,9 @@ import { MemoryGroupPricingStore } from "../../../../server/group-pricing-store.
 import { channelHealthSourceId } from "../../../../server/channel-health-store.js";
 import { memoryChannelHealthStore } from "../../../../server/test-support/channel-health-fixture.js";
 import { withChannelHealthActionLock } from "../../../../server/channel-health-actions.js";
+import { createChannelHealth } from "../../../../server/channel-health.js";
+import { createChannelOnboardingModule } from "../../../../server/channel-onboarding.js";
+import { queryOwnChannels } from "../../../../lib/providers.js";
 
 async function stationRoute() {
   // Replace only the Next/runtime authentication adapter; execute the actual PUT handler and Store.
@@ -26,10 +29,10 @@ async function stationRoute() {
   } });
   try {
     const { PUT, DELETE } = await import("./route.js");
-    const { POST } = await import("../route.js");
+    const { GET, POST } = await import("../route.js");
     const { POST: testRead } = await import("../test/route.js");
     const { GET: audit } = await import("../../own/audit/route.js");
-    return { PUT, DELETE, POST, testRead, audit };
+    return { PUT, DELETE, GET, POST, testRead, audit };
   } finally { hook.deregister(); }
 }
 
@@ -269,7 +272,7 @@ test("公共PUT明确映射CAS，忽略伪造identity/markers/guard，restore保
   assert.equal(station.name, "Renamed");
 });
 
-test("自营站点换了地址：整站日志的进度和桶清掉（forgetOwnLog）；只改名字、地址只是大小写或末尾斜杠不同不清（审核 #123 第二轮中-2）", async () => {
+test("自营站点只接受等价地址写法，且不能通过普通编辑改类型或停用", async (t) => {
   const { PUT } = await stationRoute();
   const pool = { getConnection: async () => ({ beginTransaction: async () => {}, query: async () => [[]], commit: async () => {}, rollback: async () => {}, release() {} }) };
   const store = new Store(pool);
@@ -278,12 +281,323 @@ test("自营站点换了地址：整站日志的进度和桶清掉（forgetOwnLo
   const rt = { pool, store, history: { predict: () => null, sparkline: () => [], usedSince: () => 0, dailySpendView: () => ({ state: "pending", days: [] }), setDailySpend() {} }, _ownLogStore: { deleteStation: async (id) => forgotten.push(id) },
     _userOpsStore: { deleteStation: async (id) => userOpsForgotten.push(id) } };
   const send = (body) => PUT(new Request("https://local.test/api/stations/one", { method: "PUT", body: JSON.stringify(body) }), rt, { id: station.id });
+  const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail("轻量更新不读主站"));
+  const before = stationBusinessVersion(station);
   assert.equal((await send({ name: "改名" })).status, 200);
   assert.equal((await send({ baseUrl: "https://OWN.test/" })).status, 200);
-  assert.deepEqual(forgotten, [], "改名、地址只是写法不同：不清");
-  assert.equal((await send({ baseUrl: "https://other.test", accessToken: "token-b" })).status, 200);
-  assert.deepEqual(forgotten, [station.id], "真换了地址：清掉旧站的进度和桶");
-  assert.deepEqual(userOpsForgotten, [station.id], "用户运营的快照、用量、进度、提醒状态也跟着清（改名、写法不同不清，上面已经断言过没清）");
+  assert.equal(station.baseUrl, "https://own.test");
+  for (const [patch, status, code] of [
+    [{ baseUrl: "https://other.test", accessToken: "token-b" }, 409, "OWN_STATION_BASE_URL_LOCKED"],
+    [{ baseUrl: "https://own.test/other" }, 409, "OWN_STATION_BASE_URL_LOCKED"],
+    [{ isOwn: false }, 409, "OWN_STATION_ARCHIVE_REQUIRED"],
+    [{ monitorEnabled: false }, 409, "OWN_STATION_ARCHIVE_REQUIRED"],
+    [{ type: "fixed" }, 400, "OWN_STATION_TYPE_INVALID"],
+  ]) {
+    const response = await send(patch);
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).code, code);
+  }
+  assert.deepEqual([stationBusinessVersion(station), fetch.mock.callCount(), forgotten, userOpsForgotten], [before, 0, [], []]);
+});
+
+async function ownStationFixture(t) {
+  const { POST, PUT, DELETE, GET, testRead } = await stationRoute();
+  const state = { catalogue: null, documents: [], links: [], rules: [], namespaces: [], observed: [], failCommit: false, calls: [] };
+  const pool = fakePool(), conn = await pool.getConnection();
+  const read = pool.query.bind(pool);
+  const channels = [{ id: 7, name: "渠道七", status: 1, type: 1, base_url: "https://up.test" }];
+  pool.query = async (sql, args) => {
+    if (sql.startsWith("SELECT v FROM meta")) return [state.catalogue ? [{ v: state.catalogue }] : []];
+    if (sql.startsWith("INSERT INTO meta (k, v)")) { state.catalogue = JSON.parse(args[1]); return [[]]; }
+    if (sql.startsWith("SELECT source_binding")) return [state.rules.filter((rule) => rule.ownStationId === args[0]).map((rule) => ({
+      source_binding: { version: 2, ownSource: rule.ownSource, channels: rule.sourceBinding },
+    }))];
+    if (sql.includes("FROM group_pricing_revisions")) return [state.namespaces.filter((row) => row.stationId === args[0])];
+    if (sql.startsWith("SELECT * FROM channel_monitor_links")) return [state.links];
+    if (sql.includes("AS has_history")) return [[{ has_history: Number(state.links.some((link) => link.own_station_id === args[0])) }]];
+    return read(sql, args);
+  };
+  let draft;
+  conn.beginTransaction = async () => { draft = { documents: state.documents, catalogue: state.catalogue }; };
+  conn.query = async (sql, args) => {
+    if (sql.startsWith("INSERT INTO stations")) draft.documents = args[0].map((row) => JSON.parse(row[2]));
+    if (sql.startsWith("INSERT INTO meta (k, v) VALUES (?, ?)")) draft.catalogue = JSON.parse(args[1]);
+    return [[]];
+  };
+  conn.commit = async () => {
+    if (state.failCommit) throw new Error("transaction failed");
+    Object.assign(state, draft);
+  };
+  conn.rollback = async () => { draft = null; };
+  const store = new Store(pool);
+  const station = await store.add({ name: "旧自营站", type: "newapi", isOwn: true, baseUrl: "https://own.test/", accessToken: "token-old" });
+  const supplier = await store.add({ name: "上游", type: "fixed" });
+  const rt = { store, pool, history: { data: {}, predict: () => null, sparkline: () => [], dailySpendView: () => ({ state: "pending" }) },
+    reconciliation: { listRules: async () => state.rules, observeSoon: (ids) => state.observed.push(ids) },
+  };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    const token = init.headers.Authorization?.replace(/^Bearer /i, "");
+    state.calls.push({ path, token, userId: init.headers["New-Api-User"] });
+    if (path === "/api/user/self") {
+      if (token === "token-old" && state.oldTokenExpired) return Response.json({ success: false }, { status: 401 });
+      return Response.json({ data: { id: token === "token-other-account" ? 28 : 1, quota: 500000 } });
+    }
+    if (path === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+    assert.equal(path, "/api/channel/");
+    if (state.requireUserId && !init.headers["New-Api-User"]) return Response.json({ success: false }, { status: 403 });
+    if (token === "token-denied") return Response.json({ success: false, code: "ACCESS_TOKEN_SCOPE_DENIED", scope: "channel:read" }, { status: 403 });
+    if (token === "token-down") return Response.json({}, { status: 503 });
+    if (token === "token-empty") return Response.json({ data: [] });
+    if (state.oldSync && token === "token-old") {
+      state.oldSync.started.resolve();
+      return state.oldSync.response.promise;
+    }
+    return Response.json({ data: { items: channels, total: channels.length } });
+  });
+  rt.channelOnboarding = await createChannelOnboardingModule(rt).load();
+  await rt.channelOnboarding.sync();
+  const { ownSource, channels: [channel] } = rt.channelOnboarding.getSourceCatalogue();
+  state.links.push({ own_station_id: station.id, channel_id: channel.id, station_id: supplier.id, channel_revision: channel.revision, confirmed_at_ms: 1 });
+  state.rules.push({ id: "rr_keep", ownStationId: station.id, ownSource, sourceBinding: { [channel.id]: channel.revision },
+    upstreamStationId: supplier.id, enabled: true, channels: [{ channelId: channel.id }] });
+  await rt.channelOnboarding.reloadLinks();
+  const sourceId = channelHealthSourceId(station.id, ownSource.namespaceKey);
+  const healthStore = memoryChannelHealthStore(sourceId, [channel.id]);
+  rt.channelHealth = createChannelHealth(rt, { store: healthStore });
+  const pricing = new MemoryGroupPricingStore();
+  const revision = await pricing.createRevision({ stationId: station.id, namespaceKey: ownSource.namespaceKey, channelGroup: "default" });
+  state.namespaces.push({ stationId: station.id, own_namespace_key: ownSource.namespaceKey });
+  const request = (method, body) => new Request("https://local.test/api/stations", { method, body: body == null ? undefined : JSON.stringify(body) });
+  return { rt, state, station, ownSource, sourceId, healthStore, pricing, revision,
+    put: (body, id = station.id) => PUT(request("PUT", body), rt, { id }),
+    post: (body) => POST(request("POST", body), rt),
+    list: () => GET(new Request("https://local.test/api/stations?includeArchived=true"), rt),
+    archive: (id = station.id) => DELETE(request("DELETE"), rt, { id }),
+    testRead: (body) => testRead(request("POST", body), rt),
+  };
+}
+
+test("自营换令牌事务提交后首读已确认，原目录、关联、健康监测和定价历史仍使用同一来源", async (t) => {
+  const f = await ownStationFixture(t);
+  const { station, rt, state, ownSource } = f;
+  const before = rt.channelOnboarding.getSourceCatalogue();
+  const response = await f.put({ baseUrl: "https://OWN.test", accessToken: "token-next", userId: "1" });
+  assert.equal(response.status, 200);
+  assert.doesNotMatch(JSON.stringify(await response.json()), /token-next/);
+  const first = rt.channelOnboarding.getSourceCatalogue();
+  assert.deepEqual([first.verified, first.stale, first.ownSource, first.channels[0].revision], [true, false, ownSource, before.channels[0].revision]);
+  assert.notEqual(first.sourceVersion, before.sourceVersion);
+  assert.equal(station.baseUrl, "https://own.test/");
+  assert.deepEqual([station.authVersion, station.userId], [2, "1"]);
+  assert.equal(state.documents.find(({ id }) => id === station.id).accessToken, "token-next");
+  assert.equal(state.catalogue.sourceVersion, first.sourceVersion);
+  assert.equal(rt.channelOnboarding.getMonitorLinks().length, 1);
+  assert.equal(rt.channelOnboarding.inspectSource(state.rules[0]).status, "confirmed");
+  assert.deepEqual(rt.channelHealth.context(station.id).sourceId, f.sourceId);
+  assert.equal((await f.healthStore.states(f.sourceId, 7)).get(7).monitored, true);
+  assert.deepEqual(await f.pricing.listRevisions({ stationId: station.id, namespaceKey: first.ownSource.namespaceKey }), [f.revision]);
+  assert.deepEqual(state.observed, [["rr_keep"]]);
+  assert.equal(rt._ownChannelsCache.stationId, station.id);
+});
+
+test("自营换令牌后，旧轮询晚到的失败不再使目录过期", async (t) => {
+  for (const status of [401, 503]) await t.test(String(status), async (t) => {
+    const f = await ownStationFixture(t);
+    const oldSync = { started: Promise.withResolvers(), response: Promise.withResolvers() };
+    f.state.oldSync = oldSync;
+    const pending = f.rt.channelOnboarding.sync();
+    await oldSync.started.promise;
+    try { assert.equal((await f.put({ accessToken: "token-next" })).status, 200); }
+    finally { oldSync.response.resolve(Response.json({}, { status })); }
+    const finished = await pending;
+    assert.deepEqual([finished.stale, finished.error, f.rt.channelOnboarding.getSourceCatalogue().verified], [false, null, true]);
+  });
+});
+
+test("已归档自营站用新令牌测试并原位恢复，错账号、权限、主站异常和事务失败均保留旧状态", async (t) => {
+  const f = await ownStationFixture(t);
+  assert.equal((await f.archive()).status, 200);
+  assert.equal(f.rt.channelOnboarding.getSourceCatalogue().verified, false);
+  assert.equal(f.rt.channelOnboarding.getSourceCatalogue().ownSource.namespaceKey, f.ownSource.namespaceKey);
+  const before = structuredClone([f.state.documents, f.state.catalogue, f.station]);
+  const testAccess = (accessToken) => f.testRead({ stationId: f.station.id, accessToken });
+  assert.equal((await (await testAccess("token-next")).json()).ok, true);
+  for (const [accessToken, status, code] of [
+    ["token-other-account", 409, "OWN_ACCOUNT_MISMATCH"], ["token-denied", 403, "OWN_CHANNEL_READ_DENIED"],
+    ["token-down", 503, "OWN_CHANNEL_CATALOGUE_UNAVAILABLE"], ["token-next", 500, "SAVE_FAILED"],
+  ]) {
+    const testResult = code === "SAVE_FAILED" ? null : await (await testAccess(accessToken)).json();
+    if (testResult) assert.deepEqual([testResult.ok, testResult.code], [false, code]);
+    f.state.failCommit = code === "SAVE_FAILED";
+    const response = await f.put({ archived: false, accessToken });
+    assert.equal(response.status, status);
+    const body = await response.json();
+    assert.equal(body.code, code);
+    if (code === "OWN_ACCOUNT_MISMATCH") assert.deepEqual([body.expectedAccountId, body.actualAccountId], ["1", "28"]);
+    if (code === "OWN_CHANNEL_READ_DENIED") assert.equal(body.scope, "channel:read");
+    assert.deepEqual([f.state.documents, f.state.catalogue, f.station], before);
+  }
+  f.state.failCommit = false;
+  const restore = await f.put({ archived: false, accessToken: "token-next" });
+  assert.equal(restore.status, 200);
+  assert.equal((await restore.json()).station.id, f.station.id);
+  assert.equal(f.station.archivedAt, null);
+  assert.deepEqual([f.rt.channelOnboarding.getSourceCatalogue().verified, f.rt.channelOnboarding.inspectSource(f.state.rules[0]).status], [true, "confirmed"]);
+});
+
+test("新建自营站拦截双活和同址归档，异址确认后使用新身份和新目录", async (t) => {
+  const f = await ownStationFixture(t);
+  const newOwn = { name: "独立主站", type: "newapi", isOwn: true, accessToken: "token-empty" };
+  const paused = await f.post({ ...newOwn, baseUrl: "https://new-own.test", monitorEnabled: false });
+  assert.deepEqual([paused.status, (await paused.json()).code], [400, "OWN_STATION_MONITOR_REQUIRED"]);
+  const active = await f.post({ ...newOwn, baseUrl: "https://new-own.test" });
+  assert.deepEqual([active.status, (await active.json()).code], [409, "OWN_STATION_ALREADY_EXISTS"]);
+  await f.archive();
+  const same = await f.post({ ...newOwn, baseUrl: "https://OWN.test", confirmNewOwnStation: true });
+  assert.equal(same.status, 409);
+  const sameBody = await same.json();
+  assert.equal(sameBody.code, "OWN_STATION_ARCHIVED_EXISTS");
+  assert.deepEqual(sameBody.archivedStations, [{ id: f.station.id, name: f.station.name, baseUrl: "https://own.test", archivedAt: f.station.archivedAt }]);
+  const baseUrl = "https://new-own.test";
+  const different = await f.post({ ...newOwn, baseUrl });
+  assert.deepEqual([different.status, (await different.json()).code], [409, "OWN_STATION_ARCHIVE_CONFLICT"]);
+  const response = await f.post({ ...newOwn, baseUrl, confirmNewOwnStation: true });
+  assert.equal(response.status, 200);
+  const { station } = await response.json();
+  assert.notEqual(station.id, f.station.id);
+  const source = f.rt.channelOnboarding.getSourceCatalogue();
+  assert.deepEqual([source.verified, source.stale, source.ownSource.stationId, source.channels], [true, false, station.id, []]);
+  assert.ok(f.station.archivedAt);
+});
+
+test("仅有定价历史哈希也能拦截更换管理员，缺目录模块时关键保存拒绝", async (t) => {
+  const f = await ownStationFixture(t);
+  f.state.catalogue = null;
+  f.state.rules = [];
+  f.rt.channelOnboarding = await createChannelOnboardingModule(f.rt).load();
+  const response = await f.put({ accessToken: "token-other-account" });
+  assert.equal(response.status, 409);
+  const body = await response.json();
+  assert.deepEqual([body.code, body.expectedAccountId, body.actualAccountId], ["OWN_ACCOUNT_MISMATCH", undefined, undefined]);
+  delete f.rt.channelOnboarding;
+  f.rt.pool.query = async () => { throw new Error("directory unavailable"); };
+  const unavailable = await f.put({ accessToken: "token-next" });
+  assert.deepEqual([unavailable.status, (await unavailable.json()).code, f.station.accessToken], [503, "NOT_READY", "token-old"]);
+});
+
+test("没有目录和核算锚点时，已保存的自营用户 ID 仍能拦截换账号和恢复换号", async (t) => {
+  const f = await ownStationFixture(t);
+  Object.assign(f.state, { catalogue: null, links: [], rules: [], namespaces: [], oldTokenExpired: true });
+  f.station.userId = "1";
+  f.rt.channelOnboarding = await createChannelOnboardingModule(f.rt).load();
+  const fields = { accessToken: "token-other-account", userId: "28" };
+  const result = await (await f.testRead({ stationId: f.station.id, ...fields })).json();
+  assert.deepEqual([result.ok, result.code, result.expectedAccountId, result.actualAccountId], [false, "OWN_ACCOUNT_MISMATCH", "1", "28"]);
+  for (const archived of [false, true]) {
+    if (archived) await f.archive();
+    const response = await f.put({ ...fields, ...(archived ? { archived: false } : {}) });
+    const body = await response.json();
+    assert.deepEqual([response.status, body.code, body.expectedAccountId, body.actualAccountId], [409, "OWN_ACCOUNT_MISMATCH", "1", "28"]);
+    assert.deepEqual([f.station.accessToken, f.station.userId, !!f.station.archivedAt], ["token-old", "1", archived]);
+  }
+  assert.ok(!f.state.calls.slice(2).some((call) => call.token === "token-old"));
+});
+
+test("旧自营没有用户 ID 时核实旧令牌，原身份读不到就保留原配置，仅全空记录可直接设置", async (t) => {
+  const f = await ownStationFixture(t);
+  Object.assign(f.state, { catalogue: null, rules: [], namespaces: [] });
+  f.rt.channelOnboarding = await createChannelOnboardingModule(f.rt).load();
+  const other = await f.put({ accessToken: "token-other-account", userId: "28" });
+  const conflict = await other.json();
+  assert.deepEqual([other.status, conflict.code, conflict.expectedAccountId, conflict.actualAccountId], [409, "OWN_ACCOUNT_MISMATCH", "1", "28"]);
+  Object.assign(f.state, { oldTokenExpired: true, links: [] });
+  const unavailable = await f.put({ accessToken: "token-next" });
+  assert.deepEqual([unavailable.status, (await unavailable.json()).code, f.station.accessToken], [409, "OWN_SOURCE_UNCONFIRMED", "token-old"]);
+  const unusableTest = await (await f.testRead({ stationId: f.station.id, accessToken: "token-next" })).json();
+  assert.deepEqual([unusableTest.ok, unusableTest.code], [false, "OWN_SOURCE_UNCONFIRMED"]);
+  f.station.accessToken = "";
+  f.state.links = [{ own_station_id: f.station.id }];
+  const unanchored = await f.put({ accessToken: "token-next" });
+  assert.deepEqual([unanchored.status, (await unanchored.json()).code], [409, "OWN_SOURCE_UNCONFIRMED"]);
+  f.state.links = [];
+  assert.equal((await f.put({ accessToken: "token-next" })).status, 200);
+  assert.deepEqual([f.station.userId, f.rt.channelOnboarding.getSourceCatalogue().verified], ["1", true]);
+});
+
+test("已核实的普通站提升为自营时也不能更换管理员账号", async (t) => {
+  const f = await ownStationFixture(t);
+  await f.archive();
+  const station = await f.rt.store.add({ type: "newapi", baseUrl: "https://promote.test", accessToken: "token-next" }, {
+    verifiedIdentity: { provider: "newapi", baseUrl: "https://promote.test", accountId: "1" },
+  });
+  const fields = { isOwn: true, accessToken: "token-other-account", userId: "28" };
+  const result = await (await f.testRead({ stationId: station.id, ...fields })).json();
+  assert.deepEqual([result.ok, result.code, result.expectedAccountId, result.actualAccountId], [false, "OWN_ACCOUNT_MISMATCH", "1", "28"]);
+  const response = await f.put({ ...fields, confirmNewOwnStation: true }, station.id);
+  const body = await response.json();
+  assert.deepEqual([response.status, body.code, body.expectedAccountId, body.actualAccountId], [409, "OWN_ACCOUNT_MISMATCH", "1", "28"]);
+  assert.deepEqual([station.isOwn, station.accessToken], [false, "token-next"]);
+  assert.equal((await f.put({ isOwn: true, confirmNewOwnStation: true }, station.id)).status, 200);
+});
+
+test("归档的普通站点无法分两次提升以绕过同址恢复限制", async (t) => {
+  const f = await ownStationFixture(t);
+  await f.archive();
+  const ordinary = await f.rt.store.add({ type: "newapi", baseUrl: "https://OWN.test", accessToken: "token-next" });
+  await f.archive(ordinary.id);
+  const archivedAt = ordinary.archivedAt, callCount = f.state.calls.length;
+  await assert.rejects(f.rt.store.update(ordinary.id, { isOwn: true }), { code: "OWN_STATION_RESTORE_REQUIRED" });
+  const first = await f.put({ isOwn: true }, ordinary.id);
+  assert.deepEqual([first.status, (await first.json()).code], [409, "OWN_STATION_RESTORE_REQUIRED"]);
+  const combined = await f.put({ isOwn: true, archived: false, confirmNewOwnStation: true }, ordinary.id);
+  const conflict = await combined.json();
+  assert.deepEqual([combined.status, conflict.code, conflict.archivedStations[0].id], [409, "OWN_STATION_ARCHIVED_EXISTS", f.station.id]);
+  assert.deepEqual([ordinary.isOwn, ordinary.archivedAt, f.state.calls.length], [false, archivedAt, callCount]);
+});
+
+test("自营站点真实落库和后续普通请求沿用已验证的干净地址和用户 ID", async (t) => {
+  const f = await ownStationFixture(t);
+  await f.archive();
+  f.state.requireUserId = true;
+  const input = { name: "新自营站", type: "newapi", isOwn: true, accessToken: "token-next", confirmNewOwnStation: true };
+  for (const suffix of ["?query=1", "#hash"]) {
+    const invalid = await f.post({ ...input, baseUrl: `https://new-own.test/${suffix}` });
+    assert.deepEqual([invalid.status, (await invalid.json()).code], [400, "INVALID_BASE_URL"]);
+  }
+  const response = await f.post({ ...input, baseUrl: "https://new-own.test/?" });
+  assert.equal(response.status, 200);
+  const { station } = await response.json();
+  const saved = f.state.documents.find((doc) => doc.id === station.id);
+  assert.deepEqual([saved.baseUrl, saved.userId], ["https://new-own.test", "1"]);
+  assert.equal((await queryOwnChannels(saved))[0].id, 7);
+  assert.equal(f.state.calls.at(-1).userId, "1");
+  await f.archive(station.id);
+  // 模拟上一版保留下来的空查询分隔符与空用户 ID。
+  Object.assign(f.station, { baseUrl: "https://own.test/?", userId: "" });
+  const restored = await f.put({ archived: false, accessToken: "token-next", userId: "" });
+  assert.equal(restored.status, 200);
+  assert.deepEqual([f.station.baseUrl, f.station.userId, f.rt.channelOnboarding.getSourceCatalogue().stale], ["https://own.test", "1", false]);
+});
+
+test("历史双活拒绝编辑和恢复其他自营站，归档或删除可以收敛", async (t) => {
+  const f = await ownStationFixture(t);
+  const duplicate = { ...f.station, id: "legacy-duplicate" };
+  const archived = { ...f.station, id: "legacy-archived", archivedAt: new Date().toISOString() };
+  f.rt.store.data.stations.push(duplicate, archived);
+  assert.equal(f.rt.channelOnboarding.getSourceCatalogue().verified, false);
+  assert.deepEqual((await (await f.list()).json()).ownStationConflict,
+    { code: "OWN_STATION_ALREADY_EXISTS", stationIds: [f.station.id, duplicate.id] });
+  const edit = await f.put({ cnyPerUsd: 3 });
+  assert.deepEqual([edit.status, (await edit.json()).code], [409, "OWN_STATION_ALREADY_EXISTS"]);
+  await assert.rejects(f.rt.store.restore(archived.id), { code: "OWN_STATION_ALREADY_EXISTS" });
+  assert.equal((await f.archive(duplicate.id)).status, 200);
+  assert.ok(duplicate.archivedAt);
+  assert.equal((await (await f.list()).json()).ownStationConflict, undefined);
+  assert.equal(f.rt.channelOnboarding.getSourceCatalogue().verified, true);
+  f.rt.store.data.stations.push({ ...f.station, id: "legacy-remove" });
+  assert.equal(await f.rt.store.remove("legacy-remove"), true);
+  assert.equal(f.rt.channelOnboarding.getSourceCatalogue().verified, true);
 });
 
 test("上游（不是自营站点）换了地址：旧站每天的花费和读取状态清掉重读；只改名字、地址只是写法不同不清", async () => {
@@ -628,12 +942,15 @@ test("PUT 渠道 Key 读取服务配置（K2a）：令牌太弱报 400，响应�
     commit: async () => {}, rollback: async () => {}, release() {} }) };
   const store = new Store(pool);
   const station = await store.add({ type: "newapi", baseUrl: "https://own.test", isOwn: true, accessToken: "pat" });
-  const rt = { store, history: { predict: () => null, sparkline: () => [], usedSince: () => 0, dailySpendView: () => ({ state: "pending", days: [] }), setDailySpend() {} } };
+  const cache = new Map([[station.id, {}], ["another", {}]]), inflight = new Map(cache);
+  const rt = { store, _keyAgentIdentifyCache: cache, _keyAgentIdentifyInflight: inflight, _keyAgentIdentifyGeneration: 3,
+    history: { predict: () => null, sparkline: () => [], usedSince: () => 0, dailySpendView: () => ({ state: "pending", days: [] }), setDailySpend() {} } };
   const send = (body) => PUT(new Request("https://local.test/api/stations/one", { method: "PUT", body: JSON.stringify(body) }), rt, { id: station.id });
   const weak = await send({ keyAgentUrl: "https://own.test/key-agent", keyAgentSecret: "too-short" });
   assert.equal(weak.status, 400);
   assert.equal((await weak.json()).code, "SECRET_TOO_SHORT");
   assert.equal(station.keyAgentSecret, "", "没有写进去");
+  assert.deepEqual([rt._keyAgentIdentifyGeneration, cache.has(station.id), inflight.has(station.id)], [3, true, true]);
   const strong = "K7m2-xP9q" + "R4t".repeat(10);
   const ok = await send({ keyAgentUrl: "https://own.test/key-agent", keyAgentSecret: strong });
   assert.equal(ok.status, 200);
@@ -642,4 +959,92 @@ test("PUT 渠道 Key 读取服务配置（K2a）：令牌太弱报 400，响应�
   assert.equal(body.station.hasKeyAgentSecret, true);
   assert.equal("keyAgentSecret" in body.station, false, "令牌不回传");
   assert.equal(station.keyAgentSecret, strong, "库里是明文（加密在 Store 落库那一层）");
+  assert.deepEqual([rt._keyAgentIdentifyGeneration, [...cache.keys()], [...inflight.keys()]], [4, ["another"], ["another"]]);
+  await send({ keyAgentUrl: station.keyAgentUrl, keyAgentSecret: strong });
+  assert.equal(rt._keyAgentIdentifyGeneration, 4);
+});
+
+test("双并发创建自营站只有一个提交，未命名时保存默认名称", async (t) => {
+  const f = await ownStationFixture(t);
+  await f.archive();
+  const input = { type: "newapi", isOwn: true, accessToken: "token-empty", confirmNewOwnStation: true };
+  const responses = await Promise.all([
+    f.post({ ...input, baseUrl: "https://own2.test" }),
+    f.post({ ...input, baseUrl: "https://own3.test", name: " " }),
+  ]);
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
+  assert.equal((await responses.find((r) => r.status === 409).json()).code, "OWN_STATION_ALREADY_EXISTS");
+  const active = f.rt.store.list().filter((station) => station.isOwn);
+  assert.equal(active.length, 1);
+  assert.equal(active[0].name, "自营站点");
+  const winner = (await responses.find((r) => r.status === 200).json()).station.id;
+  assert.equal(active[0].id, winner);
+  assert.deepEqual([f.state.catalogue.ownStationId, f.state.catalogue.ownSource.stationId], [winner, winner]);
+  const current = f.rt.channelOnboarding.getSourceCatalogue();
+  // verified 同时校验内存目录的 ownStationId 和当前在用站。
+  assert.deepEqual([current.verified, current.ownSource.stationId], [true, winner]);
+});
+
+test("仅有渠道健康操作的来源凭证时仍能原位恢复，其他管理员被拒绝", async (t) => {
+  const f = await ownStationFixture(t);
+  await f.archive();
+  const { rt, state, station } = f;
+  state.rules = [];
+  state.catalogue = null;
+  state.links = [];
+  state.namespaces = [];
+  state.oldTokenExpired = true;
+  const query = rt.pool.query.bind(rt.pool);
+  rt.pool.query = async (sql, args) => {
+    if (sql.includes("FROM group_pricing_revisions")) {
+      return [sql.includes("FROM channel_health_actions") && args[3] === station.id
+        ? [{ own_namespace_key: f.ownSource.namespaceKey }] : []];
+    }
+    if (sql.includes("AS has_history")) return [[{ has_history: 1 }]];
+    return query(sql, args);
+  };
+  rt.channelOnboarding = await createChannelOnboardingModule(rt).load();
+  const withoutRestore = await f.put({ accessToken: "token-next" });
+  assert.deepEqual([withoutRestore.status, (await withoutRestore.json()).code], [409, "OWN_STATION_RESTORE_REQUIRED"]);
+  const mismatch = await f.put({ archived: false, accessToken: "token-other-account" });
+  assert.deepEqual([mismatch.status, (await mismatch.json()).code], [409, "OWN_ACCOUNT_MISMATCH"]);
+  const restored = await f.put({ archived: false, accessToken: "token-next" });
+  assert.equal(restored.status, 200);
+  assert.equal(station.archivedAt, null);
+  assert.equal(station.accessToken, "token-next");
+});
+
+test("归档、原令牌恢复和原位换令牌只清该来源的识别缓存", async (t) => {
+  const f = await ownStationFixture(t);
+  const { rt, station } = f;
+  const runOnce = t.mock.fn(async () => { throw new Error("sync unavailable"); });
+  rt.userOps = { runOnce };
+  const invalidate = rt.reconciliation.invalidateSources = t.mock.fn();
+  const cacheFields = ["_keyAgentIdentifyCache", "_keyAgentIdentifyInflight", "_keyAgentReachability"];
+  const seed = () => {
+    for (const field of cacheFields) rt[field] = new Map([[station.id, "old"], ["other", "keep"]]);
+    rt._modelsPage = { error: "old" };
+    rt._modelsSeries = new Map();
+  };
+  const check = () => {
+    for (const field of cacheFields) assert.deepEqual([...rt[field]], [["other", "keep"]]);
+    assert.equal(rt._modelsPage, undefined);
+    assert.equal(rt._modelsSeries, undefined);
+  };
+  seed();
+  const generation = rt._keyAgentIdentifyGeneration || 0;
+  assert.equal((await f.put({ name: "自营" })).status, 200);
+  assert.equal(rt._keyAgentIdentifyCache.get(station.id), "old");
+  assert.equal((await f.archive()).status, 200);
+  check();
+  seed();
+  assert.equal((await f.put({ archived: false })).status, 200);
+  check();
+  assert.equal(station.accessToken, "token-old");
+  assert.equal(runOnce.mock.callCount(), 1);
+  seed();
+  assert.equal((await f.put({ accessToken: "token-next" })).status, 200);
+  check();
+  assert.equal(rt._keyAgentIdentifyGeneration, generation + 3);
+  assert.ok(invalidate.mock.callCount() >= 3);
 });

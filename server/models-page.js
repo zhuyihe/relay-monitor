@@ -3,6 +3,7 @@
 // /api/data/flow（近 7 个整天的模型 × 渠道，同一个读法）、/api/perf-metrics/summary（成功率）。渠道绑在哪个上游用现在的绑定（channelProfit 那一份对应），
 // 上游还能撑几天用上游监控现成的（余额预测 + balanceViewOf），不另读上游。流量占比、成功率读不到时那几列写「—」「读不到」，其余照常。
 // 抽屉再多读：这个模型的成功率时间序列（自营站点 1 个请求，缓存 10 分钟）、各上游的价目表（上游自己的 /api/pricing，缓存 1 小时，不读自营站点）。
+import { selectOwnStation } from "./stations.js";
 import { businessTimeZone } from "../lib/business-time.js";
 import { rateSnapshotOf } from "../lib/profit.js";
 import { queryOwnPerfSeries, queryOwnPerfSummary } from "../lib/providers.js";
@@ -23,7 +24,6 @@ export const MODELS_TTL_MS = 10 * 60000;
 export const MODELS_FAIL_TTL_MS = 2 * 60000;
 const SERIES_KEEP = 24; // 最多留几个模型的成功率序列（抽屉点过的）
 
-const ownOf = (rt) => rt.store?.list?.().find((station) => station.isOwn && station.type === "newapi" && !station.archivedAt) || null;
 
 // 一个上游余额还能撑几天（上游监控现成的：余额预测 + balanceViewOf，和上游列表、日报同一套）。
 // days：有限数字是可用天数，null 是算不出；noSpend：近期没有花费（可用天数无限）；固定成本的上游没有余额，不写（days: null）
@@ -90,7 +90,8 @@ async function read(rt, own, now, tz, rate, refresh) {
 
 // 整页（带抽屉要的）：10 分钟内不重读；同一时间来几个请求只读一次；读失败的 2 分钟内不重读（直接给同一个错），被额度、断路拦下的不记
 async function modelsData(rt, { now = Date.now(), refresh = false } = {}) {
-  const own = ownOf(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return { conflict };
   if (!own) return { unset: true };
   const tz = businessTimeZone();
   const rate = rateSnapshotOf(own).cnyPerUsd;
@@ -115,7 +116,7 @@ async function modelsData(rt, { now = Date.now(), refresh = false } = {}) {
 
 async function context(rt, options) {
   const data = await modelsData(rt, options);
-  if (data.unset) return data;
+  if (data.unset || data.conflict) return data;
   let headroom;
   try { headroom = await data.projectHeadroom?.(options?.now ?? Date.now()); } catch (error) {
     console.debug("models-headroom", error?.code || "user-directory");
@@ -125,7 +126,7 @@ async function context(rt, options) {
 
 export async function modelsPage(rt, options) {
   const ctx = await context(rt, options);
-  return ctx.unset ? { unset: true } : ctx.payload;
+  return ctx.unset || ctx.conflict ? ctx : ctx.payload;
 }
 
 // 一个模型的成功率时间序列（近 30 天，缓存 10 分钟）；读不到返回 null
@@ -188,7 +189,7 @@ async function finderOf(rt, ctx, model, detail) {
 export async function modelDetail(rt, name, options = {}) {
   const now = options.now ?? Date.now();
   const ctx = await context(rt, options);
-  if (ctx.unset) return { unset: true };
+  if (ctx.unset || ctx.conflict) return ctx;
   const row = ctx.payload.rows.find((item) => item.name === name);
   const detail = ctx.details.get(name);
   if (!row || !detail) return { notFound: true };

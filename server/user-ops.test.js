@@ -15,6 +15,17 @@ const START = Date.parse("2026-11-01T12:00:00Z");
 const QUOTA_PER_UNIT = 500000;
 const own = { id: "own1", name: "我的站点", isOwn: true, type: "newapi", baseUrl: "https://own.test", accessToken: "tok" };
 
+test("遗留双活时用户运营跳过自动和手动采集", async (t) => {
+  const stations = [own, { ...own, id: "own2" }];
+  const store = new MemoryUserOpsStore();
+  const ops = createUserOps({ store: { list: () => stations } }, { store });
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("双活时不读取任一站点"));
+  assert.deepEqual(await ops.runOnce({ force: true }), { skipped: "no-own" });
+  assert.deepEqual(await ops.refreshLive(), { skipped: "no-own" });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(await Promise.all(stations.map(({ id }) => store.getProgress(id))), [null, null]);
+});
+
 test("用户模型缓存与在途请求按站点和授权版本隔离", async (t) => {
   resetOwnRequestBudget();
   const first = { ...own, authVersion: 1 }, second = { ...first, id: "own2", baseUrl: "https://other.test" };
@@ -1434,4 +1445,25 @@ test("同一视图期间目录单独更新，旧用户页也不能发布缓存",
   await old;
   assert.equal(f.ops.getView(), oldView);
   assert.equal(f.rt._userOpsPageCache, null);
+});
+
+test("轮换自营站立即全量同步，读新站目录失败时不复用旧名单", async (t) => {
+  const f = makeSite(t, [{ id: 1, username: "old-customer", balance: 10, burn: 1 }]);
+  const own1 = { ...own }, own2 = { ...own, id: "own2", accessToken: "new-token" };
+  const stations = [own1];
+  f.rt.store.list = () => stations;
+  await f.ops.runOnce();
+  assert.equal(f.ops.getUsers()[0].username, "old-customer");
+  const oldDirectory = await f.store.getDirectory(own1.id);
+  own1.archivedAt = new Date(f.clock.now).toISOString();
+  stations.push(own2);
+  assert.equal(f.ops.getUsers(), null);
+  f.site.soft = true;
+  f.clock.now += MIN;
+  const out = await f.ops.runOnce();
+  assert.ok(out.backfill, "10 分钟内仍执行新站全量同步");
+  assert.ok(out.errors.some((error) => error.startsWith("users:")));
+  assert.equal(f.ops.getUsers(), null);
+  assert.equal(await f.store.getDirectory(own2.id), null);
+  assert.deepEqual(await f.store.getDirectory(own1.id), oldDirectory);
 });

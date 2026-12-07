@@ -140,7 +140,7 @@ export function PricingTab({
     } catch (err: any) {
       if (mine !== reqSeq.current) return null;
       const e = err as ApiError;
-      if (e.code === "OWN_STATION_UNSET" || describeError(e).category === "unset") {
+      if (e.code === "OWN_STATION_UNSET" || e.code === "OWN_STATION_ALREADY_EXISTS" || describeError(e).category === "unset") {
         onUnconfigured?.();
         return null;
       }
@@ -465,9 +465,17 @@ export function PricingTab({
         </Panel>
       );
     }
+    const errCat = describeError(loadErr.error).category;
+    const isAuthErr = errCat === "auth" || errCat === "permission" || ["ACCESS_TOKEN_SCOPE_DENIED", "ACCESS_TOKEN_LEGACY_RETIRED"].includes(String(loadErr.code || ""));
     return (
       <Panel label={C.tabLabel}>
-        <ErrorState center what={C.loadFailed} error={loadErr.error} onRetry={() => void load(true)} />
+        <ErrorState
+          center
+          what={C.loadFailed}
+          error={loadErr.error}
+          onRetry={() => void load(true)}
+          extra={isAuthErr ? <Button onClick={(e) => onOpenOwnSettings(e.currentTarget)}>{C.ownSettingsBtn}</Button> : undefined}
+        />
       </Panel>
     );
   }

@@ -766,6 +766,9 @@ test("setKeyAgentLastSuccessAt（K2b）：持久化读取服务上一次读成�
   assert.equal(store.get(station.id).keyAgentLastSuccessAtMs, 2000, "更晚的覆盖");
   await store.setKeyAgentLastSuccessAt(station.id, 500);
   assert.equal(store.get(station.id).keyAgentLastSuccessAtMs, 2000, "更早的不覆盖，不会退回去");
+  await store.archive(station.id);
+  await store.setKeyAgentLastSuccessAt(station.id, 3000);
+  assert.equal(store.get(station.id).keyAgentLastSuccessAtMs, 2000, "归档后不写回");
 });
 
 test("accountUse（K2c）：上游账号是不是只给自营站点的渠道用——三个取值之外一律当没回答（null）；新建、更新都认；没带就保持原值", async () => {

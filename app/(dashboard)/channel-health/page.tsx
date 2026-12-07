@@ -5,6 +5,7 @@ import Link from "next/link";
 import { App, Button, Input, Popconfirm, Select, Tooltip } from "antd";
 import { CHANNEL_HEALTH_DEFAULTS, CHANNEL_HEALTH_PENDING_JOB_STATES, CHANNEL_HEALTH_STATE_GROUPS } from "../../../lib/channel-health";
 import { api } from "../../../lib/client";
+import { failureText } from "../../../lib/error-copy";
 import { formatZonedTime } from "../../../lib/format";
 import { visibleInterval } from "../../../lib/visible-interval";
 import { ErrorState, PanelSkeleton } from "../../components/data-state";
@@ -13,6 +14,8 @@ import { Panel } from "../../components/panel";
 import { useShellPage } from "../../components/shell-context";
 import { StatusTag } from "../../components/status";
 import { COPY } from "./copy";
+import { classifyOwnStations, ownStationRestoreLabel } from "../stations/own-station-state";
+import type { OwnStationState } from "../stations/own-station-state";
 import { ChannelHealthActionModal } from "./action-modal";
 import type { ActionModalRequest } from "./action-modal";
 import { ChannelHealthActionsDrawer } from "./actions-drawer";
@@ -67,7 +70,7 @@ export default function ChannelHealthPage() {
   const { message } = App.useApp();
 
   const [bootLoading, setBootLoading] = useState(true);
-  const [ownStations, setOwnStations] = useState<OwnStation[]>([]);
+  const [ownState, setOwnState] = useState<OwnStationState>({ status: "empty" });
   const [ownStationId, setOwnStationId] = useState("");
   const [tz, setTz] = useState<string | undefined>(undefined);
   const [secretsEncrypted, setSecretsEncrypted] = useState(false);
@@ -103,6 +106,8 @@ export default function ChannelHealthPage() {
   const aliveRef = useRef(true);
   const requestSeqRef = useRef(0);
   const loadedPagesRef = useRef(1);
+  const ownStationIdRef = useRef("");
+  ownStationIdRef.current = ownStationId;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -116,15 +121,26 @@ export default function ChannelHealthPage() {
     return () => clearTimeout(id);
   }, [searchText]);
 
-  const loadBoot = useCallback(async () => {
-    setBootLoading(true);
+  const loadBoot = useCallback(async (silent = false, rethrow = false) => {
+    if (!silent) {
+      setBootLoading(true);
+      setLoadError(null);
+    }
     try {
-      const [stationsRes, settingsRes] = await Promise.all([api("/api/stations"), api("/api/settings")]);
+      const [stationsRes, settingsRes] = await Promise.all([api("/api/stations?includeArchived=true&includeUnmonitored=true"), api("/api/settings")]);
       const all: OwnStation[] = Array.isArray(stationsRes) ? stationsRes : stationsRes?.stations || [];
-      const owns = all.filter((s) => s.isOwn && s.type === "newapi" && !s.archivedAt && s.monitorEnabled !== false);
-      if (!aliveRef.current) return;
-      setOwnStations(owns);
-      setOwnStationId((prev) => (prev && owns.some((o) => o.id === prev) ? prev : owns[0]?.id || ""));
+      const classified = classifyOwnStations(all);
+      const nextOwnId = classified.status === "active" ? classified.station.id : "";
+      if (!aliveRef.current) return null;
+      setLoadError(null);
+      setOwnState(classified);
+      if (ownStationIdRef.current !== nextOwnId) {
+        setData(null);
+        setItems([]);
+        setNextCursor(null);
+        setCataloguePending(false);
+        setOwnStationId(nextOwnId);
+      }
       setTz(settingsRes?.tz || undefined);
       setSecretsEncrypted(!!settingsRes?.secretsEncrypted);
       setHasProbeToken(!!settingsRes?.channelHealthHasProbeToken);
@@ -135,10 +151,13 @@ export default function ChannelHealthPage() {
         channelHealthSlowMs: Number(settingsRes?.settings?.channelHealthSlowMs || CHANNEL_HEALTH_DEFAULTS.channelHealthSlowMs),
         channelHealthProbeUserId: settingsRes?.settings?.channelHealthProbeUserId ?? null,
       });
+      return { classified, nextOwnId };
     } catch (err) {
-      if (aliveRef.current) setLoadError(err);
+      if (aliveRef.current && !silent) setLoadError(err);
+      if (rethrow) throw err;
+      return null;
     } finally {
-      if (aliveRef.current) setBootLoading(false);
+      if (aliveRef.current && !silent) setBootLoading(false);
     }
   }, []);
 
@@ -159,7 +178,7 @@ export default function ChannelHealthPage() {
   );
 
   const loadList = useCallback(
-    async (cursor?: string | null, silent = false, preservePages = false) => {
+    async (cursor?: string | null, silent = false, preservePages = false, rethrow = false) => {
       if (!ownStationId) return;
       const seq = ++requestSeqRef.current;
       if (cursor) setLoadingMore(true);
@@ -208,12 +227,20 @@ export default function ChannelHealthPage() {
         setNextCursor(pageCursor);
       } catch (err: any) {
         if (!aliveRef.current || seq !== requestSeqRef.current) return;
-        if (err?.code === "CATALOGUE_UNVERIFIED" || err?.status === 409) {
+        if (err?.status === 404 || err?.code === "OWN_STATION_ALREADY_EXISTS") {
+          void loadBoot(true).then((booted) => {
+            if (!booted && aliveRef.current) setLoadError(err);
+          });
+          if (rethrow) throw err;
+          return;
+        }
+        if (err?.code === "CATALOGUE_UNVERIFIED") {
           setCataloguePending(true);
           setLoadError(null);
         } else {
           setLoadError(err);
         }
+        if (rethrow) throw err;
       } finally {
         if (aliveRef.current && seq === requestSeqRef.current) {
           setLoading(false);
@@ -221,15 +248,17 @@ export default function ChannelHealthPage() {
         }
       }
     },
-    [ownStationId, buildListQuery],
+    [ownStationId, buildListQuery, loadBoot],
   );
 
   useEffect(() => {
-    if (!ownStationId) return;
+    if (!ownStationId) {
+      return visibleInterval(() => void loadBoot(true), POLL_MS);
+    }
     loadedPagesRef.current = 1;
     loadList(null, false, false);
     return visibleInterval(() => loadList(null, true, true), POLL_MS);
-  }, [ownStationId, loadList]);
+  }, [ownStationId, loadList, loadBoot]);
 
   const handleEnableNow = useCallback(async () => {
     try {
@@ -368,18 +397,6 @@ export default function ChannelHealthPage() {
   const headingExtra = useMemo(
     () => (
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        {ownStations.length > 1 && (
-          <Select
-            size="small"
-            value={ownStationId}
-            style={{ width: 150 }}
-            options={ownStations.map((s) => ({ value: s.id, label: s.name || s.baseUrl || s.id }))}
-            onChange={(v) => {
-              setOwnStationId(v);
-              setUpstreamFilter("");
-            }}
-          />
-        )}
         {drainableCount > 0 && (
           <Button size="small" danger loading={loadingDrainTargets} onClick={() => void handleOpenDrainFromToolbar()}>
             {COPY.actions.drainToolbarBtn(drainableCount)}
@@ -402,8 +419,6 @@ export default function ChannelHealthPage() {
       </div>
     ),
     [
-      ownStations,
-      ownStationId,
       drainableCount,
       restorableCount,
       loadingDrainTargets,
@@ -414,11 +429,16 @@ export default function ChannelHealthPage() {
   );
 
   const handleRefresh = useCallback(async () => {
-    if (!ownStationId) return;
-    // 手动刷新时顺带触发一次渠道目录同步，让新增、改名或删除的渠道立即更新
-    await api("/api/channel-onboarding/sync", { method: "POST" }).catch(() => {});
-    await loadList(null, false, true);
-  }, [ownStationId, loadList]);
+    const booted = await loadBoot(true, true);
+    const activeId = booted?.nextOwnId || "";
+    if (!activeId) return;
+    // 手动刷新时顺带触发一次渠道目录同步，让新增、改名或删除的渠道立即更新；接口顶层 error/errorCode 为业务失败，先交给外壳提示
+    const syncRes = await api("/api/channel-onboarding/sync", { method: "POST" });
+    if (syncRes?.error) {
+      throw Object.assign(new Error(syncRes.error), { code: syncRes.errorCode || "SYNC_FAILED" });
+    }
+    if (activeId === ownStationId) await loadList(null, false, true, true);
+  }, [ownStationId, loadBoot, loadList]);
 
   useShellPage({
     asOf: data?.asOf ?? null,
@@ -426,8 +446,8 @@ export default function ChannelHealthPage() {
     layout: "viewport",
     autoRefreshMs: POLL_MS,
     subtitle: COPY.pageSubtitle(settings.channelHealthEnabled, settings.channelHealthIntervalMinutes),
-    headingExtra,
-    onRefresh: ownStationId ? handleRefresh : undefined,
+    headingExtra: ownState.status === "active" ? headingExtra : undefined,
+    onRefresh: handleRefresh,
   });
 
   const summary = data?.summary || {};
@@ -464,7 +484,53 @@ export default function ChannelHealthPage() {
 
   if (bootLoading) return <PanelSkeleton lines={6} />;
 
-  if (!ownStations.length) {
+  if (loadError && !ownStationId) {
+    return (
+      <Panel>
+        <ErrorState what={COPY.loadFailed} error={loadError} onRetry={() => void loadBoot()} retrying={bootLoading} center />
+      </Panel>
+    );
+  }
+
+  if (ownState.status === "conflict") {
+    return (
+      <Panel>
+        <div className="jy-state jy-state--center">
+          <h3>{COPY.conflictOwnTitle}</h3>
+          <p className="jy-caption">{COPY.conflictOwnDesc}</p>
+          <div className="actions">
+            <Link href="/stations">
+              <Button type="primary">{COPY.manageStationsBtn}</Button>
+            </Link>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+
+  if (ownState.status === "archived") {
+    const multi = ownState.stations.length > 1;
+    return (
+      <Panel>
+        <div className="jy-state jy-state--center">
+          <h3>{COPY.archivedOwnTitle}</h3>
+          <p className="jy-caption">{COPY.archivedOwnDesc}</p>
+          <div className="actions" style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" }}>
+            {ownState.stations.map((s) => (
+              <Link key={s.id} href={`/stations?edit=${encodeURIComponent(s.id)}&restore=1&focus=accessToken`}>
+                <Button type="primary">{COPY.restoreOwnBtn(ownStationRestoreLabel(s, multi))}</Button>
+              </Link>
+            ))}
+            <Link href="/stations">
+              <Button>{COPY.manageStationsBtn}</Button>
+            </Link>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+
+  if (!ownStationId) {
     return (
       <Panel>
         <div className="jy-state jy-state--center">
@@ -523,7 +589,7 @@ export default function ChannelHealthPage() {
           <div className="jy-state jy-state--center">
             <p className="jy-caption">{COPY.cataloguePending}</p>
             <div className="actions">
-              <Button onClick={handleRefresh}>刷新</Button>
+              <Button onClick={() => void handleRefresh().catch((e) => message.error(failureText(COPY.loadFailed, e)))}>刷新</Button>
             </div>
           </div>
         </Panel>

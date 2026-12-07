@@ -1,15 +1,23 @@
 // PUT /api/stations/:id（编辑）+ DELETE /api/stations/:id（删除）——对应 v1 server.js 同名路由
 import { withAuth, json } from "../../../../lib/api.js";
 import { STATION_TYPES } from "../../../../lib/providers.js";
-import { errorText } from "../../../../lib/error-copy.js";
-import { redact } from "../../../../server/stations.js";
+import { redact, stationWriteError } from "../../../../server/stations.js";
+import { saveStationWithCatalogue } from "../../../../server/channel-onboarding.js";
 import { refreshStation } from "../../../../server/refresh.js";
 import { purgeStation } from "./purge.js";
-import { forgetOwnLog } from "../../../../server/own-log-store.js";
-import { forgetUserOps } from "../../../../server/user-ops.js";
 import { forgetUpstreamSpend } from "../../../../server/upstream-spend.js";
 import { sameEndpoint } from "../../../../lib/endpoint.js";
 import { consumeTestedSub2Session } from "../../../../server/tested-sub2-sessions.js";
+
+function invalidateOwnSource(rt, id) {
+  rt._keyAgentIdentifyGeneration = (rt._keyAgentIdentifyGeneration || 0) + 1;
+  rt._keyAgentIdentifyCache?.delete(id);
+  rt._keyAgentIdentifyInflight?.delete(id);
+  rt._keyAgentReachability?.delete(id);
+  delete rt._modelsPage;
+  delete rt._modelsSeries;
+  rt.reconciliation?.invalidateSources?.();
+}
 
 async function updateStation(request, rt, params) {
   const b = (await request.json().catch(() => null)) || {};
@@ -19,30 +27,31 @@ async function updateStation(request, rt, params) {
     return json({ error: "请选上游类型", code: "UNSUPPORTED_UPSTREAM_TYPE" }, 400);
   // 保存时原地改的是同一个对象，比较地址要先把旧地址记下来（审核 #123 第二轮中-2）
   const previous = rt.store.get(params.id);
-  const before = previous ? { isOwn: !!previous.isOwn, baseUrl: previous.baseUrl, type: previous.type, authVersion: previous.authVersion } : null;
-  let s;
+  if (!previous) return json({ error: "找不到这个上游", code: "UPSTREAM_NOT_FOUND" }, 404);
+  const before = { ...previous };
+  let s, cataloguePublished;
   try {
-    consumeTestedSub2Session(rt, b, { type: b.type ?? previous?.type, baseUrl: b.baseUrl ?? previous?.baseUrl, stationId: params.id });
-    s = await rt.store.update(params.id, b, options);
+    consumeTestedSub2Session(rt, b, { type: b.type ?? before.type, baseUrl: b.baseUrl ?? before.baseUrl, stationId: params.id });
+    ({ station: s, cataloguePublished } = await saveStationWithCatalogue(rt, b, before, options));
   } catch (error) {
-    if (["AUTHORIZATION_CHANGED", "RESOURCE_CHANGED", "SECRET_TOO_SHORT", "SECRET_TOO_WEAK", "KEY_AGENT_URL_NOT_HTTPS", "INVALID_SUB2_SESSION"].includes(error.code)) return json({ error: error.message, code: error.code }, 400);
-    // 换了地址却没重新填密钥（db/store.js updateLocked）
-    if (error.code === "ENDPOINT_CHANGED_SECRET_REQUIRED") return json({ error: errorText(error), code: error.code }, 400);
-    throw error;
+    const { body, status } = stationWriteError(error);
+    return json(body, status);
   }
   if (!s) return json({ error: "找不到这个上游", code: "UPSTREAM_NOT_FOUND" }, 404);
-  if (before && (before.baseUrl !== s.baseUrl || before.type !== s.type || before.authVersion !== s.authVersion)) {
+  if (before.baseUrl !== s.baseUrl || before.type !== s.type || before.authVersion !== s.authVersion) {
     rt._upstreamPricing?.invalidate?.(params.id);
   }
   rt._ownAuditCache?.clear();
-  // 自营站点换了地址：整站日志的进度和桶是旧站的，清掉从头读（应付成本 V1）
-  if (before?.isOwn && s.isOwn && !sameEndpoint(before.baseUrl, s.baseUrl)) { await forgetOwnLog(rt, s.id); await forgetUserOps(rt, s.id); }
+  if (s.isOwn && (before.archivedAt !== s.archivedAt || before.accessToken !== s.accessToken || before.userId !== s.userId
+    || before.keyAgentUrl !== s.keyAgentUrl || before.keyAgentSecret !== s.keyAgentSecret)) {
+    invalidateOwnSource(rt, s.id);
+  }
   // 上游换了地址：旧站的每天花费不是新站的，清掉重读
-  if (before && !before.isOwn && !s.isOwn && !sameEndpoint(before.baseUrl, s.baseUrl)) await forgetUpstreamSpend(rt, s.id);
+  if (!before.isOwn && !s.isOwn && !sameEndpoint(before.baseUrl, s.baseUrl)) await forgetUpstreamSpend(rt, s.id);
   rt._ownCache?.clear();
-  delete rt._ownChannelsCache;
+  if (!cataloguePublished) delete rt._ownChannelsCache;
   delete rt._ownUsersCache;
-  refreshStation(rt, s).catch(() => {});
+  if (!s.isOwn || cataloguePublished) refreshStation(rt, s).catch(() => {});
   // 系统自己试读一次（身份、完整账单、时区），不让人去点「测试读取」
   rt.autoVerify?.verifySoon(s);
   return json({ station: redact(rt, s) });
@@ -71,6 +80,7 @@ export const DELETE = withAuth(async (request, rt, params) => {
 
   const station = await rt.store.archive(params.id);
   const ok = !!station;
+  if (station?.isOwn) invalidateOwnSource(rt, station.id);
   rt._ownCache?.clear();
   rt._ownAuditCache?.clear();
   delete rt._ownChannelsCache;

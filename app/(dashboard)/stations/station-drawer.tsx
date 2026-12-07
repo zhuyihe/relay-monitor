@@ -12,7 +12,7 @@ import { testReadText, workflowActionMeta } from "../../../lib/workflow-actions"
 import { describeError, failureText, requiredText } from "../../../lib/error-copy";
 import { formatRate, formatSellPrice, RATE_UNSET_PARITY, SELL_PRICE_UNSET } from "../../../lib/format";
 import { stationDisplayName } from "../../../lib/overview-actions";
-import { CREDENTIAL_FIELDS, credentialFieldOf, SECRET_FIELD_TEXT, UPSTREAM_FORM_TEXT, UPSTREAM_SECRET_FIELDS } from "../../../lib/channel-onboarding.js";
+import { CREDENTIAL_FIELDS, credentialFieldOf, onboardingBaseUrl, SECRET_FIELD_TEXT, UPSTREAM_FORM_TEXT, UPSTREAM_SECRET_FIELDS } from "../../../lib/channel-onboarding.js";
 import { Dirty } from "../../components/data-state";
 import { useDrawerEscape } from "../../components/drawer-escape";
 import { ErrorDetail } from "../../components/error-detail";
@@ -28,11 +28,13 @@ import {
   TYPES_MISSING_TEXT,
 } from "./model";
 import type { ConnectionTestResult } from "./model";
+import { formatOwnStationError, ownStationRestoreLabel } from "./own-station-state";
+import type { ArchivedOwnStationSummary } from "./own-station-state";
 
 export type StationDrawerHandle = {
   // trigger：关闭后把焦点还给它（名称链接、编辑按钮、更多菜单按钮）
-  // own：设置自营站点（只在自营业务页用）；不给就是上游（地址 + 令牌，其余在「更多设置」）；focus：打开后停在读取服务地址或令牌那一栏
-  open: (station: any | null, trigger?: HTMLElement | null, options?: { own?: boolean; focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => void;
+  // own：设置自营站点；restore：恢复已归档的自营站点并更新令牌；focus：打开后停在指定输入栏
+  open: (station: any | null, trigger?: HTMLElement | null, options?: { own?: boolean; restore?: boolean; focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => void;
 };
 
 // 参与“有未保存的修改”判断的字段；密钥框初始为空，输入即算修改
@@ -83,6 +85,19 @@ const COPY = Object.freeze({
   typeAuto: "自动识别",
   detecting: "正在认这个上游",
   ownTitle: "设置自营站点",
+  ownRestoreTitle: (name: string) => `恢复自营站点「${name}」`,
+  ownRestoreSave: "恢复并保存",
+  ownRestoreDone: (name: string) => `已恢复自营站点「${name}」`,
+  ownRestoreBannerTitle: "正在恢复已归档的自营站点",
+  ownRestoreBannerDesc: "保存后会沿用这个自营站点原有的渠道绑定、渠道健康监测、定价历史与日志记录；如果令牌已过期，请在下方填入新令牌并先测试读取。",
+  ownBaseUrlLockedHint: "已保存的自营站点不能直接修改地址；要切换其他自营站点，请先在「上游资源」归档当前自营站点。",
+  ownArchivedExistsTitle: "这个地址已有已归档的自营站点",
+  ownArchivedExistsDesc: "直接新建会丢失原自营站点的渠道绑定、监测配置和历史记录；请改为恢复原自营站点并更新令牌。",
+  ownArchiveConflictTitle: "已有已归档的自营站点",
+  ownArchiveConflictDesc: "如果只是换令牌或误归档，请恢复原自营站点；继续新建会作为独立的自营站点记录，旧历史仍留在原自营站点。",
+  switchToRestoreBtn: (name: string) => `改为恢复「${name}」并更新令牌`,
+  confirmNewOwnBtn: "仍要新增独立自营站点",
+  loadArchivedFailed: "读不到已归档的自营站点信息，请稍后再试",
   // 分区
   basics: "基本信息",
   login: "登录信息",
@@ -190,6 +205,8 @@ export function StationDrawer({
   useEffect(() => { onOpenChange?.(open); }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const [editing, setEditing] = useState<any>(null); // null = 新增
   const [ownMode, setOwnMode] = useState(false); // 设置自营站点（自营业务页打开）
+  const [restoreMode, setRestoreMode] = useState(false); // 恢复已归档的自营站点
+  const [ownConflict, setOwnConflict] = useState<{ code: "OWN_STATION_ARCHIVED_EXISTS" | "OWN_STATION_ARCHIVE_CONFLICT"; stations: ArchivedOwnStationSummary[] } | null>(null);
   const [needUserId, setNeedUserId] = useState(false); // 认出是 New API 站点、还缺用户 ID
   // 加上游：离开令牌栏就试读一次，读到了才能新增（detectedKey 是读的时候的地址 + 令牌 + 用户 ID，改了就作废）
   const [detecting, setDetecting] = useState(false);
@@ -208,10 +225,14 @@ export function StationDrawer({
   const [dirty, setDirty] = useState(false);
   const initialSnapshot = useRef("");
   const triggerRef = useRef<HTMLElement | null>(null);
+  const switchSeqRef = useRef(0);
   // forceRender 让表单在首次打开前就挂好（setFieldsValue 才有对象），但服务端渲染不出 Portal；
   // 挂载后再渲染抽屉，避免 hydration 不一致
   const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
+  useEffect(() => {
+    setMounted(true);
+    return () => { switchSeqRef.current += 1; };
+  }, []);
 
   const formType = Form.useWatch("type", form);
   const typedAccessToken = Form.useWatch("accessToken", form);
@@ -227,15 +248,19 @@ export function StationDrawer({
   const needsFor = (type: string): string[] => types.find((item) => item.value === type)?.needs || [];
   const fieldsFor = (type: string): string[] => (type === "sub2api" ? [...needsFor(type), "refreshToken"] : needsFor(type));
 
-  const openDrawer = (station: any | null, trigger?: HTMLElement | null, options?: { own?: boolean; focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => {
+  const openDrawer = (station: any | null, trigger?: HTMLElement | null, options?: { own?: boolean; restore?: boolean; focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => {
     if (!types.length) {
       message.warning(TYPES_MISSING_TEXT);
       return;
     }
+    switchSeqRef.current += 1;
     triggerRef.current = trigger || null;
     setEditing(station || null);
     const own = !!station?.isOwn || !!options?.own;
+    const restoring = !!station && own && (!!options?.restore || !!station.archivedAt);
     setOwnMode(own);
+    setRestoreMode(restoring);
+    setOwnConflict(null);
     setNeedUserId(false);
     setDetected(null);
     setDetectedKey(null);
@@ -295,6 +320,7 @@ export function StationDrawer({
         setTestedSessionId(null);
         setTestedFingerprint(null);
       }
+      setOwnConflict(null);
     }
     // 读取服务地址/令牌不影响上游本身的连接指纹，改了以后只清掉它自己那条结果，不动主结果
     if (("keyAgentUrl" in changed || "keyAgentSecret" in changed) && connectionTest?.keyAgent) {
@@ -303,7 +329,10 @@ export function StationDrawer({
     setDirty(snapshotOf(all, purchases) !== initialSnapshot.current);
   };
 
-  const close = () => setOpen(false);
+  const close = () => {
+    switchSeqRef.current += 1;
+    setOpen(false);
+  };
   const requestClose = () => {
     if (saving) return;
     if (!dirty) return close();
@@ -372,18 +401,58 @@ export function StationDrawer({
         payload.keyAgentSecret = String(values.keyAgentSecret || "").trim();
       }
       const result = await api("/api/stations/test", { body: payload });
-      setConnectionTest(result.ok ? result : { ok: false, issue: resultIssue(result) });
+      if (result.ok) {
+        setConnectionTest(result);
+      } else {
+        const issue = resultIssue(result);
+        const detail = formatOwnStationError(result);
+        setConnectionTest({ ok: false, issue: detail ? { ...issue, text: `${issue.text}（${detail}）` } : issue });
+      }
       setTestedSessionId(result.ok && result.testedSessionId ? String(result.testedSessionId) : null);
       setTestedFingerprint(fingerprint);
     } catch (e: any) {
-      setConnectionTest({ ok: false, issue: resultIssue(e) });
+      const issue = resultIssue(e);
+      const detail = formatOwnStationError(e);
+      setConnectionTest({ ok: false, issue: detail ? { ...issue, text: `${issue.text}（${detail}）` } : issue });
       setTestedFingerprint(fingerprint);
     } finally {
       setTesting(false);
     }
   };
 
-  const onSave = async () => {
+  const switchToRestoreArchived = async (archivedId: string) => {
+    const seq = ++switchSeqRef.current;
+    const currentBaseUrl = onboardingBaseUrl(form.getFieldValue("baseUrl"));
+    const typedTokenNow = String(form.getFieldValue("accessToken") || "").trim();
+    const typedUserIdNow = String(form.getFieldValue("userId") || "").trim();
+    try {
+      const res = await api("/api/stations?includeArchived=true&includeUnmonitored=true");
+      if (seq !== switchSeqRef.current) return;
+      const full = (res?.stations || []).find((s: any) => s.id === archivedId);
+      if (!full) {
+        message.error(COPY.loadArchivedFailed);
+        return;
+      }
+      const sameSite = Boolean(currentBaseUrl && currentBaseUrl === onboardingBaseUrl(full.baseUrl));
+      openDrawer(full, triggerRef.current, { own: true, restore: true, focus: "accessToken" });
+      // 只在规范化地址完全相同时沿用刚才输入的令牌与用户 ID，避免把别的站点令牌发给归档站点
+      if (sameSite && (typedTokenNow || typedUserIdNow)) {
+        const nextValues = {
+          ...form.getFieldsValue(true),
+          ...(typedTokenNow ? { accessToken: typedTokenNow } : {}),
+          ...(typedUserIdNow ? { userId: typedUserIdNow } : {}),
+        };
+        form.setFieldsValue(nextValues);
+        const fp = connectionFingerprint(nextValues, full.id, fieldsFor(nextValues.type));
+        setFormFingerprint(fp);
+        setDirty(true);
+      }
+    } catch {
+      if (seq === switchSeqRef.current) message.error(COPY.loadArchivedFailed);
+    }
+  };
+
+  const onSave = async (confirmNewOwnStation = false) => {
     const v = form.getFieldsValue();
     // 只填了地址和令牌：类型和名字用离开令牌栏时读到的
     if (isAuto && !autoReady) return message.warning(COPY.readFirst);
@@ -449,11 +518,15 @@ export function StationDrawer({
       return message.warning(COPY.testFirstToSave);
     }
     setSaving(true);
+    setOwnConflict(null);
     try {
       if (editing) {
+        if (restoreMode) payload.archived = false;
+        if (confirmNewOwnStation) payload.confirmNewOwnStation = true;
         await api(`/api/stations/${editing.id}`, { method: "PUT", body: payload });
-        message.success(COPY.saved);
+        message.success(restoreMode ? COPY.ownRestoreDone(ownStationRestoreLabel(editing)) : COPY.saved);
       } else {
+        if (confirmNewOwnStation) payload.confirmNewOwnStation = true;
         await api("/api/stations", { method: "POST", body: payload });
         const name = stationDisplayName(payload);
         message.success(payload.type === "fixed" ? COPY.created(name) : COPY.createdReading(name));
@@ -461,13 +534,19 @@ export function StationDrawer({
       setOpen(false);
       await onSaved();
     } catch (e: any) {
-      message.error(failureText(COPY.saveFailed, e));
+      if ((e?.code === "OWN_STATION_ARCHIVED_EXISTS" || e?.code === "OWN_STATION_ARCHIVE_CONFLICT") && Array.isArray(e?.payload?.archivedStations)) {
+        setOwnConflict({ code: e.code, stations: e.payload.archivedStations });
+        return;
+      }
+      const detail = formatOwnStationError(e);
+      const text = failureText(COPY.saveFailed, e);
+      message.error(detail ? `${text}（${detail}）` : text);
     } finally {
       setSaving(false);
     }
   };
 
-  const saveLabel = editing || ownMode ? COPY.save : UPSTREAM_FORM_TEXT.create;
+  const saveLabel = restoreMode ? COPY.ownRestoreSave : editing || ownMode ? COPY.save : UPSTREAM_FORM_TEXT.create;
 
   // 测试读取那一行的状态：形状 + 文字，不只靠颜色
   const testState: { level: Level; label: string } = testing
@@ -649,7 +728,7 @@ export function StationDrawer({
         const t = triggerRef.current;
         if (t && t.isConnected) t.focus();
       }}
-      title={editing ? UPSTREAM_FORM_TEXT.editTitle(stationDisplayName(editing)) : ownMode ? COPY.ownTitle : UPSTREAM_FORM_TEXT.create}
+      title={restoreMode && editing ? COPY.ownRestoreTitle(ownStationRestoreLabel(editing)) : editing ? UPSTREAM_FORM_TEXT.editTitle(ownMode ? ownStationRestoreLabel(editing) : stationDisplayName(editing)) : ownMode ? COPY.ownTitle : UPSTREAM_FORM_TEXT.create}
       footer={
         <div className="jy-drawer-foot">
           <Dirty show={dirty} />
@@ -658,9 +737,9 @@ export function StationDrawer({
           <Button
             type="primary"
             loading={saving}
-            disabled={!canSave || (!!editing && !dirty)}
-            title={keyAgentUrlBad ? KEY_AGENT_URL_INVALID_TEXT : !canSave ? COPY.testFirst : editing && !dirty ? COPY.noChange : undefined}
-            onClick={onSave}
+            disabled={!canSave || (!!editing && !dirty && !restoreMode)}
+            title={keyAgentUrlBad ? KEY_AGENT_URL_INVALID_TEXT : !canSave ? COPY.testFirst : editing && !dirty && !restoreMode ? COPY.noChange : undefined}
+            onClick={() => void onSave(false)}
           >
             {saveLabel}
           </Button>
@@ -668,6 +747,38 @@ export function StationDrawer({
       }
     >
       {/* 抽屉常驻挂载：表单要有 name，字段 id 才不会和页面上其他表单（账号授权、渠道接入）撞车，标签才能指到自己的输入框 */}
+      {restoreMode && editing ? (
+        <div className="jy-banner jy-banner--info" style={{ marginBottom: 14 }}>
+          <Sym kind="info" />
+          <div className="jy-banner__body">
+            <b>{COPY.ownRestoreBannerTitle}</b>
+            <p className="jy-caption">{COPY.ownRestoreBannerDesc}</p>
+          </div>
+        </div>
+      ) : null}
+      {ownConflict ? (
+        <div className="jy-banner jy-banner--warn" role="alert" style={{ marginBottom: 14 }}>
+          <Sym kind="warn" />
+          <div className="jy-banner__body">
+            <b>{ownConflict.code === "OWN_STATION_ARCHIVED_EXISTS" ? COPY.ownArchivedExistsTitle : COPY.ownArchiveConflictTitle}</b>
+            <p className="jy-caption">
+              {ownConflict.code === "OWN_STATION_ARCHIVED_EXISTS" ? COPY.ownArchivedExistsDesc : COPY.ownArchiveConflictDesc}
+            </p>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+              {ownConflict.stations.map((item) => (
+                <Button key={item.id} size="small" type="primary" onClick={() => void switchToRestoreArchived(item.id)}>
+                  {COPY.switchToRestoreBtn(ownStationRestoreLabel(item, ownConflict.stations.length > 1))}
+                </Button>
+              ))}
+              {ownConflict.code === "OWN_STATION_ARCHIVE_CONFLICT" ? (
+                <Button size="small" danger loading={saving} onClick={() => void onSave(true)}>
+                  {COPY.confirmNewOwnBtn}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
       <Form name="station" form={form} layout="vertical" requiredMark={false} onValuesChange={onValuesChange}>
         <fieldset className="jy-fs">
           {!isAuto && <legend>{COPY.basics}</legend>}
@@ -677,8 +788,12 @@ export function StationDrawer({
             </Form.Item>
           )}
           {!isFixed && (
-            <Form.Item label={isAuto ? COPY.address : CREDENTIAL_FIELDS.baseUrl.label} name="baseUrl" extra={isAuto ? COPY.addressHint : CREDENTIAL_FIELDS.baseUrl.hint}>
-              <Input placeholder="https://api.example.com" autoComplete="off" inputMode="url" onBlur={() => void runDetect()} />
+            <Form.Item
+              label={isAuto ? COPY.address : CREDENTIAL_FIELDS.baseUrl.label}
+              name="baseUrl"
+              extra={isOwnStation && editing ? COPY.ownBaseUrlLockedHint : isAuto ? COPY.addressHint : CREDENTIAL_FIELDS.baseUrl.hint}
+            >
+              <Input placeholder="https://api.example.com" autoComplete="off" inputMode="url" disabled={isOwnStation && !!editing} onBlur={() => void runDetect()} />
             </Form.Item>
           )}
           {isAuto && (

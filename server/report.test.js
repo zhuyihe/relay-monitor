@@ -86,7 +86,7 @@ test("定时发送跨过午夜写入进度后，日报标题和财务仍用调�
   assert.equal(h.database.settings.dailyReport.lastSent, "2026-10-08");
   assert.deepEqual(h.deliveries, ["a"]);
   assert.match(JSON.stringify(h.sentBodies[0]), /10月7日|10-07/);
-  assert.deepEqual(calls, [[{ preset: "yesterday" }, { cacheOnly: true, refreshToday: false, nowMs: beforeMidnight }]]);
+  assert.deepEqual(calls, [[{ preset: "yesterday" }, { cacheOnly: true, refreshToday: false, ownStationId: "own", nowMs: beforeMidnight }]]);
 });
 
 test("部分发送成功后的重启只重试未成功渠道", async (t) => {
@@ -408,7 +408,7 @@ test("日报转交统一核算金额，不再把用户消费重新拼成收入",
   const report = await buildReport(h.rt);
   assert.match(report.text, /收入：¥10\.00 ｜ 管理员自用：¥100\.00/);
   assert.match(report.text, /净利：¥10\.00/);
-  assert.deepEqual(calls, [[{ preset: "yesterday" }, { cacheOnly: true, refreshToday: false, nowMs: START }]]);
+  assert.deepEqual(calls, [[{ preset: "yesterday" }, { cacheOnly: true, refreshToday: false, ownStationId: "own", nowMs: START }]]);
 });
 
 for (const kind of ["generation", "partial"]) {

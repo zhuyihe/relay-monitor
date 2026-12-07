@@ -69,6 +69,33 @@ const worker = (rt, store, now = () => NOW) => {
   return ingest;
 };
 
+test("归档时丢弃在途消费日志页，停止翻页且保持采集进度", async (t) => {
+  resetOwnRequestBudget();
+  const own = { id: "own", type: "newapi", isOwn: true, baseUrl: "https://archive-log.test", accessToken: "admin" };
+  const current = { ...own };
+  const rt = { store: { get: () => current }, _ownUsersCache: { key: ownUsersKey(own), startedAt: Date.now(), list: USERS, unknown: new Map() } };
+  const store = new MemoryOwnLogStore();
+  await store.startCursor(own.id, FROM);
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(new URL(url).pathname, "/api/log/");
+    started.resolve();
+    await finish.promise;
+    return Response.json({ data: { total: 200, items: rows(100) } });
+  });
+  const ingest = worker(rt, store);
+  const pending = ingest.ingestOnce(own);
+  await Promise.race([started.promise, pending.then(() => assert.fail("没有发起整站日志读取"))]);
+  current.archivedAt = new Date(NOW).toISOString();
+  finish.resolve();
+  await pending;
+  assert.equal((await store.getCursor(own.id)).coveredToMs, FROM);
+  assert.equal(await store.getPending(own.id), null);
+  assert.equal((await totals(store)).requests, 0);
+  assert.equal((await ingest.ingestOnce(own)).skipped, "station-removed");
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 for (const noTotal of [false, true]) {
   test(`dense five-second window survives restart and resumes after the 15-page budget${noTotal ? " without total" : ""}`, async (t) => {
     resetOwnRequestBudget();

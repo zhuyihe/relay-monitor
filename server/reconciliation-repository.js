@@ -378,9 +378,9 @@ export class ReconciliationRepository {
     return ruleFromRow(rows[0], channels);
   }
 
-  async findChannelConflicts(channelIds, { excludeRuleId = null } = {}) {
+  async findChannelConflicts(channelIds, { ownStationId, excludeRuleId = null }) {
     if (!channelIds.length) return [];
-    const params = [channelIds];
+    const params = [ownStationId, channelIds];
     let exclusion = "";
     if (excludeRuleId) {
       exclusion = " AND r.id <> ?";
@@ -390,7 +390,7 @@ export class ReconciliationRepository {
       `SELECT DISTINCT r.id, r.token_name, r.fixed_group, c.channel_id
        FROM reconciliation_rules r
        JOIN reconciliation_rule_channels c ON c.rule_id = r.id
-       WHERE r.enabled = 1 AND r.archived_at IS NULL AND c.channel_id IN (?)${exclusion}`,
+       WHERE r.enabled = 1 AND r.archived_at IS NULL AND r.own_station_id = ? AND c.channel_id IN (?)${exclusion}`,
       params
     );
     return rows.map((row) => ({

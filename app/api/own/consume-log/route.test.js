@@ -17,7 +17,7 @@ async function consumeLogRoute() {
 test("自营站点收费记录：GET 只给最近一次的结果不发请求；POST「重新检查」马上再读一次，关着记一段、开回来关上；返回里没有别的设置", async (t) => {
   const { GET, POST } = await consumeLogRoute();
   const own = { id: "own", type: "newapi", isOwn: true, baseUrl: "https://own.test", accessToken: "admin", consumeLogOffPeriods: [] };
-  const rt = { store: { list: () => [own], get: () => own, update: async (id, patch) => Object.assign(own, patch) } };
+  const rt = { store: { list: () => [own], get: () => own, withStationLocks: async (_ids, write) => write(), updateLocked: async (id, patch) => Object.assign(own, patch) } };
   let value = "false", calls = 0;
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = new URL(input);

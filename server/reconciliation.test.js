@@ -1293,7 +1293,8 @@ function liveReconciliationFixture(t, { segments: specs, extraRuleIds = [], dupl
       // 上游价目表（V1-b 算应付成本用）：只在 state.pricing 给了时有，别的测试照旧 404（读不到 → MODEL_PRICE_UNREADABLE）
       if (url.pathname === "/api/pricing") return state.pricing ? reply(200, state.pricing) : reply(404, { success: false });
     }
-    if (url.host === "own.test") {
+    if (url.host === "own.test" || url.host === "own2.test") {
+      if (["/api/data/", "/api/data/users", "/api/data/flow"].includes(url.pathname)) return reply(200, { success: true, data: [] });
       if (url.pathname === "/api/user/self") return reply(200, { success: true, data: { id: 1 } });
       if (url.pathname === "/api/channel/") {
         const items = ownChannels ? ownChannels(request) : [{ id: 1, name: "渠道", status: 1 }];
@@ -1327,7 +1328,8 @@ function liveReconciliationFixture(t, { segments: specs, extraRuleIds = [], dupl
   ];
   const rt = { pool, store: { list: () => stations, get: (stationId) => stations.find((station) => station.id === stationId) || null,
     // 只覆盖本测试要用的字段（R2 的 consumeLogOffPeriods 由监控写回站点记录）
-    update: async (stationId, patch) => Object.assign(stations.find((station) => station.id === stationId), patch),
+    withStationLocks: async (_ids, write) => write(),
+    updateLocked: async (stationId, patch) => Object.assign(stations.find((station) => station.id === stationId), patch),
     channels: [], billingIdentityKey: "reconciliation-fixture-billing-key",
     // 对应 Store 真正的 setKeyAgentLastSuccessAt：只往前挪不回退；夹具直接改这个站点对象的字段就够了
     // （真正的 Store 每次写会换一个新对象，但调用方总是在调用前先把旧值存进局部变量，这里简化成原地改不影响那段逻辑）
@@ -1760,7 +1762,7 @@ test("列出规则后才被停止的规则从本轮结果中去掉，其余规�
   assert.deepEqual(results.map((result) => result.rule.id), [active.id]);
 });
 
-test("upstream unavailable retains persisted segment evidence in the response and snapshot", async () => {
+test("upstream unavailable retains persisted segment evidence in the response and snapshot", async (t) => {
   const rule = {
     id: "rr_unavailable", upstream_station_id: "missing-upstream", own_station_id: "own", token_id: 9,
     token_name: "stable", fixed_group: "g1", timezone: "Asia/Shanghai", enabled: 1, archived_at: null,
@@ -1795,7 +1797,9 @@ test("upstream unavailable retains persisted segment evidence in the response an
     async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
     query: (...args) => pool.query(...args),
   });
-  const module = createReconciliationModule({ pool, store: { list: () => [], get: () => null, channels: [] } });
+  const own = { id: "own", baseUrl: "https://own.test", type: "newapi", isOwn: true, accessToken: "fixture-admin" };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ success: true, data: { id: 7 } }));
+  const module = createReconciliationModule({ pool, store: { list: () => [own], get: (id) => id === own.id ? own : null, channels: [] } });
   const { results } = await module.queryRules({
     ruleIds: [rule.id], preset: "custom", timezone: "Asia/Shanghai", startMs: 1000, endMs: 2000,
   }, { force: true });
@@ -2065,7 +2069,10 @@ test("R02本站同源PAT不延期；A换B并同步仍不确认旧A，旧快照�
     }
     return oldFetch(input, init);
   });
-  await store.update("own", { baseUrl: "https://own-b.test", accessToken: "source-b-pat" });
+  await assert.rejects(store.update("own", { baseUrl: "https://own-b.test", accessToken: "source-b-pat" }), { code: "OWN_STATION_BASE_URL_LOCKED" });
+  // 模拟旧版本已保存的换站记录，历史账本仍按原来源读取。
+  const legacyOwn = store.get("own");
+  Object.assign(legacyOwn, { baseUrl: "https://own-b.test", accessToken: "source-b-pat", authVersion: (legacyOwn.authVersion || 1) + 1 });
   await onboarding.sync();
   assert.notEqual(onboarding.getSourceCatalogue().ownSource.namespaceKey, sourceA.namespaceKey);
   // 已结账的日子不跟着换来源重算，仍是按 A 结的账。
@@ -2097,8 +2104,12 @@ function membershipFixture() {
       if (sql.includes("WHERE identity")) for (const identity of Array.isArray(params[0]) ? params[0] : [params[0]]) state.capabilities.delete(identity);
       return [{ affectedRows: 1 }];
     }
-    if (sql.includes("JOIN reconciliation_rule_channels")) return [target.channels.filter((channel) => params[0].includes(channel.channel_id)
-      && channel.rule_id !== params[1]).map((channel) => ({ id: channel.rule_id, channel_id: channel.channel_id, token_name: "stable" }))];
+    if (sql.includes("JOIN reconciliation_rule_channels")) {
+      const [ownStationId, channelIds, excludeRuleId] = params;
+      return [target.rules.filter((rule) => rule.own_station_id === ownStationId && rule.enabled && !rule.archived_at && rule.id !== excludeRuleId)
+        .flatMap((rule) => target.channels.filter((channel) => channel.rule_id === rule.id && channelIds.includes(channel.channel_id))
+          .map((channel) => ({ id: rule.id, channel_id: channel.channel_id, token_name: rule.token_name, fixed_group: rule.fixed_group })))];
+    }
     if (sql.includes("FROM reconciliation_rule_channels")) {
       const ids = Array.isArray(params[0]) ? params[0] : [params[0]];
       return [target.channels.filter((channel) => ids.includes(channel.rule_id))];
@@ -2207,7 +2218,7 @@ async function financialFixture(t, { create = false } = {}) {
 
 function financialBatchInput(f, channelIds = f.input.salesChannelIds, selection = {}) {
   const catalogue = f.rt.onboardingSource.getSourceCatalogue();
-  return { requestId: "11111111-1111-4111-8111-111111111111", ownStationId: "own",
+  return { requestId: "11111111-1111-4111-8111-111111111111", ownStationId: catalogue.ownSource.stationId,
     selections: [{ selectionId: "s", stationId: "up", monitor: true, ...selection }],
     groups: [{ groupId: "g", selectionId: "s", channels: channelIds.map((channelId) => ({ channelId,
       channelRevision: catalogue.channels.find((channel) => channel.id === channelId).revision })),
@@ -2231,7 +2242,9 @@ async function financialRuleRoutes() {
     const { POST } = await import("../app/api/reconciliation/rules/route.js");
     const { PUT } = await import("../app/api/reconciliation/rules/[id]/route.js");
     const { POST: PREVIEW } = await import("../app/api/reconciliation/rules/[id]/preview/route.js");
-    return { POST, PUT, PREVIEW };
+    const { POST: HISTORY } = await import("../app/api/reconciliation/history/route.js");
+    const { POST: QUERY } = await import("../app/api/reconciliation/query/route.js");
+    return { POST, PUT, PREVIEW, HISTORY, QUERY };
   } finally { hooks.deregister(); }
 }
 
@@ -7371,6 +7384,12 @@ test("V1-a 轮询每轮给自营站点读几页整站日志（落后时最多 15
   now += 60000; resetOwnRequestBudget();
   await f.module.refreshDue(now);
   assert.ok(fullReads() > beforeOff, "打开又接着读");
+  f.rt.store.get("own").archivedAt = new Date(now).toISOString();
+  const beforeArchive = fullReads(), archivedCursor = await ownLogStore.getCursor("own");
+  now += 60000; resetOwnRequestBudget();
+  await f.module.refreshDue(now);
+  assert.equal(fullReads(), beforeArchive, "归档后，原规则仍在也不会继续整站读取");
+  assert.deepEqual(await ownLogStore.getCursor("own"), archivedCursor);
   // 默认不开：一个不带筛选的 /api/log/ 都不发
   const g = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 24 * 3600000 } });
   g.state.fullLogList = true;
@@ -7379,6 +7398,85 @@ test("V1-a 轮询每轮给自营站点读几页整站日志（落后时最多 15
 });
 
 // ---- 模型供需第 1 步：错误日志（type=5）跟着整站日志读 ----
+test("归档自营站不探测最新消费，恢复后才检查并清除应付成本关开标记", async (t) => {
+  const now = Date.parse("2026-10-09T03:00:00Z"), old = now - 3 * 86400000;
+  resetOwnRequestBudget();
+  const ownLogStore = new MemoryOwnLogStore();
+  const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { ownLogStore, ownLogIngest: true } });
+  f.state.fullLogList = true;
+  const { store } = f.rt, own = store.get("own");
+  store.settings = { expectedCost: false };
+  store.updateSettings = async (patch) => Object.assign(store.settings, patch);
+  await ownLogStore.startCursor(own.id, old, old);
+  await f.module.refreshDue(now);
+  store.settings.expectedCost = true;
+  f.state.requests.length = 0;
+  own.archivedAt = new Date(now).toISOString();
+  await f.module.refreshDue(now);
+  const isProbe = (request) => request.host === "own.test" && request.path === "/api/log/" && /page_size=1(&|$)/.test(request.query || "");
+  assert.ok(!f.state.requests.some(isProbe));
+  assert.equal(store.settings.expectedCostWasOff, false);
+  assert.deepEqual(store.settings.expectedCostPendingSkipIds, [own.id]);
+  assert.equal((await ownLogStore.getCursor(own.id)).coveredToMs, old);
+  own.archivedAt = null;
+  resetOwnRequestBudget();
+  await f.module.refreshDue(now);
+  const cursor = await ownLogStore.getCursor(own.id);
+  assert.equal(store.settings.expectedCostWasOff, false);
+  assert.equal(cursor.disabledFromMs, old);
+  assert.equal(cursor.disabledToMs, Date.parse("2026-10-07T16:00:00Z"));
+});
+
+test("轮换自营后两类日志只给原站保留待跳进度，新站断网超过两天仍补读", async (t) => {
+  FEATURES.modelsModule = true;
+  t.after(() => { FEATURES.modelsModule = false; });
+  let now = Date.parse("2026-10-09T03:00:00Z"), offline = false;
+  const old = now - 3 * 86400000;
+  resetOwnRequestBudget();
+  const ownLogStore = new MemoryOwnLogStore(), ownErrorStore = new MemoryOwnLogStore(ERROR_SPEC);
+  const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { ownLogStore, ownErrorStore, ownLogIngest: true },
+    onRequest: ({ host }) => { if (offline && host === "own2.test") throw new Error("offline"); } });
+  f.state.fullLogList = true;
+  const { store } = f.rt, own1 = store.get("own");
+  const own2 = { ...own1, id: "own2", baseUrl: "https://own2.test" };
+  store.settings = { expectedCost: false, ownErrorLog: false };
+  store.updateSettings = async (patch) => Object.assign(store.settings, patch);
+  const logs = [ownLogStore, ownErrorStore];
+  const skips = logs.map((log) => t.mock.method(log, "skipCursor"));
+  const pendingIds = () => [store.settings.expectedCostPendingSkipIds, store.settings.ownErrorLogPendingSkipIds];
+  for (const log of logs) await log.startCursor(own1.id, old, old);
+  await f.module.refreshDue(now);
+  assert.deepEqual(pendingIds(), [[own1.id], [own1.id]]);
+  Object.assign(store.settings, { expectedCost: true, ownErrorLog: true });
+  own1.archivedAt = new Date(now).toISOString();
+  f.stations.push(own2);
+  await f.module.refreshDue(now);
+  assert.deepEqual(pendingIds(), [[own1.id], [own1.id]]);
+  assert.deepEqual([store.settings.expectedCostWasOff, store.settings.ownErrorLogWasOff], [false, false]);
+  const cursors = await Promise.all(logs.map((log) => log.getCursor(own2.id)));
+  assert.ok(cursors.every(Boolean));
+  offline = true;
+  now += 3 * 86400000; resetOwnRequestBudget();
+  await f.module.refreshDue(now);
+  for (const [index, log] of logs.entries()) assert.deepEqual(await log.getCursor(own2.id), cursors[index]);
+
+  offline = false;
+  now += 60000; resetOwnRequestBudget();
+  await f.module.refreshDue(now);
+  for (const [index, log] of logs.entries()) assert.ok((await log.getCursor(own2.id)).coveredToMs > cursors[index].coveredToMs);
+  assert.deepEqual(skips.map((skip) => skip.mock.callCount()), [0, 0]);
+  assert.deepEqual(pendingIds(), [[own1.id], [own1.id]]);
+
+  own2.archivedAt = new Date(now).toISOString();
+  own1.archivedAt = null;
+  resetOwnRequestBudget();
+  await f.module.refreshDue(now);
+  assert.deepEqual(pendingIds(), [[], []]);
+  now += 60000; resetOwnRequestBudget();
+  await f.module.refreshDue(now);
+  assert.deepEqual(skips.map((skip) => skip.mock.calls.map(({ arguments: [id] }) => id)), [[own1.id], [own1.id]]);
+});
+
 test("错误日志计数跟着轮询读：设置里「读取错误日志」默认开、关着一个请求都不发；用户站没打开错误日志（0 条）一切正常；只存次数；和「算应付成本」两个开关各管各的", async (t) => {
   FEATURES.modelsModule = true; t.after(() => { FEATURES.modelsModule = false; }); // 模块打开时的行为；隐藏时整段不跑，见下面一条
   let now = Date.parse("2026-10-09T03:00:00Z");
@@ -7410,7 +7508,7 @@ test("错误日志计数跟着轮询读：设置里「读取错误日志」默�
   assert.equal(errorReads(), beforeOff, "关掉以后不读");
   assert.equal(f.rt.store.settings.ownErrorLogWasOff, true, "记下关着");
   // 打开：关着那段不补，进度挪到昨天 0 点（已经比它新，就不动）；接着读，读到的只存次数
-  f.rt.store.settings = { expectedCost: false, ownErrorLog: true, ownErrorLogWasOff: true };
+  f.rt.store.settings.ownErrorLog = true;
   f.state.errorLogs = [
     { id: 1, created_at: startedAt / 1000 + 600, channel: 1, model_name: "m", group: "g", username: "alice", token_name: "secret-key", content: "用户的内容 sk-xxxx", other: JSON.stringify({ status_code: 429, error_code: "bad_response_status_code", admin_info: { use_channel: ["1"] } }) },
     { id: 2, created_at: startedAt / 1000 + 600, channel: 2, model_name: "m", group: "g", username: "bob", token_name: "k2", content: "x", other: JSON.stringify({ status_code: 503, admin_info: { use_channel: ["1", "2"] } }) },
@@ -7465,7 +7563,7 @@ test("模型供需模块隐藏后再打开：关着那段不补，进度挪到�
   const isError = (request) => request.host === "own.test" && request.path === "/api/log/" && !request.sourceRead && /type=5/.test(request.query || "");
   for (let i = 0; i < 4; i += 1) { now += 6 * 60000; resetOwnRequestBudget(); await f.module.refreshDue(now); }
   assert.equal(f.state.requests.filter(isError).length, 0, "隐藏时一个错误日志的请求都没发");
-  assert.deepEqual(writes.filter((patch) => "ownErrorLogWasOff" in patch), [{ ownErrorLogWasOff: true }], "标记只写一次");
+  assert.deepEqual(writes.filter((patch) => "ownErrorLogWasOff" in patch), [{ ownErrorLogWasOff: true, ownErrorLogPendingSkipIds: ["own"] }], "标记只写一次");
   assert.equal((await ownErrorStore.getCursor("own")).coveredToMs, oldFrom, "进度没动");
   // 打开
   FEATURES.modelsModule = true;
@@ -7688,7 +7786,7 @@ test("R2 昨天碰到过关着的那一段：不固定、不自动重试、手�
   const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
   for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
   // 10-08 上海时间 10:00–11:00 关过（已经开回来）：这一天碰到，10-07 没碰到
-  await f.rt.store.update("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-08T02:00:00Z"), toMs: Date.parse("2026-10-08T03:00:00Z") }] });
+  await f.rt.store.updateLocked("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-08T02:00:00Z"), toMs: Date.parse("2026-10-08T03:00:00Z") }] });
   await f.module.refreshDue(now);
   const days = () => f.state.ledger.filter((row) => row.rule_id === "rr_live").map((row) => row.bill_date).sort();
   assert.deepEqual(days(), ["2026-10-07"], "没碰到的那天固定了，碰到的 10-08 没固定");
@@ -7791,7 +7889,7 @@ test("R2 关着的段从哪起算：重启以后（内存里没有读到开着�
   await f.module.refreshDue(now);
   assert.equal(periods()[0].fromMs, sec(lastLogMs) * 1000 - 120000, "起点取最新一条日志往前 120 秒");
   // 站点的钟快 10 分钟：先开着读一轮（记下读到开着的时刻），一分钟后关了，最新一条日志的时刻比本机晚 10 分钟——起点不能取到它
-  f.rt.store.update("own", { consumeLogOffPeriods: [] });
+  f.rt.store.updateLocked("own", { consumeLogOffPeriods: [] });
   f.state.consumeLog = "true";
   now += 5 * 60000;
   await f.module.recheckConsumeLog(own());
@@ -7871,7 +7969,7 @@ test("R2 近 7 天碰到关过的一天：那一天不算，其余天照算，�
   const whole = await week();
   assert.equal(whole.calculation.profitUsd !== null, true);
   // 10-08（昨天）上海 10:00–11:00 关过，已经开回来
-  await f.rt.store.update("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-08T02:00:00Z"), toMs: Date.parse("2026-10-08T03:00:00Z") }] });
+  await f.rt.store.updateLocked("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-08T02:00:00Z"), toMs: Date.parse("2026-10-08T03:00:00Z") }] });
   const partial = await week();
   assert.notEqual(partial.health.code, "OWN_CONSUME_LOG_GAP", "不整段挡住");
   assert.notEqual(partial.calculation.profitUsd, null, "其余天照算");
@@ -7886,7 +7984,7 @@ test("R2 近 7 天碰到关过的一天：那一天不算，其余天照算，�
   await week();
   assert.ok(f.state.statCalls.length > 0 && f.state.statCalls.every((call) => call.end < dayStart || call.start >= dayEnd), "没有任何一次读取覆盖到被碰到的那一天（10-08），其余天分段读");
   // 整段窗口都碰到（关过的段盖住了从开始统计起的全部）：整段需处理
-  await f.rt.store.update("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-01T00:00:00Z"), toMs: Date.parse("2026-10-09T02:00:00Z") }] });
+  await f.rt.store.updateLocked("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-01T00:00:00Z"), toMs: Date.parse("2026-10-09T02:00:00Z") }] });
   const all = await week();
   assert.equal(all.health.code, "OWN_CONSUME_LOG_GAP");
 });
@@ -7908,7 +8006,7 @@ test("R2 关过的那天过了 33 天：状态行清掉了也不回到「实时�
   let now = Date.parse("2026-10-09T03:00:00Z");
   const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 0, lookbackBudget: 10, lookbackTimeMs: 60000 } });
   for (const row of f.rows) row.enabled = row.id === "rr_live" ? 1 : 0;
-  await f.rt.store.update("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-08T02:00:00Z"), toMs: Date.parse("2026-10-08T03:00:00Z") }] });
+  await f.rt.store.updateLocked("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-08T02:00:00Z"), toMs: Date.parse("2026-10-08T03:00:00Z") }] });
   now += 33 * 86400000; // 33 天以后：状态行早被清了，段还在
   f.repository.tables.settlementState.length = 0;
   const yesterday = { startMs: Date.parse("2026-10-07T16:00:00Z"), endMs: Date.parse("2026-10-08T16:00:00Z") };
@@ -7920,7 +8018,7 @@ test("R2 关过的那天过了 33 天：状态行清掉了也不回到「实时�
 test("R2 还没开始统计的日子不被标成需处理（审核第一轮 中-7）：整天在开始统计之前，关着也不碰", async (t) => {
   let now = Date.parse("2026-10-09T03:00:00Z");
   const f = await completedDayFixture(t, { clock: () => now, moduleOptions: { lookbackDelayMs: 24 * 3600000 } });
-  await f.rt.store.update("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-05T00:00:00Z"), toMs: null }] });
+  await f.rt.store.updateLocked("own", { consumeLogOffPeriods: [{ fromMs: Date.parse("2026-10-05T00:00:00Z"), toMs: null }] });
   const rule = f.rows.find((row) => row.id === "rr_live");
   rule.billing_effective_from_ms = Date.parse("2026-10-08T16:00:00Z"); // 从今天 0 点起算
   rule.created_at = new Date("2026-10-08T16:00:00Z");
@@ -8023,7 +8121,7 @@ for (const [name, status, code, message, title, detailStart] of [
     assert.ok(result.displayStatus.detail.startsWith(detailStart), result.displayStatus.detail);
     assert.equal(result.displayStatus.action.kind, "update_authorization");
     assert.equal(result.displayStatus.action.stationId, "own", "自营站点的令牌坏了，「更新登录信息」去自营站点，不是这条绑定的上游（审核 #107 中-2）");
-    assert.match(result.displayStatus.action.href, /stationId=own/);
+    assert.equal(result.displayStatus.action.href, "/stations?edit=own&focus=accessToken");
     await f.module.refreshDue(now);
     assert.equal(f.state.ledger.filter((row) => row.rule_id === "rr_live").length, 0, "不固定");
     const row = f.repository.tables.settlementState.find((item) => item.rule_id === "rr_live" && item.bill_date === "2026-10-08");
@@ -8966,7 +9064,8 @@ test("删除转售 Key 后，实时对账改读 stat，首页和自营业务复�
   const before = (await f.module.profitPage({ preset: "today" }, { cacheOnly: true })).financialSummary;
   assert.ok(before.incomeCny > 0);
   f.rt._ownCache = new Map([["old", before]]);
-  f.rt.store.update = async (id, patch) => {
+  f.rt.store.withStationLocks = async (_ids, write) => write();
+  f.rt.store.updateLocked = async (id, patch) => {
     assert.equal(id, f.own.id);
     return Object.assign(f.own, patch, { resoldAdminKeysChangedAtMs: now });
   };
@@ -9250,4 +9349,273 @@ test("当前核算：旧算法账单不能凭渠道和 Key 相同冒充当前账
   assert.equal(revisions[1].detail.result.accounting.policy, "current-binding-v2");
   const after = await f.module.profitPage({ preset: "yesterday" });
   assert.deepEqual([after.pageTotals.incomeUsd, after.pageTotals.actualCostUsd], [2.5, 1]);
+});
+
+test("归档旧自营后仍可查固定账本，新自营的分析、日报和首页只读新站利润", async (t) => {
+  const f = await completedDayFixture(t);
+  const now = Date.now();
+  f.rt.reconciliation = f.module;
+  f.rt.history = { data: {}, predict: () => null, dailySpendView: () => ({ state: "none", days: [] }), sparkline: () => [] };
+  await f.module.refreshDue(now);
+  const global = await f.module.profitPage({ preset: "yesterday" }, { cacheOnly: true, nowMs: now });
+  assert.ok(global.financialSummary.incomeCny > 0);
+  assert.ok(global.financialSummary.netProfitCny > 0);
+
+  const old = f.rt.store.get("own");
+  old.archivedAt = new Date(now).toISOString();
+  f.stations.push({ ...old, id: "own2", archivedAt: null, baseUrl: "https://own2.test" });
+  f.state.requests.length = 0;
+  const { registerHooks } = await import("node:module");
+  const hook = registerHooks({ load(url, context, next) {
+    if (url.endsWith("/lib/api.js")) return { format: "module", shortCircuit: true,
+      source: "export const withAuth = handler => handler; export const json = (data, status) => Response.json(data, { status });" };
+    return next(url, context);
+  } });
+  let GET;
+  try { ({ GET } = await import("../app/api/own/analytics/route.js")); }
+  finally { hook.deregister(); }
+  const { overviewPage } = await import("./overview-page.js");
+  const { buildReport } = await import("./report.js");
+
+  const response = await GET(new Request("https://console.test/api/own/analytics?range=yesterday"), f.rt);
+  assert.equal(response.status, 200);
+  const { profit } = await response.json();
+  const overview = await overviewPage(f.rt, { preset: "yesterday", now });
+  assert.equal(overview.own.id, "own2");
+  for (const summary of [profit, overview.profit.financialSummary]) {
+    assert.deepEqual([summary.incomeCny, summary.netProfitCny], [null, null]);
+  }
+  assert.deepEqual(overview.profit.rows, []);
+  assert.deepEqual(overview.profit.coverage.channels, []);
+  assert.equal(overview.financial.amount, null);
+  const report = await buildReport(f.rt, { nowMs: now });
+  assert.equal(report.degraded, true);
+  assert.match(report.text, /收入、.*毛利、.*净利.*没读到/);
+  const historical = await f.module.profitPage({ preset: "yesterday" }, { cacheOnly: true, nowMs: now });
+  assert.deepEqual(historical.accountingTotals, global.accountingTotals);
+  assert.ok(historical.rows.length);
+  assert.ok(!f.state.requests.some(({ host }) => host === "own.test"));
+});
+
+test("归档主站的轮询停止采集、状态写回和告警，已固定账单仍可读", async (t) => {
+  let now = Date.parse("2026-10-09T03:00:00Z");
+  const f = await completedDayFixture(t, { clock: () => now });
+  const old = f.rt.store.get("own");
+  await f.module.refreshDue(now);
+  const past = await f.module.profitPage({ preset: "yesterday" }, { cacheOnly: true, nowMs: now });
+  assert.ok(past.rows.some((row) => row.counted));
+  Object.assign(old, { keyAgentUrl: "https://own.test/key-agent", keyAgentSecret: "K7m2-xP9q" + "R4t".repeat(10),
+    keyAgentLastSuccessAtMs: now - 3600000, consumeLogOffPeriods: [{ fromMs: now - 60000, toMs: null }] });
+  old.archivedAt = new Date(now).toISOString();
+  Object.assign(f.rows[0], { key_issue_code: "KEY_INVALID_OR_DENIED", key_issue_since_ms: now - 60000 });
+  const status = () => [old.consumeLogOffPeriods, old.keyAgentLastSuccessAtMs,
+    f.rows.map((row) => [row.key_issue_code, row.key_issue_since_ms, row.key_issue_detail])];
+  const before = structuredClone(status());
+  const writes = f.state.writes, alerts = f.state.alertQueries;
+  f.state.consumeLog = "false";
+  f.state.optionReply = [503, {}];
+  f.state.requests.length = 0;
+  f.rt.channels = [{ id: "notice", enabled: true, type: "webhook", url: "https://notice.test/send" }];
+  await f.module.refreshDue(now + 2 * 60 * 60000);
+  assert.deepEqual(f.state.requests, []);
+  assert.deepEqual([...status(), f.state.writes, f.state.alertQueries], [...before, writes, alerts]);
+  const after = await f.module.profitPage({ preset: "yesterday" }, { cacheOnly: true, nowMs: now });
+  assert.deepEqual(after.accountingTotals, past.accountingTotals);
+  assert.ok(after.rows.some((row) => row.counted));
+});
+
+test("读收费设置期间归档或更换授权时，锁内丢弃旧结果", async (t) => {
+  for (const change of ["archive", "credentials"]) await t.test(change, async (t) => {
+    const f = await completedDayFixture(t);
+    const own = f.rt.store.get("own");
+    f.state.consumeLog = "false";
+    const update = t.mock.method(f.rt.store, "updateLocked");
+    f.rt.store.withStationLocks = async (_ids, write) => {
+      if (change === "archive") own.archivedAt = new Date().toISOString();
+      else own.authVersion++;
+      return write();
+    };
+    assert.equal(await f.module.recheckConsumeLog(own), null);
+    assert.equal(update.mock.callCount(), 0);
+    assert.equal(f.module.consumeLogStatus(own.id), null);
+  });
+});
+
+test("升级遇到旧日志布尔标记时，已滞后三天的新站两类日志都继续补读", async (t) => {
+  FEATURES.modelsModule = true;
+  t.after(() => { FEATURES.modelsModule = false; });
+  resetOwnRequestBudget();
+  const ownLogStore = new MemoryOwnLogStore(), ownErrorStore = new MemoryOwnLogStore(ERROR_SPEC);
+  const f = await completedDayFixture(t, { moduleOptions: { ownLogStore, ownErrorStore, ownLogIngest: true } });
+  f.state.fullLogList = true;
+  const { store } = f.rt, now = Date.now(), from = now - 3 * 86400000;
+  const own1 = store.get("own"), own2 = { ...own1, id: "own2", baseUrl: "https://own2.test" };
+  own1.archivedAt = new Date(now).toISOString();
+  f.stations.push(own2);
+  store.settings = { expectedCost: true, expectedCostWasOff: true, ownErrorLog: true, ownErrorLogWasOff: true };
+  store.updateSettings = async (patch) => Object.assign(store.settings, patch);
+  const stores = [ownLogStore, ownErrorStore];
+  const skips = stores.map((log) => t.mock.method(log, "skipCursor"));
+  for (const log of stores) {
+    await log.startCursor(own1.id, from, from);
+    await log.startCursor(own2.id, from, from);
+  }
+  await f.module.refreshDue(now);
+  assert.deepEqual(skips.map((skip) => skip.mock.callCount()), [0, 0]);
+  for (const log of stores) {
+    const cursor = await log.getCursor(own2.id);
+    assert.ok(cursor.coveredToMs > from);
+    assert.equal(cursor.disabledToMs ?? null, null);
+  }
+  assert.deepEqual(store.settings, { expectedCost: true, expectedCostWasOff: false, expectedCostPendingSkipIds: [],
+    ownErrorLog: true, ownErrorLogWasOff: false, ownErrorLogPendingSkipIds: [] });
+});
+
+test("自营利润排除旧站已归档采购，保留本期归属和在用未绑定采购", async (t) => {
+  const f = await completedDayFixture(t);
+  const now = Date.now(), input = { preset: "yesterday" }, options = { cacheOnly: true, nowMs: now };
+  const own1 = f.rt.store.get("own"), own2 = { ...own1, id: "own2", baseUrl: "https://own2.test" };
+  const upstream = f.rt.store.get("upstream");
+  own1.archivedAt = upstream.archivedAt = new Date(now).toISOString();
+  f.stations.push(own2);
+  f.rt.reconciliation = f.module;
+  f.rt.history = { data: {}, predict: () => null, dailySpendView: () => ({ state: "none", days: [] }), sparkline: () => [] };
+  await f.repository.recordFixedCostDays([{ stationId: upstream.id, billDate: "2026-10-08", costCny: 123, costRate: 1 }]);
+  const { computeProfit } = await import("./own-helpers.js");
+  const { overviewPage } = await import("./overview-page.js");
+  const scoped = await f.module.profitPage(input, { ...options, ownStationId: own2.id });
+  const summary = await computeProfit(f.rt, own2, { preset: "yesterday", now });
+  const overview = await overviewPage(f.rt, { preset: "yesterday", now });
+  assert.deepEqual([scoped.fixedCostCny, summary.fixedCostCny, overview.profit.fixedCostCny], [0, 0, 0]);
+  assert.ok(!summary.costs.some((cost) => cost.stationId === upstream.id));
+  assert.equal((await f.module.profitPage(input, options)).fixedCostCny, 123);
+  assert.equal((await f.module.profitPage(input, { ...options, ownStationId: own1.id })).fixedCostCny, 123);
+  f.stations.push({ id: "active-rent", name: "租金", type: "fixed" });
+  await f.repository.recordFixedCostDays([{ stationId: "active-rent", billDate: "2026-10-08", costCny: 6, costRate: 1 }]);
+  assert.equal((await f.module.profitPage(input, { ...options, ownStationId: own2.id })).fixedCostCny, 6);
+});
+
+test("自营利润仍用跨站共享的整日 Key 判断既有 Sub2API 账本能否归属", async (t) => {
+  const f = await completedDayFixture(t);
+  const own2 = f.rt.store.get("own"), input = { preset: "yesterday" }, options = { cacheOnly: true, nowMs: Date.now() };
+  for (const row of f.rows) row.enabled = Number(row.id === "rr_live");
+  await f.module.refreshDue(Date.now());
+  assert.ok((await f.module.profitPage(input, options)).financialSummary.incomeCny > 0);
+  const end = Date.parse("2026-10-08T04:00:00Z");
+  f.stations.push({ ...own2, id: "own1", baseUrl: "https://other.test", archivedAt: new Date(end).toISOString() });
+  // 模拟旧账本已写入，之后发现同一实际 Key 在同一天内曾被另一个主站使用。
+  f.rows[0].provider = "sub2api";
+  const peer = { ...f.rows[0], id: "rr_own1", own_station_id: "own1", enabled: 0, archived_at: new Date(end), rotation_end_ms: end };
+  f.rows.push(peer);
+  f.repository.tables.channels.push({ rule_id: peer.id, channel_id: 1, channel_name: "旧站渠道" });
+  for (const range of [input, { preset: "custom", startMs: COMPLETED_YESTERDAY.startMs - 86400000, endMs: COMPLETED_YESTERDAY.endMs }]) {
+    const global = await f.module.profitPage(range, options);
+    const scoped = await f.module.profitPage(range, { ...options, ownStationId: own2.id });
+    for (const page of [global, scoped]) {
+      const row = page.rows.find((item) => item.ruleIds.includes("rr_live"));
+      assert.ok(row?.daily.some((day) => day.day === "2026-10-08" && day.reason === "SUB2_KEY_DAY_UNATTRIBUTED"), JSON.stringify(row?.daily));
+      assert.equal(page.financialSummary.incomeCny, null);
+    }
+    assert.ok(scoped.rows.every((row) => !row.ruleIds.includes(peer.id)));
+  }
+});
+
+test("新自营站可新建和编辑同编号渠道绑定，本站重复渠道仍拒绝", async (t) => {
+  const f = await financialFixture(t, { create: true });
+  const own2 = f.store.get("own");
+  own2.id = "own2";
+  f.store.data.stations.push({ ...own2, id: "own1", archivedAt: new Date().toISOString() });
+  f.state.rules.push({ id: "old-rule", upstream_station_id: "up", own_station_id: "own1", token_id: 13,
+    token_name: "old", fixed_group: "g1", timezone: "Asia/Shanghai", enabled: 1, archived_at: null });
+  f.state.channels.push({ rule_id: "old-rule", channel_id: 1, channel_name: "旧站渠道", active_channel_key: "own1:1" });
+  await f.rt.onboardingSource.sync();
+
+  const input = { ...f.input, salesChannelIds: [1] };
+  const { guard } = await financialProof(f, input.salesChannelIds);
+  const created = await f.module.createRule(input, { previewGuard: guard });
+  assert.equal(created.ownStationId, own2.id);
+  assert.notEqual(created.tokenId, 13);
+  // 无预览的原成员原样保存走可编辑字段检查。
+  assert.deepEqual((await f.module.updateRule(created.id, input)).channels.map((channel) => channel.channelId), [1]);
+  const edit = { ...input, salesChannelIds: [1, 2] };
+  const proof = await f.rt.onboardingSource.probeRuleEdit(created.id, edit);
+  const updated = await f.module.updateRule(created.id, edit, { previewGuard: f.rt.onboardingSource.getPreviewGuard(proof.previewId, proof.groupId) });
+  assert.deepEqual(updated.channels.map((channel) => channel.channelId), [1, 2]);
+  f.remote.tokenId = 14;
+  await assert.rejects(f.module.createRule({ ...input, tokenId: 14 }), { code: "CHANNEL_CONFLICT" });
+  assert.equal((await f.repository.getRule("old-rule")).enabled, true);
+});
+
+test("归档主站的历史和手动观测接口只读旧账，缺失的历史不写起点或失败状态", async (t) => {
+  const f = await completedDayFixture(t);
+  f.rt.reconciliation = f.module;
+  await f.module.refreshDue(Date.now());
+  const own = f.rt.store.get("own");
+  own.archivedAt = new Date().toISOString();
+  const before = structuredClone([f.rows, f.repository.tables.settlementState, f.repository.tables.ledger]);
+  const startMs = Date.parse("2026-10-04T16:00:00Z");
+  const range = { preset: "custom", startMs, endMs: startMs + 86400000 };
+  const { HISTORY, QUERY } = await financialRuleRoutes();
+  const post = (path, body) => new Request(`https://console.test/api/reconciliation/${path}`, { method: "POST", body: JSON.stringify(body) });
+  const history = await HISTORY(post("history", range), f.rt);
+  assert.deepEqual([history.status, await history.json()], [200, { queued: 0, pending: 0 }]);
+  const missing = await QUERY(post("query", { ...range, observe: true }), f.rt);
+  assert.equal(missing.status, 200);
+  const yesterday = await QUERY(post("query", { preset: "yesterday", observe: true }), f.rt);
+  assert.equal(yesterday.status, 200);
+  assert.ok((await yesterday.json()).results.some((result) => result.settledAt));
+  assert.deepEqual([f.rows, f.repository.tables.settlementState, f.repository.tables.ledger], before);
+});
+
+test("查读设置告警历史期间归档主站，观测不写告警也不推送", async (t) => {
+  let now = Date.parse("2026-10-09T03:00:00Z");
+  const f = await completedDayFixture(t, { clock: () => now });
+  const own = f.rt.store.get("own");
+  await f.module.refreshDue(Date.now());
+  f.state.optionReply = [503, { success: false }];
+  now += 3000;
+  assert.equal((await f.module.recheckConsumeLog(own)).state, "unavailable");
+  f.rt.store.channels = [{ id: "c", type: "webhook", name: "运维群", enabled: true, config: { url: "https://hooks.example.com/x" } }];
+  const readAlert = f.repository.getAlertState.bind(f.repository);
+  const alertRead = t.mock.method(f.repository, "getAlertState", async (key, code) => {
+    if (key !== "opt:own") return readAlert(key, code);
+    own.archivedAt = new Date().toISOString();
+    return { active: true, first_seen_at: Date.now() - 25 * 3600000, last_notified_at: null };
+  });
+  const alertWrite = t.mock.method(f.repository, "setAlertState");
+  await f.module.queryRules({ preset: "yesterday" }, { mode: "observe", cacheOnly: true, noLivePast: true });
+  assert.ok(alertRead.mock.calls.some(({ arguments: [key] }) => key === "opt:own"));
+  assert.equal(alertWrite.mock.callCount(), 0);
+  assert.ok(!f.state.requests.some(({ host }) => host === "hooks.example.com"));
+});
+
+test("暂停监控的固定成本上游仍保留历史冻结固定成本，与全局利润口径一致", async (t) => {
+  const f = await completedDayFixture(t);
+  const now = Date.now(), input = { preset: "yesterday" }, options = { cacheOnly: true, nowMs: now };
+  f.stations.push({ id: "fixed_paused", name: "暂停的租金上游", type: "fixed", monitorEnabled: false, includeInProfit: true });
+  await f.repository.recordFixedCostDays([{ stationId: "fixed_paused", billDate: "2026-10-08", costCny: 20, costRate: 1 }]);
+  const globalPage = await f.module.profitPage(input, options);
+  const scopedPage = await f.module.profitPage(input, { ...options, ownStationId: "own" });
+  assert.equal(globalPage.fixedCostCny, 20);
+  assert.equal(scopedPage.fixedCostCny, 20);
+  assert.equal(globalPage.financialSummary.fixedCostCny, 20);
+  assert.equal(scopedPage.financialSummary.fixedCostCny, 20);
+});
+
+test("历史请求在 extendHistory 期间归档主站，后续不写入重算队列", async (t) => {
+  const f = await completedDayFixture(t);
+  f.rt.reconciliation = f.module;
+  await f.module.refreshDue(Date.now());
+  const own = f.rt.store.get("own");
+  const extendOrig = f.repository.extendHistory.bind(f.repository);
+  t.mock.method(f.repository, "extendHistory", async (ruleId, fromMs) => {
+    const res = await extendOrig(ruleId, fromMs);
+    own.archivedAt = new Date().toISOString();
+    return res;
+  });
+  const beforeStates = structuredClone(f.repository.tables.settlementState);
+  const startMs = Date.parse("2026-10-04T16:00:00Z");
+  const res = await f.module.requestHistory({ preset: "custom", startMs, endMs: startMs + 86400000 });
+  assert.deepEqual(res, { queued: 0, pending: 0 });
+  assert.deepEqual(f.repository.tables.settlementState, beforeStates);
 });

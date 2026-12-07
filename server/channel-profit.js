@@ -7,6 +7,7 @@
 //     的 probeBatch / connectBatch，它自己按 canonical key 合并同一把 Key 的渠道、建或追加绑定、核对预览依据）；
 //   - 停止：归档这条绑定，同一个事务把它的渠道记成「用户停的」（reconciliation_channel_optout），以后不自动开始。
 // 没装读取服务、或者渠道的 Key 认不出（不在已加的上游里、打码撞了又没有 api_key:reveal 权限），不能开始（K-9），没有「指定 Key」。
+import { selectOwnStation } from "./stations.js";
 import { ambiguousKeyChannels, channelKeyRef } from "../lib/channel-key-binding.js";
 import { randomUUID } from "node:crypto";
 import { keyAgentConfigOf } from "./key-agent.js";
@@ -44,8 +45,9 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
   };
 
   function ownStationOf(ownStationId) {
-    const station = rt.store.get(ownStationId);
-    if (!station || !station.isOwn || station.type !== "newapi") throw codedError("OWN_STATION_UNSET", "还没设置自营站点");
+    const { station, conflict } = selectOwnStation(rt);
+    if (conflict) throw Object.assign(new Error(conflict.error), conflict);
+    if (!station || station.id !== ownStationId) throw codedError("OWN_STATION_UNSET", "还没设置自营站点");
     return station;
   }
 
@@ -55,7 +57,7 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     const own = ownStationOf(ownStationId);
     if (!keyAgentConfigOf(own)) return { ok: false, code: "KEY_AGENT_NOT_CONFIGURED" };
     const catalogue = onboarding()?.getSourceCatalogue?.();
-    if (!catalogue?.ownSource || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
+    if (catalogue?.ownSource?.stationId !== ownStationId || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
     const identified = await identify(rt, own, { fresh, cacheOnly, requiredChannelIds });
     if (!identified.ok) return { ok: false, code: identified.code || "KEY_AGENT_UNAVAILABLE" };
     if (!identified.channels || identified.stale) return { ok: false, code: "KEY_AGENT_UNAVAILABLE" };
@@ -161,7 +163,7 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
   async function options(ownStationId, { force = false } = {}) {
     ownStationOf(ownStationId);
     const catalogue = onboarding()?.getSourceCatalogue?.();
-    if (!catalogue?.ownSource || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
+    if (catalogue?.ownSource?.stationId !== ownStationId || catalogue.stale) return { ok: false, code: "CHANNEL_CATALOGUE_STALE" };
     const { rules, ruleOf } = await channelRules(ownStationId);
     const stopped = (await reconciliation().listRules({ includeArchived: true })).filter((rule) => rule.ownStationId === ownStationId
       && rule.ownSource?.namespaceKey === catalogue.ownSource.namespaceKey
@@ -195,7 +197,7 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     if (!Number.isSafeInteger(id) || id <= 0 || (changeMode !== "release" && (!Number.isSafeInteger(token) || token <= 0))) throw codedError("INVALID_REQUEST", "请选一把 Key");
     const catalogue = onboarding()?.getSourceCatalogue?.();
     const channel = catalogue?.channels?.find((item) => Number(item.id) === id && !item.missing);
-    if (!catalogue?.ownSource || catalogue.stale || !channel) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新后重新选");
+    if (catalogue?.ownSource?.stationId !== ownStationId || catalogue.stale || !channel) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新后重新选");
     if (changeMode === "release") return reconciliation().releaseStoppedKeyIssue({ ownStationId, channelId: id, expectedRuleId, namespace: catalogue.ownSource.namespaceKey });
     return reconciliation().rebindCurrentKey({ ownStationId, channelId: id, upstreamStationId, tokenId: token, changeMode, expectedRuleId, effectiveAtMs });
   }
@@ -301,7 +303,10 @@ export function createChannelProfitModule(rt, { identify = identifyChannelsCache
     const rules = (await reconciliation().listRules()).filter((rule) => rule.enabled && !rule.archivedAt && rule.ownStationId === ownStationId);
     // 只认你站渠道目录里的渠道和在算的绑定里的渠道，别的编号不往「用户不要算」里写
     const known = new Set(rules.flatMap((rule) => rule.channels.map((channel) => Number(channel.channelId))));
-    for (const channel of onboarding()?.getSourceCatalogue?.()?.channels || []) known.add(Number(channel.id));
+    const catalogue = onboarding()?.getSourceCatalogue?.();
+    if (catalogue?.ownSource?.stationId === ownStationId) {
+      for (const channel of catalogue.channels) known.add(Number(channel.id));
+    }
     if (ids.some((id) => !known.has(id))) throw codedError("CHANNEL_SOURCE_CHANGED", "选的渠道在自营站点里找不到了，请刷新渠道列表后重新选");
     const covered = new Set(), stopped = [];
     for (const rule of rules.filter((item) => item.channels.some((channel) => ids.includes(Number(channel.channelId))))) {

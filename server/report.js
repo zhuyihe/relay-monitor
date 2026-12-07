@@ -1,6 +1,7 @@
 // 每日日报：自营站点前一天（业务时区的一整天）的经营汇总，字按 design/ui-copy-spec.md §10 写。
 // buildReport/sendReport 供 /api/report/preview、/api/report/send 端点调用；
 // startReportScheduler 由 lib/runtime.js 在初始化时启动，定时器挂在 rt 字段上。
+import { selectOwnStation } from "./stations.js";
 import { queryOwnData } from "../lib/providers.js";
 import { forecastDaily } from "../lib/forecast.js";
 import { BRAND } from "../lib/brand.js";
@@ -84,7 +85,8 @@ export const REPORT_TEXT = Object.freeze({
 // 汇总前一天（业务时区的一整天）的经营情况，返回 {title, text, html, degraded}
 export async function buildReport(rt, { nowMs = Date.now() } = {}) {
   const { store } = rt;
-  const configuredOwn = store.list().find((s) => s.isOwn && s.type === "newapi");
+  const { station: configuredOwn, conflict } = selectOwnStation(rt);
+  if (conflict) throw Object.assign(new Error(conflict.error), conflict);
   // 日报正文、HTML 和利润使用同一份售价/转售配置，读取期间的修改留到下一次生成。
   const own = configuredOwn ? { ...configuredOwn, resoldAdminKeys: (configuredOwn.resoldAdminKeys || []).map((key) => ({ ...key })) } : null;
   if (!own) throw Object.assign(new Error(OWN_STATION_UNSET), { code: "OWN_STATION_UNSET" });
@@ -430,6 +432,8 @@ const noReportChannels = () => Object.assign(new Error(errorText({ code: "REPORT
 // 不影响当天的定时发送。构建失败会抛错，由调用方决定响应状态码。
 // 没有可发的渠道时先报错，不去读上游生成日报；和定时发送用同一句话。
 export async function sendReport(rt, channelIds) {
+  const { conflict } = selectOwnStation(rt);
+  if (conflict) throw Object.assign(new Error(conflict.error), conflict);
   const channels = reportChannels(rt, channelIds);
   if (!channels.length) throw noReportChannels();
   const { title, text, html } = await buildReport(rt);
@@ -444,7 +448,7 @@ const REPORT_RETRY_MS = 60000;
 export function startReportScheduler(rt) {
   if (rt._reportTimer) clearInterval(rt._reportTimer); // HMR/重复初始化时防止双定时器
   rt._reportTimer = setInterval(async () => {
-    if (rt._reportRunning) return;
+    if (rt._reportRunning || selectOwnStation(rt).conflict) return;
     const cfg = rt.store.settings.dailyReport;
     if (!cfg?.enabled || !cfg.time) return;
     const now = Date.now();

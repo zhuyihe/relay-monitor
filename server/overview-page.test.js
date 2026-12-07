@@ -69,7 +69,7 @@ test("首页客户消费共用用户运营快照，财务收入和覆盖金额�
   assert.equal(result.financial.asOf, f.now - 300000);
   assert.deepEqual([result.coverage.covered, result.coverage.missing], [9, 2]);
   assert.equal(result.coverage.ratio, 9 / 11);
-  assert.deepEqual(f.calls, [{ input: { preset: "today" }, options: { cacheOnly: true, passive: true, nowMs: f.now } }, { input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true, nowMs: f.now } }]);
+  assert.deepEqual(f.calls, [{ input: { preset: "today" }, options: { cacheOnly: true, passive: true, ownStationId: "own", nowMs: f.now } }, { input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true, ownStationId: "own", nowMs: f.now } }]);
   assert.equal(result.users.activity.count, 1);
   assert.equal(result.users.reminderCount, 1);
 });
@@ -78,7 +78,7 @@ test("昨天汇总只读完整历史日志，客户余额和提醒仍是当前�
   t.mock.method(globalThis, "fetch", async () => { throw Error("昨日不得触发取数或回补"); });
   const f = runtime();
   const result = await overviewPage(f.rt, { preset: "yesterday", now: f.now });
-  assert.deepEqual(f.calls, [{ input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true, nowMs: f.now } }]);
+  assert.deepEqual(f.calls, [{ input: { preset: "yesterday" }, options: { cacheOnly: true, passive: true, ownStationId: "own", nowMs: f.now } }]);
   assert.equal(result.users.activity.count, 2);
   assert.deepEqual(result.users.consumption, { amount: 60, asOf: f.now });
   assert.equal(result.users.balanceAt, f.now);

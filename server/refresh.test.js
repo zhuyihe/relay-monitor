@@ -190,3 +190,10 @@ test("令牌作废的那一轮，自营站点的后台轮询必须真读并发�
   await assert.rejects(queryAccountIdentity(own, { shareOwnSelf: true }));
   assert.equal(calls, 3);
 });
+
+test("遗留双活时后台照常刷新上游，并跳过两条自营记录", async (t) => {
+  const { rt, stations, calls } = makeRt(t);
+  stations.push({ ...stations[0], id: "duplicate", type: "sub2api" });
+  await refreshAll(rt, { background: true });
+  assert.deepEqual([hits(calls, "own.test"), hits(calls, "up1.test")], [0, 1]);
+});

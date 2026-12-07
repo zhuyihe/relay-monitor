@@ -1,11 +1,12 @@
+import { selectOwnStation } from "./stations.js";
 import { seedOwnChannelList } from "./own-helpers.js";
 import { createHash, randomUUID } from "node:crypto";
 import { queryNewApiReconciliationMetadata, queryReconciliationMetadata, queryAccountIdentity, queryKeyReconciliationStat, queryOwnChannels, queryStation } from "../lib/providers.js";
 import { connectionDiagnostic } from "../lib/connection-test.js";
-import { describeError, errorCodeOf } from "../lib/error-copy.js";
+import { describeError, errorCodeOf, errorText } from "../lib/error-copy.js";
 import { onboardingBaseUrl, storedIdentity, publicOnboardingStation, onboardingConnectionPatch, normalizeBatchInput, ONBOARDING_TYPES, ACCOUNT_TYPE_VALUES,
   coalesceVerifiedBatchGroups, normalizeBatchRecoveryIntent } from "../lib/channel-onboarding.js";
-import { stationBusinessVersion } from "../db/store.js";
+import { assertOwnStationEdit, isActiveOwnStation, stationBusinessVersion } from "../db/store.js";
 import { completedBillingDayWindow, canonicalBillingKey, applyScopePolicy, normalizeRuleSourceBinding, reconciliationBillingSchedule } from "../lib/reconciliation-scope-policy.js";
 import { ChannelOnboardingRepository } from "./channel-onboarding-repository.js";
 import { workflowAction } from "../lib/workflow-actions.js";
@@ -94,6 +95,49 @@ function frozen(value) {
 
 const previewFailure = (code, message) => Object.assign(new Error(message), { code });
 
+export async function saveStationWithCatalogue(rt, input, previous = null, options = {}) {
+  const editing = previous !== null;
+  const before = editing ? { ...previous } : null;
+  assertOwnStationEdit(before, input);
+  // 即使看起来没动连接，也防止这次保存覆盖另一请求刚更新的凭证，或者在上游升为自营后绕开核验。
+  const expectedResourceVersion = stationBusinessVersion(before);
+  if (editing && options.expectedResourceVersion != null && options.expectedResourceVersion !== expectedResourceVersion) {
+    throw previewFailure("RESOURCE_CHANGED", "站点设置已变化，请重新打开后再试");
+  }
+  options = { ...options, expectedResourceVersion };
+  const candidate = {
+    id: before?.id, type: input.type ?? before?.type,
+    baseUrl: before?.isOwn ? before.baseUrl : String(("baseUrl" in input ? input.baseUrl : before?.baseUrl) ?? "").trim(),
+    accessToken: String(("accessToken" in input ? input.accessToken : before?.accessToken) ?? "").trim(),
+    userId: String(("userId" in input ? input.userId : before?.userId) ?? "").trim(),
+    isOwn: "isOwn" in input ? !!input.isOwn : !!before?.isOwn,
+    monitorEnabled: "monitorEnabled" in input ? input.monitorEnabled !== false : before?.monitorEnabled,
+    archivedAt: input.archived === false ? null : before?.archivedAt,
+  };
+  if (input.isOwn && candidate.monitorEnabled === false) throw previewFailure("OWN_STATION_MONITOR_REQUIRED", "请开启自营站点监控");
+  const needsCatalogue = isActiveOwnStation(candidate) && (!isActiveOwnStation(before)
+    || candidate.accessToken !== (before.accessToken || "") || candidate.userId !== (before.userId || "")
+    || ("baseUrl" in input && /[?#]/.test(before.baseUrl)));
+  if (!needsCatalogue) {
+    const station = editing ? await rt.store.update(before.id, input, options) : await rt.store.add(input);
+    return { station, cataloguePublished: false };
+  }
+  if (candidate.type !== "newapi") throw previewFailure("OWN_STATION_TYPE_INVALID", "请使用 New API 类型设置自营站点");
+  if (!onboardingBaseUrl(candidate.baseUrl)) throw previewFailure("INVALID_BASE_URL", "请检查自营站点地址");
+  rt.store.assertOwnStationAvailable(candidate, { creating: !before?.isOwn, confirmNewOwnStation: input.confirmNewOwnStation === true });
+  if (before?.accessToken && !("accessToken" in input) && onboardingBaseUrl(before.baseUrl) !== onboardingBaseUrl(candidate.baseUrl)) {
+    const code = "ENDPOINT_CHANGED_SECRET_REQUIRED";
+    throw previewFailure(code, errorText({ code }));
+  }
+  const module = rt.channelOnboarding || await startChannelOnboarding(rt).catch(() => null);
+  if (!module) throw previewFailure("NOT_READY", "系统还没准备好，请稍后刷新");
+  const station = await module.saveOwnStation(candidate, input, before, options);
+  if (station && !isActiveOwnStation(before)) {
+    void Promise.resolve().then(() => rt.userOps?.runOnce?.()).catch(() => {});
+  }
+  return { station, cataloguePublished: !!station };
+}
+
 function ownSourceIdentity(station, identity) {
   const baseUrl = onboardingBaseUrl(identity?.baseUrl), accountId = String(identity?.accountId || "").trim();
   if (identity?.provider !== "newapi" || !accountId || baseUrl !== onboardingBaseUrl(station.baseUrl)) {
@@ -170,7 +214,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
   const now = dependencies.now || Date.now;
   let catalogue = null, links = [], syncError = null, syncErrorCode = null;
   const previews = new Map(), guardFacts = new WeakMap();
-  const own = () => rt.store.list().find((station) => station.isOwn && station.type === "newapi") || null;
+  const own = () => selectOwnStation(rt).station;
   const resources = () => rt.store.list({ includeUnmonitored: true }).filter((station) => !station.isOwn && TYPES.includes(station.type));
   const reusable = (item) => item && (item.existing || item.candidate);
   const sourceVersion = () => ownVersion(own(), catalogue?.ownSource);
@@ -275,6 +319,8 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
     const [savedLinks, allRules] = await Promise.all([repository.listLinks(), rt.reconciliation?.listRules?.({ includeArchived: true }) || []]);
     const stations = rt.store.list({ includeUnmonitored: true, includeArchived: true }).filter((station) => !station.isOwn && TYPES.includes(station.type));
     const source = getSourceCatalogue(), inspect = sourceInspectorForRead(), accounts = new Map(), unverifiedResources = [], actions = [];
+    const identifiedByChannel = await identifiedKeysByChannel(rt, own());
+    const sourceStationId = own()?.id === source.ownSource?.stationId ? source.ownSource?.stationId : null;
     const active = (rule) => rule.enabled && !rule.archivedAt;
     const channelIds = (members) => [...new Set(members.map((member) => Number(member.channelId)))].sort((a, b) => a - b);
     for (const station of stations) {
@@ -284,7 +330,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
       resource.purposes.billingRuleIds = allRules.filter((rule) => rule.upstreamStationId === station.id).map((rule) => rule.id).sort();
       if (!identity) {
         unverifiedResources.push(resource);
-        const members = savedLinks.filter((link) => link.stationId === station.id && link.ownStationId === source.ownSource?.stationId);
+        const members = savedLinks.filter((link) => link.stationId === station.id && link.ownStationId === sourceStationId);
         // 没确认身份的上游：系统自己试读（server/upstream-auto-verify.js），不再让人去点「测试读取」；只有只用 Key 的上游、有渠道还没连上时才要人去连
         if (station.type === "newapi-key" && members.length) actions.push(workflowAction("connect_channels",
           { stationId: station.id, ownStationId: source.ownSource?.stationId || null, channelIds: channelIds(members) }));
@@ -385,8 +431,7 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
       actions.push(...account.actions);
     }
     let sourceUnconfirmed = false;
-    const identifiedByChannel = await identifiedKeysByChannel(rt, own());
-    const channels = source.channels.map((channel) => {
+    const channels = (sourceStationId ? source.channels : []).map((channel) => {
       const members = savedLinks.filter((link) => link.ownStationId === source.ownSource?.stationId && link.channelId === Number(channel.id) && rt.store.get(link.stationId));
       const monitored = members.filter((link) => rt.store.get(link.stationId).monitorEnabled !== false && !rt.store.get(link.stationId).archivedAt);
       const related = allRules.filter((rule) => rule.ownStationId === source.ownSource?.stationId
@@ -404,13 +449,13 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
       return { ...associationOf(rule), reason, tokenId: rule.tokenId, tokenName: rule.tokenName || reconciliationKeyName(rule) };
     }).sort((a, b) => a.ruleId.localeCompare(b.ruleId));
     const unlinked = channels.filter((channel) => !channel.missing && channel.reconciliation.status === "unconfigured").map((channel) => channel.id);
-    if (source.ownSource && unlinked.length) actions.push(workflowAction("connect_channels", { ownStationId: source.ownSource.stationId, channelIds: unlinked }));
+    if (sourceStationId && unlinked.length) actions.push(workflowAction("connect_channels", { ownStationId: source.ownSource.stationId, channelIds: unlinked }));
     if (own() && (source.stale || sourceUnconfirmed)) {
       actions.push(workflowAction("review_source", { ownStationId: own().id, channelIds: channels.map((channel) => channel.id) }));
     }
     // ownStationId：channels（渠道列表）属于哪个自营站点，前端按「自营站点 id:渠道 id」记渠道名时用（版式 PR 5，总指挥特许只加这一个字段）
     return { accounts: [...accounts.values()].sort((a, b) => a.accountKey.localeCompare(b.accountKey)),
-      unverifiedResources: unverifiedResources.sort((a, b) => a.id.localeCompare(b.id)), unmatchedAssociations, channels, ownStationId: source.ownSource?.stationId || null,
+      unverifiedResources: unverifiedResources.sort((a, b) => a.id.localeCompare(b.id)), unmatchedAssociations, channels, ownStationId: sourceStationId || null,
       actions: [...new Map(actions.map((item) => [item.id, item])).values()], generatedAt: new Date(now()).toISOString(), tz: businessTimeZone() };
   }
 
@@ -771,46 +816,146 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
     return JSON.stringify([content, channels.map(({ models, testModel, autoBan, statusTime, statusReason, configHash, ...channel }) => channel)]);
   }
 
+  function buildCatalogue(station, ownSource, channels, syncedAt = now()) {
+    const nextChannels = channels.map((channel) => ({
+      id: Number(channel.id), name: String(channel.name || ""), type: channel.type, status: channel.status,
+      models: channel.models || [], testModel: channel.testModel ?? null, autoBan: channel.autoBan ?? null,
+      statusTime: channel.statusTime ?? null, statusReason: channel.status === 2 ? channel.statusReason ?? null : null,
+      configHash: channel.configHash ?? null,
+      baseUrl: channel.baseUrl, groups: channel.groups || [], revision: channelRevisionOf(ownSource.namespaceKey, channel), missing: false,
+    }));
+    const previous = catalogue?.ownStationId === station.id && catalogue?.ownSource?.namespaceKey === ownSource.namespaceKey ? catalogue.channels : [];
+    const ids = new Set(nextChannels.map((channel) => channel.id));
+    return { ownStationId: station.id, ownSource, sourceVersion: ownVersion(station, ownSource), syncedAt,
+      totalValidated: channels.totalValidated === true, catalogueTotal: channels.catalogueTotal ?? null,
+      channels: [...nextChannels, ...previous.filter((channel) => !ids.has(channel.id))
+        .map((channel) => channels.totalValidated === true ? { ...channel, missing: true } : channel)] };
+  }
+
+  function publishCatalogue(station, channels, value) {
+    // 只比内容，不比同步时刻，定时同步不用每次清上游身份缓存。
+    const changed = catalogueContent(catalogue) !== catalogueContent(value);
+    catalogue = value;
+    syncError = null; syncErrorCode = null;
+    if (changed) {
+      rt._reconciliationResultCache?.clear();
+      rt.reconciliation?.invalidateSources?.();
+    }
+    seedOwnChannelList(rt, station, channels);
+  }
+
+  async function readOwnCandidate(connection) {
+    if (connection.type !== "newapi") throw previewFailure("OWN_STATION_TYPE_INVALID", "请使用 New API 类型设置自营站点");
+    const baseUrl = onboardingBaseUrl(connection.baseUrl);
+    if (!baseUrl) throw previewFailure("INVALID_BASE_URL", "请检查自营站点地址");
+    if (!connection.accessToken) throw previewFailure("ACCESS_TOKEN_REQUIRED", "请填访问令牌");
+    const candidate = { ...connection, baseUrl };
+    const identity = await queryIdentity(candidate, { redirect: "manual" }).catch((error) => {
+      const code = error.code === "UPSTREAM_IDENTITY_CHANGED" ? "OWN_USER_ID_MISMATCH"
+        : ["UPSTREAM_AUTH_DENIED", "AUTHENTICATION_FAILED", "ACCESS_TOKEN_SCOPE_DENIED", "ACCESS_TOKEN_LEGACY_RETIRED"].includes(error.code)
+          ? "OWN_TOKEN_REJECTED" : "OWN_IDENTITY_UNAVAILABLE";
+      throw Object.assign(previewFailure(code, errorText({ code })), { scope: error.scope });
+    });
+    const source = ownSourceIdentity(candidate, identity);
+    candidate.userId ||= source.accountId;
+    const channels = await queryChannels(candidate, { fresh: true }).catch((error) => {
+      const code = ["ACCESS_TOKEN_SCOPE_DENIED", "UPSTREAM_AUTH_DENIED", "AUTHENTICATION_FAILED", "ACCESS_TOKEN_LEGACY_RETIRED"].includes(error.code)
+        ? "OWN_CHANNEL_READ_DENIED" : "OWN_CHANNEL_CATALOGUE_UNAVAILABLE";
+      throw Object.assign(previewFailure(code, errorText({ code })), { scope: error.scope });
+    });
+    return { candidate, source, channels };
+  }
+
+  async function assertOwnAccount(previous, candidate, source) {
+    if (!previous) return;
+    const identities = previous.verifiedIdentity ? [previous.verifiedIdentity] : [];
+    let pricingNamespaces = [];
+    if (previous.isOwn) {
+      const evidence = await repository.listOwnSourceEvidence(previous.id);
+      pricingNamespaces = evidence.pricingNamespaces;
+      if (catalogue?.ownStationId === previous.id && catalogue.ownSource) identities.push(catalogue.ownSource);
+      for (const binding of evidence.rules) {
+        const { ownSource } = normalizeRuleSourceBinding(binding);
+        if (ownSource) identities.push(ownSource);
+      }
+      if (!identities.length && !pricingNamespaces.length) {
+        const savedUserId = String(previous.userId ?? "").trim();
+        if (savedUserId) identities.push({ provider: "newapi", baseUrl: previous.baseUrl, accountId: savedUserId });
+        else if (previous.accessToken) {
+          const identity = previous.accessToken === candidate.accessToken && onboardingBaseUrl(previous.baseUrl) === candidate.baseUrl
+            ? source : await queryIdentity(previous, { redirect: "manual" }).catch(() => null);
+          if (identity) identities.push(identity);
+        }
+        if (!identities.length && (previous.accessToken || evidence.rules.length || await repository.hasOwnHistory(previous.id))) {
+          const code = "OWN_SOURCE_UNCONFIRMED";
+          throw previewFailure(code, errorText({ code }));
+        }
+      }
+    }
+    const knownIds = new Set(identities.map((identity) => String(identity.accountId)));
+    const mismatch = identities.some((identity) => identity.provider !== source.provider || onboardingBaseUrl(identity.baseUrl) !== source.baseUrl
+      || String(identity.accountId) !== source.accountId
+      || (identity.namespaceKey && identity.namespaceKey !== source.namespaceKey))
+      || pricingNamespaces.some((namespace) => namespace !== source.namespaceKey);
+    if (mismatch) {
+      const code = "OWN_ACCOUNT_MISMATCH";
+      const [expectedAccountId] = knownIds;
+      throw Object.assign(previewFailure(code, errorText({ code })), knownIds.size === 1 && expectedAccountId !== source.accountId
+        ? { expectedAccountId, actualAccountId: source.accountId } : {});
+    }
+  }
+
+  async function testOwnStation(connection, previous) {
+    const { candidate, source } = await readOwnCandidate(connection);
+    await assertOwnAccount(previous, candidate, source);
+    return { baseUrl: candidate.baseUrl, userId: candidate.userId };
+  }
+
+  async function saveOwnStation(connection, input, previous, options) {
+    const { candidate, source, channels } = await readOwnCandidate(connection);
+    await assertOwnAccount(previous, candidate, source);
+    const verifiedInput = { ...input, baseUrl: candidate.baseUrl, userId: candidate.userId };
+    const checkedAt = now();
+    const station = await withSourceLock(null, () => stationLock([previous?.id], () => {
+      let value;
+      const hooks = { ...options, verifiedIdentity: source,
+        within(conn, next) {
+          value = buildCatalogue(next, { ...source, stationId: next.id }, channels, checkedAt);
+          return repository.saveCatalogue(value, conn);
+        },
+        onPublished(next) { publishCatalogue(next, channels, value); },
+      };
+      return previous ? rt.store.updateLocked(previous.id, verifiedInput, hooks) : rt.store.add(verifiedInput, hooks);
+    }));
+    if (station) {
+      if (rt.store.settings?.channelHealthEnabled) rt.channelHealth?.wake();
+      if (rt.reconciliation?.observeSoon) void rules().then((saved) => rt.reconciliation.observeSoon(saved
+        .filter((rule) => rule.ownStationId === station.id && rule.enabled && !rule.archivedAt).map((rule) => rule.id))).catch(() => {});
+    }
+    return station;
+  }
+
   async function sync() {
     if (rt._channelOnboardingSync) return rt._channelOnboardingSync;
     const pending = (async () => {
       const station = own();
       if (!station) { syncError = OWN_STATION_UNSET; syncErrorCode = "OWN_STATION_UNSET"; return list(); }
-      const resourceVersion = stationBusinessVersion(station), connection = structuredClone(station);
+      const resourceVersion = stationBusinessVersion(station), connection = structuredClone(station), startingCatalogue = catalogue;
+      const isCurrent = () => stationBusinessVersion(own()) === resourceVersion && catalogue === startingCatalogue;
       try {
         const ownSource = ownSourceIdentity(connection, await queryIdentity(connection, { shareOwnSelf: true }));
         connection.userId ||= ownSource.accountId;
         const channels = await queryChannels(connection);
-        const nextChannels = channels.map((channel) => ({
-          id: Number(channel.id), name: String(channel.name || ""), type: channel.type, status: channel.status,
-          models: channel.models || [], testModel: channel.testModel ?? null, autoBan: channel.autoBan ?? null,
-          statusTime: channel.statusTime ?? null, statusReason: channel.status === 2 ? channel.statusReason ?? null : null,
-          configHash: channel.configHash ?? null,
-          baseUrl: channel.baseUrl, groups: channel.groups || [], revision: channelRevisionOf(ownSource.namespaceKey, channel), missing: false,
-        }));
         await withSourceLock(null, () => stationLock([station.id], async () => {
-          if (stationBusinessVersion(own()) !== resourceVersion) throw previewFailure("OWN_STATION_CHANGED", "刷新渠道列表期间自营站点改过，请再刷新一次");
-          const previous = catalogue?.ownSource?.namespaceKey === ownSource.namespaceKey ? catalogue.channels : [];
-          const ids = new Set(nextChannels.map((channel) => channel.id));
-          const value = { ownStationId: station.id, ownSource, sourceVersion: ownVersion(station, ownSource), syncedAt: now(),
-            totalValidated: channels.totalValidated === true, catalogueTotal: channels.catalogueTotal ?? null,
-            channels: [...nextChannels, ...previous.filter((channel) => !ids.has(channel.id))
-              .map((channel) => channels.totalValidated === true ? { ...channel, missing: true } : channel)] };
-          // 自营站点的身份和渠道目录真的变了，才清核算的上游缓存和结果缓存（P1b）：5 分钟一次的同步每次都清，
-          // 上游身份「30 分钟重读」就走不到了。只比内容，不比同步时刻
-          const changed = catalogueContent(catalogue) !== catalogueContent(value);
+          if (!isCurrent()) return;
+          const value = buildCatalogue(station, ownSource, channels);
           await repository.saveCatalogue(value);
-          catalogue = value;
-          syncError = null; syncErrorCode = null;
-          if (changed) {
-            rt._reconciliationResultCache?.clear();
-            rt.reconciliation?.invalidateSources?.();
-          }
-          // 刚读到的这份就是最新的渠道列表：写进共用的缓存（利润、模型供需、对账读渠道列表都用它），不再清掉让它们各读一遍
-          seedOwnChannelList(rt, station, channels);
+          publishCatalogue(station, channels, value);
         }));
         if (rt.store.settings?.channelHealthEnabled) rt.channelHealth?.wake();
-      } catch (error) { syncError = failure(error, [connection]); syncErrorCode = failureCode(error, [connection], "SYNC_FAILED"); }
+      } catch (error) {
+        if (isCurrent()) { syncError = failure(error, [connection]); syncErrorCode = failureCode(error, [connection], "SYNC_FAILED"); }
+      }
       return list();
     })().finally(() => { rt._channelOnboardingSync = null; });
     rt._channelOnboardingSync = pending;
@@ -1749,14 +1894,15 @@ export function createChannelOnboardingModule(rt, dependencies = {}) {
   // 逐条判断：渠道列表只要有一条关联待复核就把整个渠道标为待复核，这里只去掉那一条，其余仍算有效。
   // 核算页按它把没开监控的站点上的核算关联归到对应的监控账号。
   function getMonitorLinks() {
-    const channels = new Map((catalogue?.channels || []).map((channel) => [Number(channel.id), channel]));
+    if (!catalogue || catalogue.ownStationId !== own()?.id) return [];
+    const channels = new Map(catalogue.channels.map((channel) => [Number(channel.id), channel]));
     return links.filter((link) => {
-      const channel = catalogue?.ownStationId === link.ownStationId ? channels.get(Number(link.channelId)) : null, station = rt.store.get(link.stationId);
+      const channel = catalogue.ownStationId === link.ownStationId ? channels.get(Number(link.channelId)) : null, station = rt.store.get(link.stationId);
       return channel && !channel.missing && link.channelRevision === channel.revision && station && station.monitorEnabled !== false && !station.archivedAt;
     }).map((link) => ({ ...link }));
   }
 
-  return { list, listAccounts, sync, probe, connect, inspectSource, getRuleSource: inspectSource, getSourceCatalogue, withSourceLock,
+  return { list, listAccounts, sync, testOwnStation, saveOwnStation, probe, connect, inspectSource, getRuleSource: inspectSource, getSourceCatalogue, withSourceLock,
     getPreviewGuard, assertPreviewGuard, probeBatch, connectBatch, recoverBatch, probeRuleEdit,
     probeAccountAuthorization, updateAccountAuthorization, recoverAccountAuthorization, confirmResourceIdentity, getMonitorLinks,
     async reloadLinks() { return withSourceLock(null, async () => { links = await repository.listLinks(); }); },

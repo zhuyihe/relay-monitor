@@ -5,6 +5,7 @@ import { ACCESS_TOKEN_LEGACY_RETIRED, accessTokenScopeText, isAccessTokenError }
 import { businessTimeZone } from "../lib/business-time.js";
 import { formatZonedDateTime } from "../lib/format.js";
 import { stationDisplayName } from "../lib/overview-actions.js";
+import { selectOwnStation } from "./stations.js";
 import { broadcast } from "../lib/notify.js";
 import { ACCESS_TOKEN_SCOPE_FIX, accessTokenStatusText, fillIssueCopy, reconciliationIssue } from "../lib/reconciliation-contract.js";
 
@@ -80,10 +81,11 @@ export const optionAlertKey = (ownStationId) => `opt:${ownStationId}`;
 // 一发现读不到（不管多久、不管会不会推）就记一行：active、first_seen_at 是这一刻，last_notified_at 留空。已经有一行在 active 就不动
 // （保留它原来的 first_seen_at，不会因为重启、按天粒度的账本状态行而往后漂）——重启后第一次检测也会走到这里，不看内存里上一次是什么
 // （审核 R2 第二轮 中-E，总指挥 10-26 定）。推送仍然只在 syncOptionUnreadableSince 看到满 24 小时、这一段还没推过时才做。
-export async function markOptionUnreadableSeen(repo, ownStationId, now = Date.now(), code = "OWN_OPTION_UNREADABLE") {
+export async function markOptionUnreadableSeen(rt, repo, ownStationId, now = Date.now(), code = "OWN_OPTION_UNREADABLE") {
   const key = optionAlertKey(ownStationId);
   return withSiteLock(key, async () => {
     const previous = await repo.getAlertState(key, code);
+    if (selectOwnStation(rt).station?.id !== ownStationId) return null;
     if (previous?.active) return Number(previous.first_seen_at);
     await repo.setAlertState(key, code, { active: true, firstSeenAt: now, lastSeenAt: now, lastNotifiedAt: null, recoveredAt: null });
     return now;
@@ -94,6 +96,7 @@ export async function notifyOptionUnreadable(rt, repo, ownStationId, code = "OWN
   const first = await withSiteLock(key, async () => {
     const now = Date.now();
     const previous = await repo.getAlertState(key, code);
+    if (selectOwnStation(rt).station?.id !== ownStationId) return null;
     const firstSeenAt = previous?.active && previous.first_seen_at != null ? Number(previous.first_seen_at) : now;
     // 这一段已经推过（markOptionUnreadableSeen 先写的行，或者上一轮已经推了）：只续 last_seen_at，不再推
     if (previous?.active && previous.last_notified_at != null) {
@@ -104,7 +107,8 @@ export async function notifyOptionUnreadable(rt, repo, ownStationId, code = "OWN
     return true;
   });
   if (!first) return;
-  const station = rt.store.get?.(ownStationId) || null;
+  const station = selectOwnStation(rt).station;
+  if (station?.id !== ownStationId) return;
   const name = station?.name ? stationDisplayName(station) : "";
   const line = (label, value) => `${label}：${value}`;
   const body = [

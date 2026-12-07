@@ -209,7 +209,8 @@ test("账单专用授权硬排除成本，不能被 includeInProfit 覆盖", () 
   const own = { id: "own", isOwn: true };
   const grant = { id: "grant", monitorEnabled: false, includeInProfit: true };
   const monitored = { id: "monitored", includeInProfit: true };
-  const result = selectCostUpstreams([own, grant, monitored], own.id);
+  const oldOwn = { id: "old-own", isOwn: true, includeInProfit: true };
+  const result = selectCostUpstreams([own, oldOwn, grant, monitored], own.id);
   assert.deepEqual(result.included, [monitored]);
   assert.deepEqual(result.excluded, []);
 });
@@ -294,7 +295,7 @@ test("财务适配与首页、每日利润读取同一份今日结果，不另�
     history: { usedBetween() { throw new Error("不能退回余额估算"); } } };
   t.mock.method(globalThis, "fetch", () => { throw new Error("适配层不能额外取数"); });
   assert.equal(await computeProfit(rt, { id: "own", cnyPerUsd: 999 }, { startMs: 1, now: 2, refreshToday: true }), summary);
-  assert.deepEqual(calls, [[{ preset: "custom", startMs: 1, endMs: 2, noCap: true }, { cacheOnly: true, refreshToday: true }]]);
+  assert.deepEqual(calls, [[{ preset: "custom", startMs: 1, endMs: 2, noCap: true }, { cacheOnly: true, refreshToday: true, ownStationId: "own" }]]);
 });
 
 test("统一核算缺金额时原样保留未知，不能用消费金额或余额补数", async () => {

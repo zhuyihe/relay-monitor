@@ -7,7 +7,7 @@ import { ownStationErrorCode } from "../../../../lib/error-copy.js";
 import { OWN_STATION_UNSET } from "../../../../lib/format.js";
 import { queryOwnLogAudit } from "../../../../lib/providers.js";
 import { resolveOwnWindow } from "../../../../server/own-helpers.js";
-import { ownStationOf } from "../../../../server/user-ops.js";
+import { selectOwnStation } from "../../../../server/stations.js";
 
 const MAX_ROWS_CAP = 20000;
 const sourceOf = (station) => station && JSON.stringify([
@@ -15,7 +15,8 @@ const sourceOf = (station) => station && JSON.stringify([
 ]);
 
 export const GET = withAuth(async (request, rt) => {
-  const own = ownStationOf(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   if (!own) {
     return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   }
@@ -28,7 +29,7 @@ export const GET = withAuth(async (request, rt) => {
   const longContextTokens = Math.max(1000, Number(sp.get("longCtx")) || 200000);
 
   const source = sourceOf(own);
-  const sourceChanged = () => sourceOf(ownStationOf(rt)) !== source;
+  const sourceChanged = () => sourceOf(selectOwnStation(rt).station) !== source;
   const changedResponse = () => json({ error: "自营站点已变更，请刷新后重试", code: "RESOURCE_CHANGED" }, 409);
   const cache = (rt._ownAuditCache ||= new Map());
   const cacheKey = JSON.stringify([source, range, tz, startMs, model, username, group, maxRows, longContextTokens]);

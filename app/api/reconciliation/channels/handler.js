@@ -1,3 +1,4 @@
+import { selectOwnStation } from "../../../../server/stations.js";
 import { createReconciliationModule } from "../../../../server/reconciliation.js";
 import { startChannelOnboarding } from "../../../../server/channel-onboarding.js";
 import { createChannelProfitModule } from "../../../../server/channel-profit.js";
@@ -16,13 +17,17 @@ export async function handleChannelProfitRequest(request, rt, operation) {
   }
   const ownStationId = String((readOnly ? search.get("ownStationId") : body.ownStationId) || "");
   if (!ownStationId) return Response.json({ error: "请先设置自营站点", code: "OWN_STATION_UNSET" }, { status: 400 });
+  const { conflict } = selectOwnStation(rt);
+  if (conflict) return Response.json(conflict, { status: 409 });
   try {
     // 接入向导和对账模块没起来时先起（和别的接口一样按需起）
     rt.reconciliation ||= createReconciliationModule(rt);
+    if (operation === "key-usage") {
+      return Response.json(await rt.reconciliation.checkKeyUsage({ ownStationId, channelId: search.get("channelId"), upstreamStationId: search.get("upstreamStationId"), tokenId: search.get("tokenId") }));
+    }
     if (!rt.channelOnboarding) await startChannelOnboarding(rt);
     const module = rt.channelProfit ||= createChannelProfitModule(rt);
     const result = operation === "options" ? await module.options(ownStationId, { force: search.get("force") === "true" })
-      : operation === "key-usage" ? await rt.reconciliation.checkKeyUsage({ ownStationId, channelId: search.get("channelId"), upstreamStationId: search.get("upstreamStationId"), tokenId: search.get("tokenId") })
       : operation === "select-key" ? await module.selectKey({ ownStationId, channelId: body.channelId, upstreamStationId: body.upstreamStationId ?? null, tokenId: body.tokenId,
         ...(body.changeMode !== undefined && { changeMode: body.changeMode }), ...(body.effectiveAtMs !== undefined && { effectiveAtMs: body.effectiveAtMs }),
         ...(body.expectedRuleId !== undefined && { expectedRuleId: body.expectedRuleId }) })

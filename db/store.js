@@ -27,6 +27,28 @@ export function stationBusinessVersion(station) {
   ])).digest("hex");
 }
 
+export const isActiveOwnStation = (station) => station?.isOwn === true && !station.archivedAt && station.monitorEnabled !== false;
+
+export function assertOwnStationEdit(station, patch) {
+  if (station?.archivedAt && !station.isOwn && patch.isOwn && patch.archived !== false) {
+    throw Object.assign(new Error("请恢复自营站点并更新登录信息"), { code: "OWN_STATION_RESTORE_REQUIRED" });
+  }
+  if (station?.isOwn !== true) return;
+  if (patch.monitorEnabled === false || ("isOwn" in patch && !patch.isOwn)) {
+    throw Object.assign(new Error("请归档自营站点"), { code: "OWN_STATION_ARCHIVE_REQUIRED" });
+  }
+  if ("type" in patch && patch.type !== station.type) {
+    throw Object.assign(new Error("不能更改自营站点的类型"), { code: "OWN_STATION_TYPE_INVALID" });
+  }
+  if ("baseUrl" in patch && onboardingBaseUrl(patch.baseUrl) !== onboardingBaseUrl(station.baseUrl)) {
+    throw Object.assign(new Error("自营站点的地址不能直接更改"), { code: "OWN_STATION_BASE_URL_LOCKED" });
+  }
+  if (station.archivedAt && patch.archived !== false && ["accessToken", "userId"].some((field) =>
+    field in patch && String(patch[field] ?? "").trim() !== (station[field] || ""))) {
+    throw Object.assign(new Error("请恢复自营站点并更新登录信息"), { code: "OWN_STATION_RESTORE_REQUIRED" });
+  }
+}
+
 function clearHiddenCredentials(station) {
   const applicable = { newapi: ["accessToken", "userId"], "newapi-key": ["apiKey"],
     sub2api: ["accessToken"], "sub2api-password": ["email", "password"], fixed: [] }[station.type];
@@ -671,12 +693,34 @@ export class Store {
     return this.data.stations.find((s) => s.id === id);
   }
 
-  async add(input, { verifiedIdentity = null, onboardingOrigin, guard } = {}) {
+  assertOwnStationAvailable(station, { creating = false, confirmNewOwnStation = false } = {}) {
+    if (!isActiveOwnStation(station)) return;
+    if (station.type !== "newapi") {
+      throw Object.assign(new Error("请使用 New API 类型设置自营站点"), { code: "OWN_STATION_TYPE_INVALID" });
+    }
+    if (this.data.stations.some((other) => other.id !== station.id && isActiveOwnStation(other))) {
+      throw Object.assign(new Error("已有在用的自营站点"), { code: "OWN_STATION_ALREADY_EXISTS" });
+    }
+    if (!creating) return;
+    const archived = this.data.stations.filter((other) => other.isOwn === true && other.archivedAt);
+    const address = onboardingBaseUrl(station.baseUrl);
+    const sameAddress = address ? archived.filter((other) => onboardingBaseUrl(other.baseUrl) === address) : [];
+    if (sameAddress.length || archived.length && !confirmNewOwnStation) {
+      const archivedStations = (sameAddress.length ? sameAddress : archived).map(({ id, name, baseUrl, archivedAt }) => ({
+        id, name, baseUrl: onboardingBaseUrl(baseUrl), archivedAt,
+      }));
+      throw Object.assign(new Error("已有归档的自营站点"), {
+        code: sameAddress.length ? "OWN_STATION_ARCHIVED_EXISTS" : "OWN_STATION_ARCHIVE_CONFLICT", archivedStations,
+      });
+    }
+  }
+
+  async add(input, { verifiedIdentity = null, onboardingOrigin, guard, within, onPublished } = {}) {
     const session = importedSub2Session(input) ?? null;
     const included = input.monitorEnabled !== false && input.includeInProfit !== false;
     const station = {
       id: uid("st"),
-      name: String(input.name || "未命名上游").trim(),
+      name: input.isOwn ? String(input.name || "").trim() || "自营站点" : String(input.name || "未命名上游").trim(),
       type: input.type,
       baseUrl: String(input.baseUrl || "").trim(),
       monitorEnabled: input.monitorEnabled !== false,
@@ -725,9 +769,11 @@ export class Store {
     if (onboardingOrigin !== undefined) station.onboardingOrigin = originMarker(onboardingOrigin);
     return this._saveChange(() => {
       guard?.(null);
+      this.assertOwnStationAvailable(station, { creating: true, confirmNewOwnStation: input.confirmNewOwnStation === true });
       const stations = [...this.data.stations, station];
       return { data: { ...this.data, stations }, guard: guard && (() => guard(null)),
-        publish: () => { this.data.stations = stations; }, value: station };
+        within: within && ((conn) => within(conn, station)),
+        publish: () => { this.data.stations = stations; onPublished?.(station); }, value: station };
     });
   }
 
@@ -736,7 +782,7 @@ export class Store {
   }
 
   async updateLocked(id, patch, { verifiedIdentity, expectedAuthVersion, expectedResourceVersion,
-    onboardingOrigin, authorizationUpdateRef, guard } = {}) {
+    onboardingOrigin, authorizationUpdateRef, guard, within, onPublished } = {}) {
     const identity = verifiedIdentity === undefined ? undefined : verifiedAccount(verifiedIdentity);
     return this._changeStationLocked(id, (s) => {
       guard?.(this.get(id));
@@ -746,6 +792,7 @@ export class Store {
       if (expectedResourceVersion != null && expectedResourceVersion !== stationBusinessVersion(s)) {
         throw Object.assign(new Error("资源配置已变化，请重新预览"), { code: "RESOURCE_CHANGED" });
       }
+      assertOwnStationEdit(s, patch);
       const before = {
         type: s.type, baseUrl: s.baseUrl, email: s.email,
         accessToken: s.accessToken, password: s.password, userId: s.userId, apiKey: s.apiKey,
@@ -753,10 +800,11 @@ export class Store {
       const type = patch.type || s.type, baseUrl = patch.baseUrl ?? s.baseUrl;
       const keepAccessToken = type === "sub2api" && type === s.type && sameEndpoint(baseUrl, s.baseUrl);
       const accessToken = String(patch.accessToken ?? "").trim() || (keepAccessToken ? s.accessToken : "");
-      const session = importedSub2Session({ ...patch, type, baseUrl, accessToken });
-      const fields = ["name", "type", "baseUrl", "accessToken", "userId", "apiKey", "email"];
+      const session = s.isOwn ? undefined : importedSub2Session({ ...patch, type, baseUrl, accessToken });
+      const fields = s.isOwn ? ["name", "accessToken", "userId"] : ["name", "type", "baseUrl", "accessToken", "userId", "apiKey", "email"];
       for (const f of fields) if (f in patch) s[f] = String(patch[f] ?? "").trim();
-      if ("password" in patch) s.password = String(patch.password ?? "");
+      if (s.isOwn && identity && "baseUrl" in patch && s.baseUrl.replace(/\/+$/, "") !== patch.baseUrl) s.baseUrl = patch.baseUrl;
+      if (!s.isOwn && "password" in patch) s.password = String(patch.password ?? "");
       if (session || keepAccessToken) s.accessToken = session?.accessToken ?? accessToken;
       if (s.type !== before.type) clearHiddenCredentials(s);
       // 换了站点（协议、主机、端口；原来没填地址也算）：已保存的令牌、密码、Key 不沿用，这次没重新填就不让保存，免得下次刷新发到新地址
@@ -772,10 +820,12 @@ export class Store {
           ...(changes.length ? {} : { previousIncluded: s.includeInProfit !== false }) }];
         s.includeInProfit = included;
       }
+      const promotingOwn = !s.isOwn && !!patch.isOwn;
       if ("isOwn" in patch) s.isOwn = !!patch.isOwn;
       if ("monitorEnabled" in patch) s.monitorEnabled = patch.monitorEnabled !== false;
       if (patch.archived === false) s.archivedAt = null;
       if (s.monitorEnabled === false) s.isOwn = false;
+      this.assertOwnStationAvailable(s, { creating: promotingOwn, confirmNewOwnStation: patch.confirmNewOwnStation === true });
       if ("noRenewal" in patch || s.type === "fixed") {
         const noRenewal = s.type !== "fixed" && !!patch.noRenewal;
         if (noRenewal !== !!s.noRenewal && s.alertState) {
@@ -826,14 +876,14 @@ export class Store {
       }
       // 即使原缓存为空，也须覆盖提交期间后台取得的旧凭证令牌。
       if (credsChanged) return { s2Tokens: session || null };
-    }, { guard: guard && (() => guard(this.get(id))) });
+    }, { guard: guard && (() => guard(this.get(id))), within, onPublished });
   }
 
-  _changeStation(id, apply) {
-    return this.withStationLocks([id], () => this._changeStationLocked(id, apply));
+  _changeStation(id, apply, options) {
+    return this.withStationLocks([id], () => this._changeStationLocked(id, apply, options));
   }
 
-  _changeStationLocked(id, apply, { guard } = {}) {
+  _changeStationLocked(id, apply, { guard, within, onPublished } = {}) {
     return this._saveChange(() => {
       const current = this.get(id);
       if (!current) return null;
@@ -846,6 +896,7 @@ export class Store {
       return {
         data: { ...this.data, stations },
         guard,
+        within: within && ((conn) => within(conn, next)),
         // 保留刷新持有的对象及提交期间更新的余额、令牌等未编辑字段。
         publish: () => {
           if ("noRenewal" in fields) {
@@ -853,6 +904,7 @@ export class Store {
             fields.alertState = resetNoRenewalAlertState(current.alertState);
           }
           Object.assign(current, fields);
+          onPublished?.(current);
         },
         value: current,
       };
@@ -923,8 +975,11 @@ export class Store {
     return this._changeStation(id, (s) => { s.archivedAt ||= new Date().toISOString(); });
   }
 
-  async restore(id) {
-    return this._changeStation(id, (s) => { if (s.archivedAt) s.archivedAt = null; });
+  async restore(id, options) {
+    return this._changeStation(id, (s) => {
+      if (s.archivedAt) s.archivedAt = null;
+      this.assertOwnStationAvailable(s);
+    }, options);
   }
 
   async withStationLocks(ids, action) {
@@ -956,6 +1011,7 @@ export class Store {
   // 只往前挪，不回退——上一次记的时刻比这次晚就不覆盖（理论上不会发生，稳妥起见还是判一下）
   async setKeyAgentLastSuccessAt(id, atMs) {
     await this._changeStation(id, (s) => {
+      if (!isActiveOwnStation(s) || s.type !== "newapi") return;
       if (s.keyAgentLastSuccessAtMs == null || atMs > s.keyAgentLastSuccessAtMs) s.keyAgentLastSuccessAtMs = atMs;
     });
   }

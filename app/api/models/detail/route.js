@@ -11,6 +11,7 @@ export const GET = withAuth(async (request, rt) => {
   const name = new URL(request.url).searchParams.get("name") || "";
   if (!name) return json({ error: "请选一个模型", code: "MODEL_REQUIRED" }, 400);
   const detail = await modelDetail(rt, name);
+  if (detail.conflict) return json(detail.conflict, 409);
   if (detail.unset) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   if (detail.notFound) return json({ error: "找不到这个模型", code: "MODEL_NOT_FOUND" }, 404);
   return json(detail);

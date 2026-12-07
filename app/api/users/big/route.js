@@ -1,7 +1,8 @@
 // 重点用户名单及管理。只读本地目录和已有统计。
+import { selectOwnStation } from "../../../../server/stations.js";
 import { withAuth, json } from "../../../../lib/api.js";
 import { OWN_STATION_UNSET } from "../../../../lib/format.js";
-import { ownStationOf, userOpsOf } from "../../../../server/user-ops.js";
+import { userOpsOf } from "../../../../server/user-ops.js";
 import { currentUserSelection, saveUserSelection } from "../../../../server/user-ops-selection.js";
 
 const unset = () => json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
@@ -13,13 +14,15 @@ const errors = {
 };
 
 export const GET = withAuth(async (request, rt) => {
-  const own = ownStationOf(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   if (!own) return unset();
   return json(await currentUserSelection(rt, userOpsOf(rt).store, own.id, Date.now()));
 });
 
 export const PUT = withAuth(async (request, rt) => {
-  const own = ownStationOf(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   if (!own) return unset();
   const { stationId, revision, mode, userIds } = await request.json().catch(() => null) ?? {};
   if (!["auto", "manual"].includes(mode) || !Number.isSafeInteger(revision) || revision < 0

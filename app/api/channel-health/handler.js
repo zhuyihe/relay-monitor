@@ -1,3 +1,4 @@
+import { selectOwnStation } from "../../../server/stations.js";
 import {
   CHANNEL_HEALTH_ACTION_ID, CHANNEL_HEALTH_DAY_MS, CHANNEL_HEALTH_MAX_MODELS, CHANNEL_HEALTH_MODEL_MAX, CHANNEL_HEALTH_STATE_GROUPS, CHANNEL_HEALTH_STATES,
   HEARTBEAT_STEP_MS,
@@ -26,8 +27,9 @@ export async function handleChannelHealth(request, rt, operation, params) {
   const query = new URL(request.url).searchParams;
   const ownStationId = query.get("ownStationId") || "";
   if (!stationIdPattern.test(ownStationId)) return invalid();
-  const station = rt.store.get(ownStationId);
-  if (!station?.isOwn || station.type !== "newapi" || station.archivedAt || station.monitorEnabled === false) return notFound();
+  const { station, conflict } = selectOwnStation(rt);
+  if (conflict) return Response.json(conflict, { status: 409 });
+  if (station?.id !== ownStationId) return notFound();
   const ctx = service.context(ownStationId);
   if (!ctx) return Response.json({ error: "自营站点的渠道目录待同步", code: "CATALOGUE_UNVERIFIED" }, { status: 409 });
 

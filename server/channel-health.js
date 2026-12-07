@@ -1,3 +1,4 @@
+import { selectOwnStation } from "./stations.js";
 import { createHash } from "node:crypto";
 import { ownChannelConfigHash, testOwnChannel } from "../lib/providers.js";
 import { ownProbeRestriction } from "../lib/own-request-budget.js";
@@ -32,8 +33,8 @@ export function createChannelHealth(rt, {
   const settings = () => ({ ...CHANNEL_HEALTH_DEFAULTS, ...rt.store.settings });
 
   function context(ownStationId) {
-    const station = rt.store.get(ownStationId);
-    if (!station?.isOwn || station.type !== "newapi" || station.archivedAt || station.monitorEnabled === false) return null;
+    const station = selectOwnStation(rt).station;
+    if (!station || station.id !== ownStationId) return null;
     const catalogue = rt.channelOnboarding?.getSourceCatalogue({ copyChannels: false });
     if (!catalogue?.verified || catalogue.ownSource.stationId !== ownStationId) return null;
     if (cachedContext?.catalogueChannels !== catalogue.channels || cachedContext.stationId !== ownStationId
@@ -246,7 +247,7 @@ export function createChannelHealth(rt, {
 
   async function scan(time) {
     const config = settings();
-    const own = rt.store.list().find((station) => station.isOwn && station.type === "newapi");
+    const own = selectOwnStation(rt).station;
     const ctx = own && context(own.id);
     if (!ctx) return;
     const source = ctx.sourceId.toString("hex");
@@ -327,7 +328,7 @@ export function createChannelHealth(rt, {
 export function startChannelHealth(rt, dependencies) {
   const service = rt.channelHealth = createChannelHealth(rt, dependencies);
   const reconcileStartup = async () => {
-    const own = rt.store.list().find((station) => station.isOwn && station.type === "newapi");
+    const own = selectOwnStation(rt).station;
     if (!own) return;
     let ctx = service.context(own.id);
     if (!ctx && rt._channelOnboardingSync) {

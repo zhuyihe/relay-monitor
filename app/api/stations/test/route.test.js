@@ -11,6 +11,8 @@ async function route() {
       source: "export const withAuth = (handler) => handler; export const json = (value, status = 200) => Response.json(value, { status });" };
     if (url.endsWith("/server/key-agent.js")) return { format: "module", shortCircuit: true,
       source: "export const readKeyAgent = async (config) => { globalThis.__agentDestinationTest.push(config); return { ok: true }; }" };
+    if (url.endsWith("/server/channel-onboarding.js")) return { format: "module", shortCircuit: true,
+      source: "export const startChannelOnboarding = async (rt) => rt.startOnboarding();" };
     if (url.endsWith("/lib/providers.js")) return { format: "module", shortCircuit: true, source: [
       "export const STATION_TYPES = [{ value: \"newapi\" }, { value: \"newapi-key\" }, { value: \"fixed\" }];",
       "export async function queryStation(station) { globalThis.__stationTestCalls.push(station); return { result: { ok: true, latencyMs: 1, remaining: 1 } }; }",
@@ -69,11 +71,25 @@ test("测试读取服务仅对原来的地址沿用令牌", async (t) => {
   globalThis.__agentDestinationTest = [];
   t.after(() => { delete globalThis.__agentDestinationTest; delete globalThis.__stationTestCalls; });
   const station = { ...saved, keyAgentUrl: "https://agent.test/old", keyAgentSecret: "fixture-old" };
-  const runtime = { store: { list: () => [station] } };
+  const runtime = { store: { list: () => [station] }, channelOnboarding: { testOwnStation: async () => {} } };
   const ask = async (keyAgentUrl, keyAgentSecret) => (await (await POST(post({ stationId: station.id, isOwn: true, keyAgentUrl, keyAgentSecret }), runtime)).json()).keyAgent;
   assert.equal((await ask("https://other.test", " ")).code, "ENDPOINT_CHANGED_SECRET_REQUIRED");
   assert.equal(globalThis.__agentDestinationTest.length, 0);
   assert.equal((await ask("https://agent.test:443/new", "")).ok, true);
   assert.equal((await ask("https://other.test", "fixture-new")).ok, true);
   assert.deepEqual(globalThis.__agentDestinationTest.map((config) => config.keyAgentSecret), ["fixture-old", "fixture-new"]);
+});
+
+test("测试自营时按需启动接入向导，启动失败返回 503", async () => {
+  const { POST } = await route();
+  const input = { ...saved, isOwn: true, stationId: saved.id };
+  const onboarding = { testOwnStation: async () => ({ userId: "8" }) };
+  const start = test.mock.fn(async () => onboarding);
+  const runtime = { store: rt.store, startOnboarding: start };
+  const ok = await POST(post(input), runtime);
+  assert.deepEqual([ok.status, (await ok.json()).ok, start.mock.callCount()], [200, true, 1]);
+  assert.equal(globalThis.__stationTestCalls.at(-1).userId, "8");
+  runtime.startOnboarding = async () => { throw new Error("directory unavailable"); };
+  const failed = await POST(post(input), runtime);
+  assert.deepEqual([failed.status, (await failed.json()).code], [503, "NOT_READY"]);
 });

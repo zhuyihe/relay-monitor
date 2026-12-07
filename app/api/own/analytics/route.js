@@ -5,6 +5,7 @@ import { OWN_STATION_UNSET } from "../../../../lib/format.js";
 import { readOwnRows } from "../../../../server/own-raw-rows.js";
 import { dayKeyInTz, dayStartInTz, shiftDayLabel, zonedParts } from "../../../../lib/business-time.js";
 import { forecastDaily, forecastHourly } from "../../../../lib/forecast.js";
+import { selectOwnStation } from "../../../../server/stations.js";
 import {
   ownCache, readOwnAnalysisDirectory, computeProfit, computeFlowBreakdown, joinPrev, resolveOwnWindow,
 } from "../../../../server/own-helpers.js";
@@ -16,8 +17,8 @@ const ownFinancialVersion = (station) => station ? JSON.stringify([
 ]) : null;
 
 export const GET = withAuth(async (request, rt) => {
-  const { store } = rt;
-  const configuredOwn = store.list().find((s) => s.isOwn && s.type === "newapi");
+  const { station: configuredOwn, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   // 一次响应里的分日收入、利润和售价说明共用配置快照，不混入异步读取期间的编辑。
   const own = configuredOwn ? { ...configuredOwn, resoldAdminKeys: (configuredOwn.resoldAdminKeys || []).map((key) => ({ ...key })) } : null;
   if (!own) {
@@ -41,7 +42,7 @@ export const GET = withAuth(async (request, rt) => {
   const wideStart = dayStartInTz(shiftDayLabel(todayLabel, -34), tz); // 预测需要更长的历史
 
   const cache = ownCache(rt);
-  const cacheKey = `${range}|${tz}`;
+  const cacheKey = `${own.id}|${range}|${tz}`;
   const hit = cache.get(cacheKey);
   const refresh = request.method === "POST";
   if (!refresh && hit && hit.payload.startMs === startMs && hit.accountingGeneration === accountingGeneration && Date.now() - hit.at < 60000) return json(hit.payload);
@@ -174,7 +175,7 @@ export const GET = withAuth(async (request, rt) => {
     };
     // 编辑配置会清缓存；较早开始的请求可以返回自己的快照，但不能把旧口径重新填回缓存。
     // 收入确认不了的那份不缓存：用户点「刷新」时要真的重新读
-    if (!profit.incomeUnconfirmed && !profit.error && (rt._reconciliationBillingGeneration || 0) === accountingGeneration && ownFinancialVersion(store.list().find((s) => s.isOwn && s.type === "newapi")) === ownVersion) {
+    if (!profit.incomeUnconfirmed && !profit.error && (rt._reconciliationBillingGeneration || 0) === accountingGeneration && ownFinancialVersion(selectOwnStation(rt).station) === ownVersion) {
       cache.set(cacheKey, { at: Date.now(), payload, accountingGeneration });
     }
     return json(payload);

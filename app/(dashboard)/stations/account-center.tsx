@@ -138,7 +138,7 @@ type AccountCenterProps = {
   reload: () => Promise<void>;
   // 页面每次读取上游列表后递增，上游账单随之重读
   reloadToken: number;
-  openEditor: (station: any) => void;
+  openEditor: (station: any, options?: { own?: boolean; restore?: boolean; focus?: "keyAgentUrl" | "keyAgentSecret" | "accessToken" | "apiKey" | "password" }) => void;
   openTrend: (station: any) => void;
   openSwapKey: (search: string) => void;
 };
@@ -214,11 +214,20 @@ export function useAccountCenter({
   useEffect(() => {
     if (!destination || destinationResolved.current || !loaded || !accountModel || loadingAccounts || loadingList || accountError || loadError) return;
     if (["connect", "coverage", "source", "channels", "swap-key"].includes(destination.action) && !destination.error) return;
-    destinationResolved.current = true;
-    if (destination.error) { setWorkflowError(destination.error); return; }
-    const account = accountModel.accounts.find((account) => destination.accountKey
+    const account = destination.error ? undefined : accountModel.accounts.find((account) => destination.accountKey
       ? account.accountKey === destination.accountKey && (!destination.stationId || account.resources.some((resource) => resource.id === destination.stationId))
       : account.resources.some((resource) => resource.id === destination.stationId));
+    if (!destination.error && destination.action === "authorization" && !account && destination.stationId) {
+      const own = stations.find((station) => station.id === destination.stationId && station.isOwn);
+      if (own) {
+        if (loadingMeta || !types.length) return;
+        destinationResolved.current = true;
+        openEditor(own, { own: true, restore: !!own.archivedAt, focus: "accessToken" });
+        return;
+      }
+    }
+    destinationResolved.current = true;
+    if (destination.error) { setWorkflowError(destination.error); return; }
     if (["verify", "verify-billing"].includes(destination.action)) {
       const original = stations.find((station) => station.id === destination.stationId && !station.archivedAt);
       if (!original) { setWorkflowError(`${ERROR_CATEGORIES.not_found.text}。`); return; }
@@ -255,7 +264,7 @@ export function useAccountCenter({
     if (account) setExpandedAccounts([account.accountKey]);
   // 只在上游列表和上游账单都读到后定位，自动刷新不重复打开更新登录信息。
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [destination, loaded, accountModel, loadingAccounts, loadingList, accountError, loadError]);
+  }, [destination, loaded, accountModel, loadingAccounts, loadingList, accountError, loadError, loadingMeta, types.length]);
 
   // 定位到的绑定：等上游账号与 Key 展开后滚到可见处
   useEffect(() => {

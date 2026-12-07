@@ -1,7 +1,10 @@
+import { selectOwnStation } from "../../../server/stations.js";
 import { connectionDiagnostic } from "../../../lib/connection-test.js";
 
 // Auth is provided by the route wrapper; this seam keeps request/result tests isolated.
 export async function handleChannelOnboardingRequest(request, rt, operation, params = {}) {
+  const { conflict } = selectOwnStation(rt);
+  if (conflict) return Response.json(conflict, { status: 409 });
   const module = rt.channelOnboarding;
   if (!module) return Response.json({ error: "系统还没准备好，请稍后刷新", code: "NOT_READY" }, { status: 503 });
   let body;

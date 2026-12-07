@@ -2,7 +2,9 @@
 import { withAuth, json } from "../../../lib/api.js";
 import { businessTimeZone } from "../../../lib/business-time.js";
 import { STATION_TYPES } from "../../../lib/providers.js";
-import { redact } from "../../../server/stations.js";
+import { redact, stationWriteError } from "../../../server/stations.js";
+import { saveStationWithCatalogue } from "../../../server/channel-onboarding.js";
+import { isActiveOwnStation } from "../../../db/store.js";
 import { refreshStation } from "../../../server/refresh.js";
 import { cachedMergeCounts } from "../../../server/upstream-merge.js";
 import { consumeTestedSub2Session } from "../../../server/tested-sub2-sessions.js";
@@ -12,9 +14,11 @@ export const GET = withAuth(async (request, rt) => {
   const includeArchived = search.get("includeArchived") === "true";
   const includeUnmonitored = search.get("includeUnmonitored") === "true";
   const stations = rt.store.list({ includeArchived, includeUnmonitored });
+  const activeOwn = stations.filter(isActiveOwnStation);
   const checked = stations.filter((s) => !s.isOwn && !s.archivedAt && s.monitorEnabled !== false && s.type !== "fixed").map((s) => s.balance?.ok ? Date.parse(s.balance.checkedAt) : NaN);
   return json({
     stations: stations.map((s) => redact(rt, s)),
+    ...(activeOwn.length > 1 ? { ownStationConflict: { code: "OWN_STATION_ALREADY_EXISTS", stationIds: activeOwn.map((s) => s.id) } } : {}),
     asOf: checked.length && checked.every(Number.isFinite) ? Math.min(...checked) : null,
     settings: rt.store.settings,
     // 有几组上游是同一个账号、能不能合：上游列表顶上的提示用（读不到是 null）
@@ -30,18 +34,18 @@ export const POST = withAuth(async (request, rt) => {
   const b = (await request.json().catch(() => null)) || {};
   if (!b.type || !STATION_TYPES.some((t) => t.value === b.type))
     return json({ error: "请选上游类型", code: "UNSUPPORTED_UPSTREAM_TYPE" }, 400);
-  if (!b.baseUrl && b.type !== "fixed") return json({ error: "请填写站点地址" }, 400);
-  let s;
+  if (!b.baseUrl && b.type !== "fixed" && !b.isOwn) return json({ error: "请填写站点地址" }, 400);
+  let s, cataloguePublished;
   try {
     consumeTestedSub2Session(rt, b, { type: b.type, baseUrl: b.baseUrl });
-    s = await rt.store.add(b);
+    ({ station: s, cataloguePublished } = await saveStationWithCatalogue(rt, b));
   } catch (error) {
-    if (["SECRET_TOO_SHORT", "SECRET_TOO_WEAK", "KEY_AGENT_URL_NOT_HTTPS", "INVALID_SUB2_SESSION"].includes(error.code)) return json({ error: error.message, code: error.code }, 400);
-    throw error;
+    const { body, status } = stationWriteError(error);
+    return json(body, status);
   }
   rt._ownCache?.clear();
   rt._ownAuditCache?.clear();
-  delete rt._ownChannelsCache;
+  if (!cataloguePublished) delete rt._ownChannelsCache;
   delete rt._ownUsersCache;
   refreshStation(rt, s).catch(() => {});
   // 系统自己试读一次（身份、完整账单、时区），不让人去点「测试读取」

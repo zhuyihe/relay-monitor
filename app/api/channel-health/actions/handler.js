@@ -1,3 +1,4 @@
+import { selectOwnStation } from "../../../../server/stations.js";
 import { CHANNEL_HEALTH_ACTION_ID } from "../../../../lib/channel-health.js";
 import { errorCodeOf, errorText } from "../../../../lib/error-copy.js";
 import { validAccessTokenScope } from "../../../../lib/access-token-scopes.js";
@@ -30,8 +31,9 @@ export async function handleChannelHealthActions(request, rt, operation, actor) 
   }
   const stationId = body ? body.ownStationId : query.get("ownStationId");
   if (typeof stationId !== "string" || !stationIdPattern.test(stationId)) return invalid();
-  const station = rt.store.get(stationId);
-  if (!station?.isOwn || station.type !== "newapi" || station.archivedAt || station.monitorEnabled === false) return notFound();
+  const { station, conflict } = selectOwnStation(rt);
+  if (conflict) return Response.json(conflict, { status: 409 });
+  if (station?.id !== stationId) return notFound();
   const ctx = service.context(stationId);
   if (!ctx) return actionFailure({ code: "CATALOGUE_UNVERIFIED" });
 

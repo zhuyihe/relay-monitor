@@ -20,6 +20,7 @@ import { getOwnUsers } from "./own-helpers.js";
 import { UserOpsStore } from "./user-ops-store.js";
 import { usersPage } from "./user-ops-page.js";
 import { applyUserSelection, queueUserOpsWrite, resolveUserSelection, userSelectionOf } from "./user-ops-selection.js";
+import { selectOwnStation } from "./stations.js";
 
 const HOUR_MS = 3600000, DAY_MS = 86400000;
 
@@ -38,8 +39,7 @@ export const USER_OPS = Object.freeze({
   PRUNE_EVERY_MS: 6 * HOUR_MS,
 });
 
-export const ownStationOf = (rt) => rt.store?.list?.().find((station) => station.isOwn && station.type === "newapi"
-  && !station.archivedAt && !rt._purgingStations?.has(station.id)) || null;
+export const ownStationOf = (rt) => selectOwnStation(rt).station;
 
 // 站点彻底删除、或者自营站点换了地址（同一个 id 读另一个站）：快照、用量、进度、提醒状态全清，从头来。
 // 先把「代数」加一：正在跑的那一轮每次 await 回来都比一下代数，变了就不再写（不然迟到的写会把进度行写回来，回补目标是空的，一路往 1970 年读；
@@ -84,7 +84,19 @@ function guardedStore(ops, alive) {
 export function createUserOps(rt, { store = null, now = () => Date.now(), send = broadcast } = {}) {
   const opsStore = () => store || (rt.pool ? (rt._userOpsStore ||= new UserOpsStore(rt.pool)) : null);
   const lastPoints = new Map(); // 站点 id → Map(用户 id → { t, balanceUsd })，第一次从库里读，之后在内存里跟着写
-  const state = { lastRunAt: 0, lastBalanceAt: 0, lastPruneAt: 0, inflight: null, liveInflight: null, directory: null, lastUsers: null, gen: 0, error: null, runwayInputs: new Map(), usageSyncedMs: null };
+  const state = { stationId: null, lastRunAt: 0, lastBalanceAt: 0, lastPruneAt: 0, inflight: null, liveInflight: null, directory: null, lastUsers: null, gen: 0, error: null, runwayInputs: new Map(), usageSyncedMs: null };
+
+  function selectStation() {
+    const own = ownStationOf(rt);
+    if (own && state.stationId !== own.id) {
+      lastPoints.clear();
+      state.runwayInputs.clear();
+      Object.assign(state, { stationId: own.id, lastUsers: null, error: null, directory: null,
+        lastRunAt: 0, lastBalanceAt: 0, lastPruneAt: 0, usageSyncedMs: null, inflight: null, liveInflight: null });
+      rt._userOpsSyncErrors = [];
+    }
+    return own;
+  }
 
   function stationGuard(own) {
     const gen = rt._userOpsGen;
@@ -105,7 +117,8 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   };
 
   function readDirectory(own, store, at, since) {
-    return state.directory ||= (async () => {
+    if (state.directory) return state.directory;
+    const promise = (async () => {
       const list = await getOwnUsers(rt, own, { since, beforePage: (pages) => {
         if (!budgetOk(own, pages + 1)) throw Object.assign(new Error("busy"), { code: "USER_DATA_BUSY" });
       } });
@@ -119,9 +132,11 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
       });
       return list;
     })().catch((error) => {
-      if (error?.code !== STALE) state.error = error?.code || "USER_DATA_UNAVAILABLE";
+      if (state.directory === promise && error?.code !== STALE) state.error = error?.code || "USER_DATA_UNAVAILABLE";
       throw error;
-    }).finally(() => { state.directory = null; });
+    }).finally(() => { if (state.directory === promise) state.directory = null; });
+    state.directory = promise;
+    return promise;
   }
 
   async function snapshotBalances(ops, own, at) {
@@ -352,9 +367,9 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   }
 
   // 手动刷新只同步当前余额和今天的用量，不等待正在进行的历史回补。
-  async function refreshLive() {
+  async function refreshLive(own) {
     if (rt.store?.settings?.userOpsEnabled === false) return { skipped: "off" };
-    const own = ownStationOf(rt), rawOps = opsStore();
+    const rawOps = opsStore();
     if (!own || !rawOps) return { skipped: "no-own" };
     if (!state.directory && !budgetOk(own, directoryBudget(own))) return { skipped: "budget" };
     const at = now(), check = stationGuard(own);
@@ -412,13 +427,14 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
         throw error;
       }
     }
+    if (ownStationOf(rt)?.id !== own.id) return { skipped: "changed" };
     rt._userOpsSyncErrors = out.errors;
     return out;
   }
 
-  async function run({ force = false } = {}) {
+  async function run(own, { force = false } = {}) {
     if (rt.store?.settings?.userOpsEnabled === false) return { skipped: "off" };
-    const own = ownStationOf(rt), rawOps = opsStore();
+    const rawOps = opsStore();
     if (!own || !rawOps) return { skipped: "no-own" };
     const at = now();
     const intervalMs = (rt.store.settings?.refreshIntervalSec || 60) * 1000;
@@ -462,6 +478,7 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
         out.alerts = await alerts(ops, own, at, view, alive);
         await pruneIfDue(ops, own, at);
       } catch (error) { note(out, "evaluate", error); }
+      alive();
       out.backfill = backfillState;
       rt._userOpsSyncErrors = out.errors;
       return out;
@@ -472,17 +489,25 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
   }
 
   const api = {
-    refreshLive() { return state.liveInflight ||= refreshLive().finally(() => { state.liveInflight = null; }); },
+    refreshLive() {
+      const own = selectStation();
+      if (state.liveInflight) return state.liveInflight;
+      const promise = refreshLive(own).finally(() => { if (state.liveInflight === promise) state.liveInflight = null; });
+      return state.liveInflight = promise;
+    },
     // 同一时间只跑一轮；调用方不用等（轮询里不阻塞）
     runOnce(options) {
+      const own = selectStation();
       // 历史任务较慢时，分钟同步仍独立进行。
       const intervalMs = (rt.store.settings?.refreshIntervalSec || 60) * 1000;
       if (state.inflight && Math.floor(now() / intervalMs) > Math.floor(state.lastBalanceAt / intervalMs)) return api.refreshLive();
-      return state.inflight ||= run(options).finally(() => { state.inflight = null; });
+      if (state.inflight) return state.inflight;
+      const promise = run(own, options).finally(() => { if (state.inflight === promise) state.inflight = null; });
+      return state.inflight = promise;
     },
     async syncDirectory() {
       if (rt.store?.settings?.userOpsEnabled === false) return { code: "USER_DATA_DISABLED", status: 403 };
-      const own = ownStationOf(rt), rawOps = opsStore();
+      const own = selectStation(), rawOps = opsStore();
       if (!own || !rawOps) return { code: "USER_DATA_UNAVAILABLE", status: 503 };
       if (!budgetOk(own)) return { code: "USER_DATA_BUSY", status: 503 };
       const at = now(), store = guardedStore(rawOps, stationGuard(own));
@@ -495,9 +520,9 @@ export function createUserOps(rt, { store = null, now = () => Date.now(), send =
     },
     getView: () => rt._userOpsView || null,
     getLiveAt: () => rt._userOpsView?.at || 0,
-    getDirectoryError: () => state.error,
+    getDirectoryError: () => state.stationId === ownStationOf(rt)?.id ? state.error : null,
     // 最近一次读到的用户列表（用户运营页用）；还没读到过是 null
-    getUsers: () => state.lastUsers,
+    getUsers: () => state.stationId === ownStationOf(rt)?.id ? state.lastUsers : null,
     _state: state,
   };
   return api;

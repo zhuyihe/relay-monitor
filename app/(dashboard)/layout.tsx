@@ -20,6 +20,7 @@ import { ShellContext } from "../components/shell-context";
 import type { ShellPage } from "../components/shell-context";
 import { useThemeMode } from "../providers";
 import { useWorkflowActions } from "../components/use-workflow-actions";
+import { classifyOwnStations } from "./stations/own-station-state";
 
 const SIDER_KEY = "jy-sider";
 const SIDER_GROUPS_KEY = "jy-sider-groups";
@@ -43,7 +44,7 @@ const localTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 // 账号与账单待办只读总览、上游资源页已经取到的那份：账单待办要在服务端跑一遍全部核算，
 // 不能让每个页面的侧栏都去触发
 function useAttentionCount(enabled: boolean) {
-  const [source, setSource] = useState<{ stations: any[]; meta: any } | null>(null);
+  const [source, setSource] = useState<{ stations: any[]; meta: any; ownConflict: boolean } | null>(null);
   const { actions: workflowActions } = useWorkflowActions(false);
   useEffect(() => {
     if (!enabled) return;
@@ -54,7 +55,7 @@ function useAttentionCount(enabled: boolean) {
         if (!meta) meta = await api("/api/meta");
         const r = await api("/api/stations");
         const stations = Array.isArray(r) ? r : r?.stations || [];
-        if (alive) setSource({ stations, meta });
+        if (alive) setSource({ stations, meta, ownConflict: !!r?.ownStationConflict });
       } catch {}
     };
     load();
@@ -72,7 +73,8 @@ function useAttentionCount(enabled: boolean) {
       settings: source.meta?.settings || {},
       workflowActions,
     }).all.length;
-    return { count, own: source.stations.find((station) => station.isOwn && !station.archivedAt) || null };
+    const ownState = source.ownConflict ? { status: "conflict" as const } : classifyOwnStations(source.stations);
+    return { count, own: ownState.status === "active" ? ownState.station : null };
   }, [enabled, source, workflowActions]);
 }
 

@@ -44,3 +44,18 @@ test("overview 初始密码会话需要先修改密码", async () => {
   assert.equal(response.status, 403);
   assert.equal((await response.json()).code, "DEFAULT_PASSWORD_CHANGE_REQUIRED");
 });
+
+test("双活遗留配置包含旧类型时首页也返回相同的 409 冲突", async () => {
+  const rt = globalThis.__overviewTestRuntime = runtime();
+  rt.store.list = () => [
+    { id: "own", isOwn: true, type: "newapi" },
+    { id: "old-type", isOwn: true, type: "sub2api" },
+    { id: "archived", isOwn: true, type: "newapi", archivedAt: "2026-10-01" },
+  ];
+  const response = await GET(request());
+  assert.equal(response.status, 409);
+  const { code, error, stationIds } = await response.json();
+  assert.equal(code, "OWN_STATION_ALREADY_EXISTS");
+  assert.match(error, /已有在用的自营/);
+  assert.deepEqual(stationIds, ["own", "old-type"]);
+});

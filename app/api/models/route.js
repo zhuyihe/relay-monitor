@@ -9,6 +9,7 @@ export const GET = withAuth(async (request, rt) => {
   // 模块隐藏中：当作没有这个接口
   if (!modelsModuleEnabled()) return json({ error: "not found" }, 404);
   const page = await modelsPage(rt, { refresh: request.method === "POST" });
+  if (page.conflict) return json(page.conflict, 409);
   if (page.unset) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   return json(page);
 });

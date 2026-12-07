@@ -1,6 +1,7 @@
 // 后台余额刷新循环：查询→写余额→记历史→告警评估→失败快速重试 + 定时轮询节拍。
 // 平移自 v1 server.js（refreshOne/doRefreshOne/scheduleErrorRetry/refreshAll/restartPolling），
 // 全局 store/history → rt.store/rt.history，模块级状态改挂 rt 字段（多实例/HMR 安全）。
+import { selectOwnStation } from "./stations.js";
 import { queryStation } from "../lib/providers.js";
 import { evaluateStation } from "../lib/alerts.js";
 import { OWN_LOAD } from "../lib/own-load.js";
@@ -15,6 +16,7 @@ import { userOpsOf } from "./user-ops.js";
 export function refreshStation(rt, station, options = {}) {
   station = station && rt.store.get(station.id);
   if (!station || station.archivedAt || station.monitorEnabled === false) return Promise.resolve(null);
+  if (station.isOwn && selectOwnStation(rt).station?.id !== station.id) return Promise.resolve(null);
   if (station.type === "fixed") return Promise.resolve(null); // 固定成本渠道不访问任何接口
   const inflight = rt._inflightRefresh || (rt._inflightRefresh = new Map());
   const authVersion = station.authVersion || 1;
@@ -96,8 +98,9 @@ async function doRefreshOne(rt, station, authVersion, options) {
 export async function refreshAll(rt, { background = false, now = Date.now(), scope = "all" } = {}) {
   // 用户余额共用站点刷新节拍；采集在后台进行，用户统计或回补不会拖住供应商余额。
   if (rt.pool && scope === "all") userOpsOf(rt).ops.runOnce().catch(() => {});
+  const { station: own } = selectOwnStation(rt);
   const polledAt = (rt._ownPolledAt ||= new Map());
-  return Promise.all(rt.store.list({ includeArchived: false }).filter((s) => scope !== "upstreams" || !s.isOwn).map((s) => {
+  return Promise.all(rt.store.list({ includeArchived: false }).filter((s) => !s.isOwn || scope !== "upstreams" && s.id === own?.id).map((s) => {
     if (background && s.isOwn) {
       if (now - (polledAt.get(s.id) ?? -Infinity) < OWN_LOAD.STATION_POLL_MS) return null;
       polledAt.set(s.id, now);

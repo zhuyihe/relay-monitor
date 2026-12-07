@@ -199,8 +199,8 @@ contract("regroup failure rolls back all source archives and partial destination
     assert.deepEqual(await repository.getRule(first.id), first);
     assert.deepEqual(await repository.getRule(second.id), second);
   }
-  assert.equal((await repository.findChannelConflicts([fixture.channel(1)]))[0].ruleId, first.id);
-  assert.equal((await repository.findChannelConflicts([fixture.channel(2)]))[0].ruleId, second.id);
+  assert.equal((await repository.findChannelConflicts([fixture.channel(1)], { ownStationId: first.ownStationId }))[0].ruleId, first.id);
+  assert.equal((await repository.findChannelConflicts([fixture.channel(2)], { ownStationId: second.ownStationId }))[0].ruleId, second.id);
 });
 
 contract("rotation keeps old ledger and source, starts a fresh rule at the cut, and preserves both ends across another rotation", async ({ repository, fixture }) => {
@@ -463,7 +463,7 @@ contract("createRule rejects duplicate active keys and invalid columns without l
 
 // ---- 冲突查询 ----
 
-contract("findChannelConflicts matches enabled rules by channel id and honours exclusion", async ({ repository, fixture }) => {
+contract("findChannelConflicts matches enabled rules within the same own station and honours exclusion", async ({ repository, fixture }) => {
   const c1 = fixture.channel(1), c2 = fixture.channel(2);
   const main = await fixture.createRule({ tokenId: fixture.token(0), tokenName: "Main", fixedGroup: "vip",
     channels: [{ channelId: c1, name: "one" }, { channelId: c2, name: "two" }] });
@@ -473,17 +473,17 @@ contract("findChannelConflicts matches enabled rules by channel id and honours e
   const archived = await fixture.createRule({ tokenId: fixture.token(3), ownStationId: fixture.station("own3"), channels: [{ channelId: c2, name: "two" }] });
   await repository.archiveRule(archived.id);
 
-  assert.deepEqual(await repository.findChannelConflicts([]), []);
-  assert.deepEqual(sortConflicts(await repository.findChannelConflicts([c1, c2])), sortConflicts([
+  const scope = { ownStationId: main.ownStationId };
+  assert.deepEqual(await repository.findChannelConflicts([], scope), []);
+  assert.deepEqual(sortConflicts(await repository.findChannelConflicts([c1, c2], scope)), sortConflicts([
     { ruleId: main.id, tokenName: "Main", fixedGroup: "vip", channelId: c1 },
     { ruleId: main.id, tokenName: "Main", fixedGroup: "vip", channelId: c2 },
-    { ruleId: elsewhere.id, tokenName: "Elsewhere", fixedGroup: "default", channelId: c1 },
   ]));
-  assert.deepEqual(await repository.findChannelConflicts([c1, c2], { excludeRuleId: main.id }),
+  assert.deepEqual(await repository.findChannelConflicts([c1, c2], { ...scope, excludeRuleId: main.id }), []);
+  assert.deepEqual(await repository.findChannelConflicts([c1, c2], { ownStationId: elsewhere.ownStationId }),
     [{ ruleId: elsewhere.id, tokenName: "Elsewhere", fixedGroup: "default", channelId: c1 }]);
-  assert.deepEqual(await repository.findChannelConflicts([fixture.channel(9)]), []);
-  assert.equal(await repository.archiveRule(elsewhere.id), true);
-  assert.deepEqual(await repository.findChannelConflicts([c1, c2], { excludeRuleId: main.id }), []);
+  assert.deepEqual(await repository.findChannelConflicts([c1, c2], { ownStationId: archived.ownStationId }), []);
+  assert.deepEqual(await repository.findChannelConflicts([fixture.channel(9)], scope), []);
 });
 
 contract("findTokenConflict ignores disabled, archived and excluded rules", async ({ repository, fixture }) => {

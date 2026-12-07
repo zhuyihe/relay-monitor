@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { financialSummaryFixture } from "../../../../server/test-support/financial-summary-fixture.js";
 import { registerHooks } from "node:module";
+import { errorText } from "../../../../lib/error-copy.js";
 
 const NOW = Date.parse("2026-10-20T04:00:00Z"); // 上海 12:00
 const START = Date.parse("2026-10-13T16:00:00Z"); // 近 7 天的 10-14 零点
@@ -13,7 +14,12 @@ async function ownAnalyticsRoute() {
       source: "export const withAuth = handler => handler; export const json = (value, status = 200) => Response.json(value, {status});" };
     return nextLoad(url, context);
   } });
-  try { route = await import("./route.js"); return route; }
+  try {
+    const analytics = await import("./route.js"), audit = await import("../audit/route.js");
+    const adminKeys = await import("../admin-keys/route.js"), consumeLog = await import("../consume-log/route.js");
+    route = { ...analytics, audit, adminKeys, consumeLog };
+    return route;
+  }
   finally { hook.deregister(); }
 }
 
@@ -56,6 +62,24 @@ function fixture(t, { failUsers = false, userCount = 2, resold = false, failReso
   return { own, calls, controls, rt, finance, financialReads };
 }
 
+test("遗留双活时自营分析、日志和转售接口返回同一冲突，不读写任一站点", async (t) => {
+  const f = fixture(t);
+  f.rt.store.list = () => [f.own, { ...f.own, id: "second" }, { ...f.own, id: "archived", archivedAt: new Date().toISOString() }];
+  f.rt.store.update = () => assert.fail("不应修改任一站点");
+  const { GET, POST, audit, adminKeys, consumeLog } = await ownAnalyticsRoute();
+  const code = "OWN_STATION_ALREADY_EXISTS";
+  for (const [handler, method, path] of [
+    [GET, "GET", "analytics"], [POST, "POST", "analytics"], [audit.GET, "GET", "audit"],
+    [adminKeys.GET, "GET", "admin-keys"], [adminKeys.PUT, "PUT", "admin-keys"],
+    [consumeLog.GET, "GET", "consume-log"], [consumeLog.POST, "POST", "consume-log"],
+  ]) {
+    const response = await handler(new Request(`https://local.test/api/own/${path}`, { method }), f.rt);
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { code, error: errorText({ code }), stationIds: ["own", "second"] });
+  }
+  assert.deepEqual([f.calls, f.financialReads], [[], []]);
+});
+
 test("自营业务手动刷新穿透结果和原始行缓存，只重读今天的动态部分", async (t) => {
   const f = fixture(t);
   const { GET, POST } = await ownAnalyticsRoute();
@@ -93,7 +117,7 @@ test("自营业务把今日、昨日和滚动范围直接交给同一个利润�
       assert.equal(body.startMs, Date.parse("2026-10-19T00:00:00+08:00"));
       assert.deepEqual(body.byUser.map(({ user }) => user), ["root"]);
     }
-    assert.deepEqual(f.financialReads.at(-1), [{ preset: range }, { cacheOnly: true, refreshToday: false, nowMs: NOW }]);
+    assert.deepEqual(f.financialReads.at(-1), [{ preset: range }, { cacheOnly: true, refreshToday: false, ownStationId: "own", nowMs: NOW }]);
   }
 });
 
@@ -148,4 +172,23 @@ test("核算期间再次重绑，旧请求不能把失效的财务结果写回�
   f.controls.onChannels = () => { f.rt._reconciliationBillingGeneration = 2; f.rt._ownCache.clear(); };
   await GET(new Request("https://local.test/api/own/analytics?range=7d"), f.rt);
   assert.equal(f.rt._ownCache.size, 0);
+});
+
+test("保存转售密钥时在站点锁内发现归档或轮换，拒绝写入旧站", async (t) => {
+  const { adminKeys: { PUT } } = await ownAnalyticsRoute();
+  const own = { id: "own1", type: "newapi", isOwn: true };
+  const newer = { ...own, id: "own2" };
+  for (const [replacement, status, code] of [[null, 400, "OWN_STATION_UNSET"], [newer, 409, "RESOURCE_CHANGED"]]) {
+    let active = own;
+    const updateLocked = t.mock.fn();
+    const rt = { store: { list: () => active ? [active] : [], updateLocked, withStationLocks: async (ids, write) => {
+      assert.deepEqual(ids, [own.id]);
+      active = replacement;
+      return write();
+    } } };
+    const request = new Request("https://local.test/api/own/admin-keys", { method: "PUT", body: JSON.stringify({ keys: [] }) });
+    const response = await PUT(request, rt);
+    assert.deepEqual([response.status, (await response.json()).code], [status, code]);
+    assert.equal(updateLocked.mock.callCount(), 0);
+  }
 });

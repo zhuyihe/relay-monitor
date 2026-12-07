@@ -4,18 +4,20 @@
 import { withAuth, json } from "../../../../lib/api.js";
 import { OWN_STATION_UNSET } from "../../../../lib/format.js";
 import { createReconciliationModule } from "../../../../server/reconciliation.js";
+import { selectOwnStation } from "../../../../server/stations.js";
 
-const ownStation = (rt) => rt.store.list().find((s) => s.isOwn && s.type === "newapi") || null;
 const view = (own, status) => ({ stationId: own.id, status, offPeriods: own.consumeLogOffPeriods || [] });
 
 export const GET = withAuth(async (request, rt) => {
-  const own = ownStation(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   if (!own) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   return json(view(own, (rt.reconciliation ||= createReconciliationModule(rt)).consumeLogStatus(own.id)));
 });
 
 export const POST = withAuth(async (request, rt) => {
-  const own = ownStation(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   if (!own) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   const status = await (rt.reconciliation ||= createReconciliationModule(rt)).recheckConsumeLog(own);
   return json(view(rt.store.get(own.id) || own, status));

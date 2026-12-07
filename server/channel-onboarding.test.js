@@ -741,9 +741,12 @@ async function genuineBatchFixture(t, { realLinks = false } = {}) {
       else if (sql.includes("WHERE identity")) for (const identity of Array.isArray(params[0]) ? params[0] : [params[0]]) capabilities.delete(identity);
       return [{ affectedRows: 1 }];
     }
-    if (sql.includes("JOIN reconciliation_rule_channels")) return [draft.members.filter((member) => params[0].includes(member.channel_id)
-      && member.rule_id !== params[1] && draft.rules.find((rule) => rule.id === member.rule_id)?.enabled)
-      .map((member) => ({ id: member.rule_id, channel_id: member.channel_id, token_name: "Key" }))];
+    if (sql.includes("JOIN reconciliation_rule_channels")) {
+      const [ownStationId, channelIds, excludeRuleId] = params;
+      return [draft.rules.filter((rule) => rule.own_station_id === ownStationId && rule.enabled && !rule.archived_at && rule.id !== excludeRuleId)
+        .flatMap((rule) => draft.members.filter((member) => member.rule_id === rule.id && channelIds.includes(member.channel_id))
+          .map((member) => ({ id: rule.id, channel_id: member.channel_id, token_name: rule.token_name, fixed_group: rule.fixed_group })))];
+    }
     if (sql.includes("FROM reconciliation_rule_channels")) return [draft.members.filter((member) => (Array.isArray(params[0]) ? params[0] : [params[0]]).includes(member.rule_id))];
     if (sql.includes("FROM reconciliation_rules")) return [params.length ? draft.rules.filter((rule) => rule.id === params[0]) : draft.rules.filter((rule) => !rule.archived_at)];
     return [[]];
@@ -2466,7 +2469,9 @@ test("真实OwnSource替换后sync不能重新确认旧binding，新namespace不
   assert.equal(connected.complete, true);
   const rule = f.state.rules[0], original = structuredClone(rule);
   assert.equal(f.module.inspectSource(rule).status, "confirmed");
-  await f.rt.store.update(f.own.id, { baseUrl: "https://own-b.test", accessToken: "own-b-pat" });
+  await assert.rejects(f.rt.store.update(f.own.id, { baseUrl: "https://own-b.test", accessToken: "own-b-pat" }), { code: "OWN_STATION_BASE_URL_LOCKED" });
+  // 模拟旧版本已经改过地址的数据，新版恢复同步仍不能沿用旧绑定。
+  Object.assign(f.own, { baseUrl: "https://own-b.test", accessToken: "own-b-pat", authVersion: f.own.authVersion + 1 });
   assert.equal(f.module.inspectSource(rule).status, "unavailable");
   f.state.pages = [f.state.pages[0]];
   await f.module.sync();
@@ -3008,4 +3013,16 @@ test("渠道健康目录留存测活模型和停用时间，令牌轮换保留�
   station.userId = "8";
   await module.sync();
   assert.notEqual(module.getSourceCatalogue().ownSource.namespaceKey, first.ownSource.namespaceKey);
+});
+
+test("自营站归档后账号页不展示旧渠道和连接待办，保留关联", async (t) => {
+  const f = await accountReadFixture(t);
+  const before = await f.rt.channelOnboarding.listAccounts();
+  assert.ok(before.channels.length);
+  await f.store.archive("own");
+  const after = await f.rt.channelOnboarding.listAccounts();
+  assert.equal(after.ownStationId, null);
+  assert.deepEqual(after.channels, []);
+  assert.ok(!after.actions.some((action) => action.kind === "connect_channels"));
+  assert.deepEqual(after.accounts.map((account) => account.keys), before.accounts.map((account) => account.keys));
 });

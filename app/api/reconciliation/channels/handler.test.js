@@ -66,6 +66,7 @@ test("选 Key 报错会脱敏目录上游和显式目标站的登录凭据", asy
   const own = rt.store.get();
   rt.store.get = (id) => id === "own" ? own : { id, password: passwords[1] };
   rt.store.list = (options) => {
+    if (!options) return [own];
     assert.equal(options.includeUnmonitored, true);
     return [{ id: "catalogue-upstream", email, password: passwords[0], s2Tokens: { accessToken: tokens[0], refreshToken: tokens[1] } }];
   };
@@ -90,4 +91,21 @@ test("channels 接口：key-usage 是只读的 GET，读 ?ownStationId=&channelI
   assert.deepEqual(calls, [{ ownStationId: "own", channelId: "3", upstreamStationId: "up", tokenId: "9" }]);
   const unset = await handleChannelProfitRequest(new Request("https://console.test/api/reconciliation/channels/key-usage?channelId=3"), rt, "key-usage");
   assert.deepEqual([unset.status, (await unset.json()).code], [400, "OWN_STATION_UNSET"]);
+});
+
+test("key-usage 对归档主站丢弃已确认的缓存，也不补读", async (t) => {
+  const { createReconciliationModule } = await import("../../../../server/reconciliation.js");
+  const own = { id: "own", type: "newapi", isOwn: true }, upstream = { id: "up", type: "newapi" };
+  const getCursor = t.mock.fn(async () => ({ coveredFromMs: 0, coveredToMs: Date.now() }));
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("本用例不应发 HTTP 请求"));
+  const rt = { store: { list: () => [own, upstream], get: (id) => id === "own" ? own : upstream, settings: { expectedCost: true } } };
+  rt.reconciliation = createReconciliationModule(rt, { ownLogStore: { getCursor, listBuckets: async () => [] } });
+  const request = new Request("https://local.test/api/reconciliation/channels/key-usage?ownStationId=own&channelId=3&upstreamStationId=up&tokenId=9");
+  const call = async () => (await handleChannelProfitRequest(request, rt, "key-usage")).json();
+  assert.deepEqual(await call(), { checked: true, idle: false });
+  assert.deepEqual(await call(), { checked: true, idle: false });
+  own.archivedAt = new Date().toISOString();
+  assert.deepEqual(await call(), { checked: false, idle: false });
+  assert.equal(getCursor.mock.callCount(), 1);
+  assert.equal(fetch.mock.callCount(), 0);
 });

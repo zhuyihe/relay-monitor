@@ -1,14 +1,15 @@
 // ---- 管理员/root API Key 转售标记 ---------------------------------------------
 import { withAuth, json } from "../../../../lib/api.js";
-import { ownStationErrorCode } from "../../../../lib/error-copy.js";
+import { errorText, ownStationErrorCode } from "../../../../lib/error-copy.js";
 import { OWN_STATION_UNSET } from "../../../../lib/format.js";
 import { queryAdminTokens } from "../../../../lib/providers.js";
 import { ownCache, getOwnUsers, dedupeResoldKeys } from "../../../../server/own-helpers.js";
+import { selectOwnStation } from "../../../../server/stations.js";
 
 // 列出所有管理员/root 账号（role>=10）名下的 API Key，标注哪些已被标记为转售。
 export const GET = withAuth(async (request, rt) => {
-  const { store } = rt;
-  const own = store.list().find((s) => s.isOwn && s.type === "newapi");
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   if (!own) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   try {
     const users = await getOwnUsers(rt, own);
@@ -49,14 +50,30 @@ export const GET = withAuth(async (request, rt) => {
 // 保存转售 Key 标记：body { keys: [{username, tokenName}] }
 export const PUT = withAuth(async (request, rt) => {
   const { store } = rt;
-  const own = store.list().find((s) => s.isOwn && s.type === "newapi");
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   if (!own) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
-  const body = await request.json().catch(() => ({}));
-  const keys = dedupeResoldKeys(body?.keys);
-  const saved = await store.update(own.id, { resoldAdminKeys: keys });
+  const body = await request.json().catch(() => null);
+  if (!Array.isArray(body?.keys) || body.keys.some((key) =>
+    typeof key?.username !== "string" || typeof key?.tokenName !== "string")) {
+    const code = "INVALID_REQUEST";
+    return json({ code, error: errorText({ code }) }, 400);
+  }
+  const keys = dedupeResoldKeys(body.keys);
+  const result = await store.withStationLocks([own.id], async () => {
+    const { station, conflict } = selectOwnStation(rt);
+    if (conflict) return { response: json(conflict, 409) };
+    if (!station) return { response: json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400) };
+    if (station.id !== own.id) {
+      const code = "RESOURCE_CHANGED";
+      return { response: json({ code, error: errorText({ code }) }, 409) };
+    }
+    return { saved: await store.updateLocked(own.id, { resoldAdminKeys: keys }) };
+  });
+  if (result.response) return result.response;
   ownCache(rt).clear(); // 影响利润口径，清缓存让下次分析重算
   rt.reconciliation?.invalidateSources?.();
   // 保存与上游读取分开：读失败也已经保存，四端等同一份新结果。
-  await rt.reconciliation?.profitPage?.({ preset: "today" }, { cacheOnly: true, refreshToday: true }).catch(() => {});
-  return json({ resoldAdminKeys: saved?.resoldAdminKeys ?? keys });
+  await rt.reconciliation?.profitPage?.({ preset: "today" }, { cacheOnly: true, refreshToday: true, ownStationId: own.id }).catch(() => {});
+  return json({ resoldAdminKeys: result.saved?.resoldAdminKeys ?? keys });
 });

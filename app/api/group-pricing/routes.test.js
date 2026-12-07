@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { registerHooks } from "node:module";
 import { COOKIE_NAME } from "../../../lib/auth.js";
+import { errorText } from "../../../lib/error-copy.js";
 import { groupPricingFixture, userAssignmentEnv } from "../../../server/test-support/group-pricing-fixture.js";
 
 const hook = registerHooks({
@@ -36,6 +37,22 @@ const read = async (promise, status = 200) => {
   assert.equal(response.status, status);
   return response.json();
 };
+
+test("遗留双活时定价读取和改价返回冲突，不选第一站", async (t) => {
+  const f = groupPricingFixture(t);
+  globalThis.__pricingRuntime = f.rt;
+  const page = await read(get(request()));
+  const second = { ...f.station, id: "own-second" };
+  f.rt.store.list = () => [f.station, second];
+  const calls = f.calls.length;
+  const code = "OWN_STATION_ALREADY_EXISTS";
+  const expected = { code, error: errorText({ code }), stationIds: [f.station.id, second.id] };
+  assert.deepEqual(await read(get(request()), 409), expected);
+  assert.deepEqual(await read(customers(request("/customers")), 409), expected);
+  const body = { mode: "keep_gap", channelGroup: "default", baseHash: page.baseHash, publicPriceCny: 3, confirmed: true };
+  assert.deepEqual(await read(apply(request("/apply", { body })), 409), expected);
+  assert.equal(f.calls.length, calls);
+});
 
 test("定价路由都要求会话，无主站、坏结构及主站读权限返回冻结业务码", async (t) => {
   const fixture = groupPricingFixture(t);

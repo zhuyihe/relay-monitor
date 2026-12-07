@@ -1,10 +1,13 @@
 // POST /api/stations/test —— 验证连接，不改配置或余额、不触发告警；已有人工授权续期时保存新令牌。
+import { startChannelOnboarding } from "../../../../server/channel-onboarding.js";
 import { withAuth, json } from "../../../../lib/api.js";
 import { describeError } from "../../../../lib/error-copy.js";
 import { sameEndpoint, staleSecrets } from "../../../../lib/endpoint.js";
 import { queryStation, STATION_TYPES } from "../../../../lib/providers.js";
+import { assertOwnStationEdit } from "../../../../db/store.js";
 import { readKeyAgent } from "../../../../server/key-agent.js";
-import { UPSTREAM_SECRET_FIELDS, UPSTREAM_TYPES } from "../../../../lib/channel-onboarding.js";
+import { stationWriteError } from "../../../../server/stations.js";
+import { onboardingBaseUrl, UPSTREAM_SECRET_FIELDS, UPSTREAM_TYPES } from "../../../../lib/channel-onboarding.js";
 import { sub2SessionWithRefreshToken } from "../../../../lib/sub2-session.js";
 import { rememberTestedSub2Session } from "../../../../server/tested-sub2-sessions.js";
 
@@ -22,15 +25,16 @@ function connectionValue(field, value) {
 
 function findSavedStation(store, stationId) {
   if (!stationId) return null;
-  return store.list({ includeUnmonitored: true }).find((station) => station.id === stationId) || null;
+  return store.list({ includeUnmonitored: true, includeArchived: true }).find((station) => station.id === stationId) || null;
 }
 
 // 返回 { station, droppedSecret }：droppedSecret 表示换了站点、这种类型要填的已保存密钥没有重新给出，这次测试不发出去
-function testStation(body, saved) {
+function testStation(body, saved, own) {
   const type = text(body.type || saved?.type);
   const sameType = !!saved && type === saved.type;
   // 换了站点（协议、主机、端口）就不再沿用已保存的密钥，免得把它发到新地址（lib/endpoint.js）
-  const sameSite = !!saved && (!Object.hasOwn(body, "baseUrl") || sameEndpoint(body.baseUrl, saved.baseUrl));
+  const sameSite = !!saved && (!Object.hasOwn(body, "baseUrl") || (own
+    ? onboardingBaseUrl(body.baseUrl) === onboardingBaseUrl(saved.baseUrl) : sameEndpoint(body.baseUrl, saved.baseUrl)));
   const keepSecrets = sameType && sameSite;
   const station = { type };
 
@@ -61,17 +65,32 @@ export const POST = withAuth(async (request, rt) => {
   const saved = findSavedStation(rt.store, text(body.stationId));
   if (body.stationId && !saved) return json({ error: "找不到这个上游", code: "UPSTREAM_NOT_FOUND" }, 404);
 
-  const { station, droppedSecret, refreshToken } = testStation(body, saved);
+  const own = saved?.isOwn || body.isOwn === true;
+  const { station, droppedSecret, refreshToken } = testStation(body, saved, own);
   if (!STATION_TYPES.some((item) => item.value === station.type)) {
     return json({ error: "请选上游类型", code: "UNSUPPORTED_UPSTREAM_TYPE" }, 400);
   }
-  if (station.type === "fixed") {
+  if (!own && station.type === "fixed") {
     return json({ ok: true, message: "固定成本不访问外部接口，无需测试连接。" });
   }
   if (droppedSecret) {
     const code = "ENDPOINT_CHANGED_SECRET_REQUIRED";
     const { category, text, action } = describeError({ code });
     return json({ ok: false, code, category, message: text, action });
+  }
+  if (own) {
+    try {
+      if (saved?.isOwn) assertOwnStationEdit(saved, { type: station.type, baseUrl: station.baseUrl });
+      const onboarding = rt.channelOnboarding || await startChannelOnboarding(rt).catch(() => null);
+      if (!onboarding) throw Object.assign(new Error("系统还没准备好"), { code: "NOT_READY" });
+      Object.assign(station, await onboarding.testOwnStation(station, saved));
+    } catch (error) {
+      const { body: result, status } = stationWriteError(error);
+      const { error: message, ...details } = result;
+      const { category, action } = describeError(details);
+      if (result.code === "NOT_READY") return json({ ...result, ok: false, category, message, action }, status);
+      return json({ ok: false, ...details, category, message, action });
+    }
   }
 
   const { result, tokensChanged } = await queryStation(station);
@@ -93,7 +112,7 @@ export const POST = withAuth(async (request, rt) => {
   };
   if (refreshToken && tokensChanged) response.testedSessionId = rememberTestedSub2Session(rt, saved?.id ?? null, station.s2Tokens);
   // 渠道 Key 读取服务（K2a）：只在自营站点、填了地址和令牌时才顺带测，不影响上游本身的测试结果
-  if (station.type === "newapi" && body.isOwn === true) {
+  if (station.type === "newapi" && own) {
     const keyAgentUrl = text(body.keyAgentUrl);
     const supplied = text(body.keyAgentSecret);
     if (keyAgentUrl && saved?.keyAgentSecret && !sameEndpoint(saved.keyAgentUrl, keyAgentUrl) && !supplied) {

@@ -203,12 +203,13 @@ export class MemoryReconciliationRepository {
     return row ? ruleFromRow(fresh(row), this.#channelsOf(null, id)) : null;
   }
 
-  async findChannelConflicts(channelIds, { excludeRuleId = null } = {}) {
+  async findChannelConflicts(channelIds, { ownStationId, excludeRuleId = null }) {
     if (!channelIds.length) return [];
-    await this.#read("findChannelConflicts", [channelIds, { excludeRuleId }]);
+    await this.#read("findChannelConflicts", [channelIds, { ownStationId, excludeRuleId }]);
     const wanted = channelIds.map(Number);
     return this.#plain("rules")
-      .filter((rule) => Number(rule.enabled) === 1 && rule.archived_at == null && !(excludeRuleId && sameText(rule.id, excludeRuleId)))
+      .filter((rule) => sameText(rule.own_station_id, ownStationId) && Number(rule.enabled) === 1
+        && rule.archived_at == null && !(excludeRuleId && sameText(rule.id, excludeRuleId)))
       .flatMap((rule) => this.#plain("channels")
         .filter((channel) => sameText(channel.rule_id, rule.id) && wanted.includes(Number(channel.channel_id)))
         .map((channel) => ({ ruleId: rule.id, tokenName: rule.token_name, fixedGroup: rule.fixed_group, channelId: Number(channel.channel_id) })));

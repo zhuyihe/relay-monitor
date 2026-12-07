@@ -1,11 +1,14 @@
+import { selectOwnStation } from "../../../../server/stations.js";
 import { withAuth, json } from "../../../../lib/api.js";
-import { userOpsOf, ownStationOf } from "../../../../server/user-ops.js";
+import { userOpsOf } from "../../../../server/user-ops.js";
 import { localUsersPage } from "../../../../server/user-ops-page.js";
 import { userGroupsPage } from "../../../../server/user-groups.js";
 import { OWN_STATION_UNSET } from "../../../../lib/format.js";
 
 async function handle(request, rt) {
-  const own = ownStationOf(rt), { ops, store } = userOpsOf(rt);
+  const { station: own, conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
+  const { ops, store } = userOpsOf(rt);
   if (!own) return json({ error: OWN_STATION_UNSET, code: "OWN_STATION_UNSET" }, 400);
   const page = await localUsersPage(rt, ops, store);
   const directory = rt._userOpsDirectory?.stationId === own.id ? rt._userOpsDirectory : await store?.getDirectory(own.id);

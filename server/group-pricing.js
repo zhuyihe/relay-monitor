@@ -9,6 +9,7 @@ import { accountIdentityNamespaceKey, invalidateOwnOptionShare, queryAccountIden
 import { groupPricingStoreOf } from "./group-pricing-store.js";
 import { ownChannelList, refreshVerifiedOwnUsers, sharedOwnChannelList, sharedOwnUsers } from "./own-helpers.js";
 import { ownStationOf } from "./user-ops.js";
+import { selectOwnStation } from "./stations.js";
 import { UserOpsStore } from "./user-ops-store.js";
 
 const pricingError = (code, message, details) => Object.assign(new Error(message), { code, ...details });
@@ -44,6 +45,7 @@ const deleteOptionsMatch = (current, expected) => deleteOptionFields.every(field
 
 const STATUS = new Map([
   ["PRICING_INVALID_INPUT", 400], ["OWN_STATION_UNSET", 404], ["GROUP_RATIO_MALFORMED", 422],
+  ["OWN_STATION_ALREADY_EXISTS", 409],
   ["OWN_OPTION_READ_DENIED", 403], ["OWN_OPTION_WRITE_DENIED", 403], ["PRICING_STALE", 409],
   ["PRICING_UNRESOLVED_PENDING", 409], ["PRICING_ROLLBACK_CONFLICT", 409], ["UPSTREAM_UNAVAILABLE", 502],
   ["OWN_OPTION_PARTIAL_WRITE", 502], ["OWN_OPTION_UNVERIFIED", 502], ["OWN_OPTION_WRITE_FAILED", 502],
@@ -57,24 +59,30 @@ const STATUS = new Map([
 export function groupPricingErrorResponse(error) {
   const status = STATUS.get(error?.code);
   if (!status) return null;
-  const { code, message, reason, scope, revision, pendingRevision, conflicts, assignment, blockers } = error;
+  const { code, message, reason, scope, revision, pendingRevision, conflicts, assignment, blockers, stationIds } = error;
   const safeScope = validAccessTokenScope(scope);
   return { status, body: { error: message, code, ...(reason ? { reason } : {}),
     ...(safeScope != null || reason && code.startsWith("OWN_OPTION_") ? { scope: safeScope ?? null } : {}),
     ...(revision ? { revision } : {}), ...(pendingRevision ? { pendingRevision } : {}), ...(conflicts ? { conflicts } : {}),
-    ...(assignment ? { assignment } : {}), ...(blockers ? { blockers } : {}) } };
+    ...(assignment ? { assignment } : {}), ...(blockers ? { blockers } : {}), ...(stationIds ? { stationIds } : {}) } };
 }
 
 function publicRevision({ namespaceKey, before, target, after, ...revision }) { return revision; }
 
+function ownPricingStation(rt) {
+  const { station, conflict } = selectOwnStation(rt);
+  if (conflict) throw pricingError(conflict.code, conflict.error, { stationIds: conflict.stationIds });
+  return station;
+}
+
 async function withOwn(rt, writing, run, mode) {
-  const station = ownStationOf(rt);
+  const station = ownPricingStation(rt);
   if (!station) {
     if (writing) throw stalePricing();
     throw pricingError("OWN_STATION_UNSET", "请先设置自营站点");
   }
   return rt.store.withStationLocks([station.id], async () => {
-    const current = ownStationOf(rt);
+    const current = ownPricingStation(rt);
     if (current?.id !== station.id) {
       if (mode === "assign") throw staleAssignment();
       if (writing || current) throw stalePricing();
@@ -309,7 +317,7 @@ export async function searchGroupPricingCustomers(rt, { q = "", limit: rawLimit 
   if (typeof q !== "string" || [...q].length > 128 || !/^\d+$/.test(rawLimit) || !Number.isInteger(limit) || limit < 1 || limit > 50) {
     throw pricingInputError("客户搜索的条件不正确");
   }
-  const own = ownStationOf(rt);
+  const own = ownPricingStation(rt);
   if (!own) throw pricingError("OWN_STATION_UNSET", "请先设置自营站点");
   const directory = await localDirectory(rt, own.id);
   if (directory?.stationId !== own.id || ownStationOf(rt)?.id !== own.id) {

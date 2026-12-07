@@ -1,7 +1,10 @@
+import { selectOwnStation } from "../../../../../server/stations.js";
 import { withAuth, json } from "../../../../../lib/api.js";
 import { createReconciliationModule, reconciliationErrorResponse } from "../../../../../server/reconciliation.js";
 
 export const PUT = withAuth(async (request, rt, params) => {
+  const { conflict } = selectOwnStation(rt);
+  if (conflict) return json(conflict, 409);
   const body = await request.json().catch(() => ({}));
   try {
     let previewGuard = null;

@@ -1084,3 +1084,35 @@ defineOwnLogStoreContract({
   },
   teardown: () => contractPool.end(),
 });
+
+test("MySQL 8 自营来源证据合并四张表，并识别渠道健康操作历史", async (t) => {
+  const pool = mysql.createPool({ host: process.env.DB_HOST, port, user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD, database: process.env.DB_NAME, charset: "utf8mb4_unicode_ci" });
+  const repo = new ChannelOnboardingRepository(pool);
+  const stationId = "own-source-evidence-fixture";
+  const tables = ["group_pricing_revisions", "group_pricing_channel_groups", "group_pricing_user_assignments", "channel_health_actions"];
+  const clear = async () => {
+    for (const table of tables) await pool.query(`DELETE FROM ${table} WHERE station_id = ?`, [stationId]);
+  };
+  t.after(async () => { try { await clear(); } finally { await pool.end(); } });
+  await ensureSchema(pool);
+  await clear();
+  assert.equal(await repo.hasOwnHistory(stationId), false);
+  await pool.query(`INSERT INTO group_pricing_revisions
+    (station_id, own_namespace_key, actor, kind, sell_rate, summary, before_json, target_json, changes_json, status, created_at_ms, updated_at_ms)
+    VALUES (?, 'Abc', 'tester', 'apply', 1, '', '{}', '{}', '[]', 'applied', 1, 1)`, [stationId]);
+  await pool.query(`INSERT INTO group_pricing_channel_groups
+    (station_id, own_namespace_key, group_name, created_at_ms, updated_at_ms) VALUES (?, 'abc', 'default', 1, 1)`, [stationId]);
+  await pool.query(`INSERT INTO group_pricing_user_assignments
+    (station_id, own_namespace_key, user_id, username, actor, from_group, to_group, status, created_at_ms, updated_at_ms)
+    VALUES (?, 'assignments', 1, 'user', 'tester', 'a', 'b', 'applied', 1, 1)`, [stationId]);
+  await pool.query(`INSERT INTO channel_health_actions
+    (id, source_id, station_id, own_namespace_key, action, actor, status, items_json, created_at_ms, updated_at_ms)
+    VALUES (UUID(), ?, ?, 'health', 'drain', 'tester', 'complete', '[]', 1, 1)`, [Buffer.alloc(32), stationId]);
+  const { rules, pricingNamespaces } = await repo.listOwnSourceEvidence(stationId);
+  assert.deepEqual(rules, []);
+  assert.deepEqual(pricingNamespaces.sort(), ["Abc", "abc", "assignments", "health"]);
+  assert.equal(await repo.hasOwnHistory(stationId), true);
+  await pool.query("DELETE FROM channel_health_actions WHERE station_id = ?", [stationId]);
+  assert.equal(await repo.hasOwnHistory(stationId), false);
+});
