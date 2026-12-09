@@ -298,12 +298,15 @@ function channelConflict(conflicts, channels = []) {
 // 表外的（没有 code，或数据库、网络这类底层错误码）返回 null，交给 withAuth 记日志、按 500 返回。
 const ERROR_STATUS = Object.freeze(Object.fromEntries([
   [400, ["INVALID_REQUEST", "TIMEZONE_INVALID", "TIMEZONE_IMMUTABLE", "TIME_RANGE_INVALID", "TIME_RANGE_FUTURE", "TIME_RANGE_TOO_LONG", "OWN_STATION_UNSET", "KEY_REQUIRED",
-    "CHANNEL_REQUIRED", "TRANSITION_TIME_OUT_OF_RANGE", "KEY_DISABLED", "KEY_GROUP_UNSUPPORTED", "KEY_INVALID_OR_DENIED", "TOKEN_NAME_AMBIGUOUS", "RULE_IDENTITY_IMMUTABLE", "RESOURCE_CHANGED"]],
+    "CHANNEL_REQUIRED", "TRANSITION_TIME_OUT_OF_RANGE", "KEY_DISABLED", "KEY_GROUP_UNSUPPORTED", "KEY_INVALID_OR_DENIED", "TOKEN_NAME_AMBIGUOUS", "RULE_IDENTITY_IMMUTABLE", "RESOURCE_CHANGED",
+    "KEY_AGENT_NOT_CONFIGURED", "KEY_AGENT_URL_NOT_HTTPS", "KEY_AGENT_URL_INVALID"]],
+  [403, ["KEY_AGENT_UNAUTHORIZED", "KEY_REVEAL_DENIED"]],
   [404, ["RULE_NOT_FOUND", "UPSTREAM_NOT_FOUND"]],
-  [409, ["PREVIEW_BASIS_CHANGED", "PREVIEW_REQUIRED", "EFFECTIVE_PREVIEW_CHANGED", "CHANNEL_CONFLICT", "CANONICAL_KEY_CONFLICT", "SOURCE_BINDING_UNCONFIRMED",
+  [409, ["PREVIEW_BASIS_CHANGED", "PREVIEW_REQUIRED", "EFFECTIVE_PREVIEW_CHANGED", "CHANNEL_CONFLICT", "CANONICAL_KEY_CONFLICT", "SOURCE_BINDING_UNCONFIRMED", "CHANNEL_KEY_MISMATCH",
     "LEGACY_IDENTITY_UNVERIFIED", "BILLING_CAPABILITY_UNVERIFIED", "COST_OWNER_UNVERIFIED", "RULE_OWN_STATION_CONFLICT", "RULE_DISABLED", "STALE_SCOPE",
     "AUTHORIZATION_CHANGED", "CHANNEL_SOURCE_CHANGED", "COST_COVERAGE_UNKNOWN"]],
-  [503, ["HISTORY_UNAVAILABLE", "KEY_METADATA_UNAVAILABLE", "KEY_PROBE_UNAVAILABLE", "PERSISTENCE_FAILED", "OWN_BILLING_UNAVAILABLE"]],
+  [503, ["HISTORY_UNAVAILABLE", "KEY_METADATA_UNAVAILABLE", "KEY_PROBE_UNAVAILABLE", "PERSISTENCE_FAILED", "OWN_BILLING_UNAVAILABLE",
+    "KEY_AGENT_UNAVAILABLE", "KEY_AGENT_RESPONSE_INVALID"]],
 ].flatMap(([status, codes]) => codes.map((code) => [code, status]))));
 export function reconciliationErrorResponse(error) {
   const status = ERROR_STATUS[error?.code];
@@ -1443,10 +1446,15 @@ export function createReconciliationModule(rt, { repository = new Reconciliation
       const withLocks = (write) => withSourceLock(null, () => rt.store.withStationLocks
         ? rt.store.withStationLocks([...versions.keys()], write) : write());
       identified ||= await identifyKeyBindings(rt, own, { fresh: true, requiredChannelIds: [Number(channelId)] });
-      if (!identified.ok || identified.stale || !identified.channels) throw codedError("SOURCE_BINDING_UNCONFIRMED", "渠道当前使用的 Key 还没读到，请稍后再试");
+      if (!identified.ok || identified.stale || !identified.channels) {
+        const code = !identified.ok && identified.code ? identified.code : "KEY_AGENT_UNAVAILABLE";
+        throw codedError(code, errorText({ code }));
+      }
       const ref = channelKeyRef(identified.channels.find((channel) => Number(channel.channelId) === Number(channelId)));
       if (!ref || (upstreamStationId && ref.stationId !== upstreamStationId) || (tokenId != null && Number(ref.tokenId) !== Number(tokenId))) {
-        throw codedError("SOURCE_BINDING_UNCONFIRMED", "所选 Key 与渠道当前使用的不一致，请重新读取后选择");
+        const revealDenied = !ref && identified.revealIssues?.some((issue) => (issue.channelIds || []).includes(Number(channelId)));
+        const code = revealDenied ? "KEY_REVEAL_DENIED" : "CHANNEL_KEY_MISMATCH";
+        throw codedError(code, errorText({ code }));
       }
       const known = await repository.listRules({ includeArchived: true });
       const ownRules = known.filter((rule) => rule.ownStationId === own.id);
