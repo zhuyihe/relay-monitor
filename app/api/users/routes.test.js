@@ -101,6 +101,49 @@ test("核对最新余额只发一次单用户请求，返回余额和读取时�
   assert.equal(rt._userOpsStore.calls.addBalancePoints, 0, "手动查余额不改告警快照");
 });
 
+test("核对最新余额后会同步更新内存目录余额并清理页面缓存", async (t) => {
+  const rt = fresh();
+  rt._userOpsDirectory = {
+    stationId: own.id,
+    at: 1000,
+    users: [{ id: 7, username: "alice", role: 1, status: 1, quotaUsd: 1.5 }],
+  };
+  rt._userOpsPageCache = { key: "cached", payload: {} };
+  t.mock.method(globalThis, "fetch", async (input) => new URL(input).pathname === "/api/status"
+    ? Response.json({ data: { quota_per_unit: 500000 } })
+    : Response.json({ success: true, data: { id: 7, role: 1, quota: 2500000 } }));
+  const response = await balance(request("/api/users/7/balance"), rt, { id: "7" });
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.balanceUsd, 5);
+  assert.equal(rt._userOpsDirectory.users[0].quotaUsd, 5);
+  assert.equal(rt._userOpsPageCache, null);
+});
+
+test("手动同步（POST /api/users）在后台对账占用 60%–85% 预算时仍可完成刷新，不误报 USER_DATA_BUSY", async (t) => {
+  const { noteOwnRequest, resetOwnRequestBudget } = await import("../../../lib/own-request-budget.js");
+  resetOwnRequestBudget();
+  try {
+    const rt = fresh();
+    const now = Date.now();
+    // 模拟午夜对账已用掉 220/360（超过 60% 后台阈值 216，但低于 85% 手动阈值 306）
+    for (let i = 0; i < 220; i += 1) noteOwnRequest(own.baseUrl, { status: 200, elapsedMs: 50, now });
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const { pathname } = new URL(input);
+      if (pathname === "/api/status") return Response.json({ data: { quota_per_unit: 500000 } });
+      if (pathname === "/api/user/self") return Response.json({ success: true, data: { id: 1 } });
+      if (pathname === "/api/data/users") return Response.json({ success: true, data: [] });
+      return Response.json({ success: true, data: { items: [{ id: 7, username: "alice", role: 1, status: 1, quota: 500000 }], total: 1 } });
+    });
+    const bgResult = await rt.userOps.refreshLive();
+    assert.equal(bgResult.skipped, "budget", "后台轮询仍保守让路");
+    const response = await sync(request("/api/users"), rt);
+    assert.equal(response.status, 200, "手动点击刷新仍可成功同步");
+  } finally {
+    resetOwnRequestBudget();
+  }
+});
+
 test("关闭采集后仍可读本地数据，首次同步和最新余额都不发请求", async (t) => {
   const rt = fresh();
   rt.store.settings.userOpsEnabled = false;
